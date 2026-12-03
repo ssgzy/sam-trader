@@ -58,11 +58,13 @@ def test_endpoints_and_safety_contract(tmp_path: Path):
         "timetable.json",
         {
             "available": True,
+            "bounds": {"minTs": 1700000000, "maxTs": 1800000000},
             "events": [
-                {"eventId": "m1", "swimlane": "macro", "symbols": ["SPY", "BTC"]},
-                {"eventId": "e1", "swimlane": "us_equity", "symbols": ["ANT"]},
+                {"eventId": "m1", "swimlane": "macro", "symbols": ["SPY", "BTC"], "occurredTs": 1750000000},
+                {"eventId": "e1", "swimlane": "us_equity", "symbols": ["ANT"], "occurredTs": 1760000000},
             ],
             "priceOverlay": {"BTC": [], "SPY": []},
+            "priceOverlayDaily": {"BTC": [], "SPY": []},
         },
     )
 
@@ -95,6 +97,8 @@ def test_endpoints_and_safety_contract(tmp_path: Path):
     assert len(client.get("/api/smart-money/intel?urgentOnly=true").json()["data"]["items"]) == 1
     assert len(client.get("/api/smart-money/equities?symbol=ANT").json()["data"]["items"]) == 1
     assert len(client.get("/api/smart-money/timetable?symbol=ANT").json()["data"]["events"]) == 1
+    assert len(client.get("/api/smart-money/timetable?startTs=1755000000&endTs=1765000000").json()["data"]["events"]) == 1
+    assert "priceOverlayDaily" in client.get("/api/smart-money/timetable").json()["data"]
 
 
 def test_stale_missing_and_method_not_allowed(tmp_path: Path):

@@ -221,6 +221,8 @@ def create_app(runtime_dir: Path | None = None, max_stale_seconds: int | None = 
     def get_timetable(
         symbol: str | None = Query(default=None, max_length=16),
         swimlane: str | None = Query(default=None, max_length=24),
+        startTs: int | None = Query(default=None, ge=0),
+        endTs: int | None = Query(default=None, ge=0),
     ) -> dict[str, Any]:
         raw = load_snapshot("timetable.json")
         data = dict(raw["data"])
@@ -231,6 +233,10 @@ def create_app(runtime_dir: Path | None = None, max_stale_seconds: int | None = 
         if swimlane:
             lane = swimlane.strip().lower()
             events = [e for e in events if str(e.get("swimlane", "")).lower() == lane]
+        if startTs is not None:
+            events = [e for e in events if (e.get("occurredTs") or 0) >= startTs]
+        if endTs is not None:
+            events = [e for e in events if (e.get("occurredTs") or 0) <= endTs]
         data["events"] = events
         return wrap(raw, data)
 

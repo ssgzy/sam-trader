@@ -589,12 +589,23 @@ export interface UpcomingHighlight {
   summary: string;
 }
 
+export interface TimetableBounds {
+  minTs: number;
+  maxTs: number;
+  earliestEventTs: number;
+  latestEventTs: number;
+  hourlyFromTs: number | null;
+  dailyFromTs: number | null;
+}
+
 export interface TimetableData {
   available: boolean;
   nowTs: number;
   nowIso: string;
+  bounds?: TimetableBounds;
   events: IntelEvent[];
   priceOverlay: Record<string, Array<[number, number]>>;
+  priceOverlayDaily?: Record<string, Array<[number, number]>>;
   upcomingHighlights: UpcomingHighlight[];
 }
 

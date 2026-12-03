@@ -311,7 +311,7 @@ def parse_market_cap(raw: str | None) -> float | None:
 def collect_crypto_1h(con: sqlite3.Connection) -> int:
     inserted = 0
     for sym, pair in (("BTC", "BTCUSDT"), ("ETH", "ETHUSDT"), ("SOL", "SOLUSDT")):
-        url = f"{BINANCE_ORIGIN}/api/v3/klines?symbol={pair}&interval=1h&limit=336"
+        url = f"{BINANCE_ORIGIN}/api/v3/klines?symbol={pair}&interval=1h&limit=1000"
         try:
             raw = http_get_bytes(url, timeout=10.0)
             rows = json.loads(raw.decode("utf-8"))
@@ -331,28 +331,46 @@ def collect_crypto_1h(con: sqlite3.Connection) -> int:
             batch,
         )
         inserted += len(batch)
-    # Trim > 21 days old 1h bars
-    cutoff = int(time.time()) - 21 * 86400
+    # Retain up to 90 days of 1h bars for historical Timetable zooming
+    cutoff = int(time.time()) - 90 * 86400
     con.execute("DELETE FROM bars_1h WHERE ts < ?", (cutoff,))
     con.commit()
     return inserted
 
 
-def collect_btc_1d_close_map() -> dict[str, float]:
-    url = f"{BINANCE_ORIGIN}/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=120"
-    try:
-        raw = http_get_bytes(url, timeout=10.0)
-        rows = json.loads(raw.decode("utf-8"))
-    except Exception:
-        return {}
-    out: dict[str, float] = {}
-    for k in rows:
-        if isinstance(k, list) and len(k) >= 5:
+def collect_crypto_1d(con: sqlite3.Connection) -> dict[str, float]:
+    """Fetch 200d daily candles for BTC/ETH/SOL into bars_1d and return BTC close map."""
+    now_i = int(time.time())
+    btc_out: dict[str, float] = {}
+    for sym, pair in (("BTC", "BTCUSDT"), ("ETH", "ETHUSDT"), ("SOL", "SOLUSDT")):
+        url = f"{BINANCE_ORIGIN}/api/v3/klines?symbol={pair}&interval=1d&limit=200"
+        try:
+            raw = http_get_bytes(url, timeout=10.0)
+            rows = json.loads(raw.decode("utf-8"))
+        except Exception:
+            continue
+        batch = []
+        for k in rows:
+            if not isinstance(k, list) or len(k) < 6:
+                continue
             dt_str = datetime.fromtimestamp(int(k[0]) // 1000, tz=UTC).strftime("%Y-%m-%d")
-            c = safe_float(k[4])
-            if c and c > 0:
-                out[dt_str] = c
-    return out
+            o, h, l, c, v = (safe_float(k[1]), safe_float(k[2]), safe_float(k[3]), safe_float(k[4]), safe_float(k[5]))
+            if None in (o, h, l, c, v) or c <= 0:
+                continue
+            batch.append((sym, dt_str, o, h, l, c, v, "USD", "Binance", now_i))
+            if sym == "BTC":
+                btc_out[dt_str] = c
+        if batch:
+            con.executemany(
+                """
+                INSERT OR REPLACE INTO bars_1d
+                (symbol, bar_date, open, high, low, close, volume, currency, exchange, updated_ts)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
+                """,
+                batch,
+            )
+    con.commit()
+    return btc_out
 
 
 def collect_intraday(con: sqlite3.Connection, watchlist: dict[str, Any]) -> dict[str, Any]:
@@ -364,7 +382,7 @@ def collect_intraday(con: sqlite3.Connection, watchlist: dict[str, Any]) -> dict
 
     for item in symbols_cfg:
         sym = str(item["symbol"]).upper()
-        rng = "14d" if sym in overlay_set else "5d"
+        rng = "60d" if sym in overlay_set else "5d"
         url = f"{YAHOO_ORIGIN}/v8/finance/chart/{sym}?range={rng}&interval=1h"
         try:
             raw = http_get_bytes(url, timeout=8.0)
@@ -413,7 +431,7 @@ def collect_earnings(con: sqlite3.Connection, watchlist_symbols: set[str]) -> in
     now_i = int(time.time())
     today = utc_now().date()
     saved = 0
-    for offset in range(-7, 15):
+    for offset in range(-21, 18):
         target_day = today + timedelta(days=offset)
         if target_day.weekday() >= 5:
             continue
@@ -462,8 +480,8 @@ def collect_earnings(con: sqlite3.Connection, watchlist_symbols: set[str]) -> in
             )
             saved += 1
         time.sleep(0.1)
-    # Prune > 30 days old earnings
-    old_cutoff = (today - timedelta(days=30)).isoformat()
+    # Prune > 120 days old earnings so historical timetable stays rich
+    old_cutoff = (today - timedelta(days=120)).isoformat()
     con.execute("DELETE FROM earnings_calendar WHERE report_date < ?", (old_cutoff,))
     con.commit()
     return saved
@@ -545,8 +563,8 @@ def rebuild_calendar_events(con: sqlite3.Connection, macro_path: Path) -> int:
         )
         count += 1
 
-    # 3. Deribit weekly/monthly BTC & ETH options expiry (Fridays 08:00 UTC, past 10d to +28d)
-    for offset in range(-10, 29):
+    # 3. Deribit weekly/monthly BTC & ETH options expiry (Fridays 08:00 UTC, past 120d to +45d)
+    for offset in range(-120, 46):
         day = today + timedelta(days=offset)
         if day.weekday() != 4:  # Friday
             continue
@@ -773,7 +791,7 @@ def collect_daily(con: sqlite3.Connection, watchlist: dict[str, Any], emit_phase
     symbols_cfg = watchlist.get("symbols") or []
     watchlist_set = {str(item["symbol"]).upper() for item in symbols_cfg}
 
-    btc_1d = collect_btc_1d_close_map()
+    btc_1d = collect_crypto_1d(con)
     bars_by_sym: dict[str, list[dict[str, Any]]] = {}
     meta_by_sym: dict[str, dict[str, Any]] = {}
     responses_evidence: list[dict[str, Any]] = []

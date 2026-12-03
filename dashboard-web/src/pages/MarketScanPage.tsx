@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import type { EChartsOption } from "echarts";
 import { RefreshCw } from "lucide-react";
 import { useApi } from "../lib/api";
@@ -10,12 +11,31 @@ import type { EquitiesData, EquityItem, OpportunitiesData, SmartMoneyEnvelope } 
 type EqSortKey = "change1dPct" | "change5dPct" | "change20dPct" | "rsi14" | "volatility20dPct" | "volumeRatio20d" | "rsVsSpy20dPct" | "corrBtc30d";
 
 export function MarketScanPage() {
-  const [marketTab, setMarketTab] = useState<"crypto" | "us">("crypto");
-  const [selectedCoin, setSelectedCoin] = useState<string>("BTC");
+  const [searchParams] = useSearchParams();
+  const [marketTab, setMarketTab] = useState<"crypto" | "us">(() =>
+    searchParams.get("tab") === "us" ? "us" : "crypto"
+  );
+  const [selectedCoin, setSelectedCoin] = useState<string>(() =>
+    searchParams.get("tab") !== "us" && searchParams.get("symbol") ? searchParams.get("symbol")!.toUpperCase() : "BTC"
+  );
 
   const [eqGroup, setEqGroup] = useState<string>("ALL");
   const [eqSort, setEqSort] = useState<{ key: EqSortKey; desc: boolean }>({ key: "change1dPct", desc: true });
-  const [selectedEq, setSelectedEq] = useState<string>("NVDA");
+  const [selectedEq, setSelectedEq] = useState<string>(() =>
+    searchParams.get("tab") === "us" && searchParams.get("symbol") ? searchParams.get("symbol")!.toUpperCase() : "NVDA"
+  );
+
+  useEffect(() => {
+    const tab = searchParams.get("tab");
+    const sym = searchParams.get("symbol")?.toUpperCase();
+    if (tab === "us") {
+      setMarketTab("us");
+      if (sym) setSelectedEq(sym);
+    } else if (tab === "crypto") {
+      setMarketTab("crypto");
+      if (sym) setSelectedCoin(sym);
+    }
+  }, [searchParams]);
 
   const opp = useApi<SmartMoneyEnvelope<OpportunitiesData>>("/api/smart-money/opportunities", 60000);
   const eqRes = useApi<SmartMoneyEnvelope<EquitiesData>>("/api/smart-money/equities", 60000);

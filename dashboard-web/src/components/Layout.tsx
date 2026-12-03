@@ -1,27 +1,27 @@
 import React, { useEffect, useState } from "react";
 import { NavLink, useLocation } from "react-router-dom";
-import { Menu, Moon, RefreshCw, Sun, X } from "lucide-react";
+import { Menu, Moon, RefreshCw, Search, Sun, X } from "lucide-react";
 import { ALL_NAV_ITEMS, NAV_GROUPS } from "../navigation";
 import { useApi } from "../lib/api";
+import type { ConsoleTheme } from "../lib/theme";
 import type { SmartMoneyEnvelope, SmartMoneyHealthData, SystemStatusPayload } from "../types/api";
 
-export function Layout({ children }: { children: React.ReactNode }) {
+export function Layout({
+  theme,
+  onToggleTheme,
+  onOpenCommand,
+  children,
+}: {
+  theme: ConsoleTheme;
+  onToggleTheme: () => void;
+  onOpenCommand: () => void;
+  children: React.ReactNode;
+}) {
   const location = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [theme, setTheme] = useState<"light" | "dark">(() => {
-    const saved = window.localStorage.getItem("sam-theme");
-    return saved === "dark" ? "dark" : "light";
-  });
 
   const sys = useApi<SystemStatusPayload>("/api/system/status", 30000);
   const smHealth = useApi<SmartMoneyEnvelope<SmartMoneyHealthData>>("/api/smart-money/health", 30000);
-
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    window.localStorage.setItem("sam-theme", theme);
-    const meta = document.querySelector("meta[name='theme-color']");
-    meta?.setAttribute("content", theme === "dark" ? "#080b0c" : "#f7f8f4");
-  }, [theme]);
 
   useEffect(() => {
     setSidebarOpen(false);
@@ -29,7 +29,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
   }, [location.pathname]);
 
   const currentNav =
-    ALL_NAV_ITEMS.find((item) => location.pathname === item.path) || ALL_NAV_ITEMS[0];
+    ALL_NAV_ITEMS.find((item) => location.pathname === item.path) || ALL_NAV_ITEMS[1];
 
   const piOnline = Boolean(sys.data && sys.data.node.status === "online");
   const smHealthy = smHealth.data?.data?.overall === "healthy" && !smHealth.data.stale;
@@ -44,11 +44,11 @@ export function Layout({ children }: { children: React.ReactNode }) {
     <div className="app-shell">
       <aside className={`sidebar ${sidebarOpen ? "open" : ""}`}>
         <div className="brand-row">
-          <NavLink className="brand" to="/overview">
+          <NavLink className="brand" to="/">
             <span className="brand-mark">S</span>
             <span>
               <strong>Sam Trader</strong>
-              <small>INTELLIGENCE V2</small>
+              <small>CONSOLE V2</small>
             </span>
           </NavLink>
           <button
@@ -71,6 +71,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   <NavLink
                     key={item.id}
                     to={item.path}
+                    end={item.path === "/"}
                     className={({ isActive }) => `nav-link ${isActive ? "active" : ""}`}
                   >
                     <span className="nav-icon">{item.code}</span>
@@ -88,7 +89,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <div className="safety-lock">
           <div className="safety-lock__head">
             <span className="status-beacon" />
-            <strong>DRY-RUN & READ-ONLY</strong>
+            <strong>DRY-RUN &amp; READ-ONLY</strong>
           </div>
           <p>真实下单、交易所密钥与资金权限已物理隔离；网页端仅做情报研究与模拟复盘。</p>
           <span>HUMAN APPROVAL REQUIRED</span>
@@ -114,6 +115,19 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="topbar__right">
+            <button
+              type="button"
+              className="jump-trigger"
+              style={{ width: 220, minWidth: 160, height: 34 }}
+              onClick={onOpenCommand}
+              aria-label="打开全局快搜"
+            >
+              <Search size={13} />
+              <span>快搜标的 / 模块…</span>
+              <span className="jump-trigger__keys">
+                <kbd className="kbd-cap">⌘K</kbd>
+              </span>
+            </button>
             <div className="sync-indicator">
               <span className={`status-beacon ${beaconTone}`} />
               <div>
@@ -134,11 +148,11 @@ export function Layout({ children }: { children: React.ReactNode }) {
             </button>
             <button
               className="theme-toggle"
-              onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+              onClick={onToggleTheme}
               aria-label="切换明暗主题"
             >
               {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
-              <span>{theme === "dark" ? "LIGHT" : "DARK"}</span>
+              <span>{theme === "dark" ? "PAPER" : "GRAPHITE"}</span>
             </button>
           </div>
         </header>
@@ -146,20 +160,20 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <div className="mode-banner">
           <span>READ-ONLY / DRY-RUN</span>
           <p>
-            Sam Trader × Smart Money V2 融合工作台：树莓派实时只读数据已接通，无实盘下单接口。
+            Sam Trader × Smart Money V2 融合工作台 · Hallmark Console 仪器界面 · 零实盘下单接口
           </p>
-          <span>PHASE 1 LIVE</span>
+          <span>PHASE 2.5 LIVE</span>
         </div>
 
         <main className="main-content">{children}</main>
 
         <footer className="app-footer">
-          <span>Sam Trader V2 · Intelligence OS</span>
+          <span>Sam Trader V2 · Console Intelligence OS</span>
           <span>
             PI: {piOnline ? `HEALTH ${sys.data?.node.health}/100` : "CHECKING"} · SMART MONEY:{" "}
             {smHealth.data?.data ? `${smHealth.data.data.checks.length} CHECKS (${smHealth.data.data.overall.toUpperCase()})` : "CHECKING"}
           </span>
-          <span>REACT + VITE · ZERO LIVE CAPITAL</span>
+          <span>HALLMARK CONSOLE · ZERO LIVE CAPITAL</span>
         </footer>
       </div>
 

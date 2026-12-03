@@ -290,19 +290,29 @@ def export_whales(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], l
             }
             recent_fills.append(item)
 
-        # Significant fills for overview timeline (>= $50k or |pnl| >= $5k)
+        # Significant fills across history (>= $150k or |pnl| >= $15k, bucketed per 6h per whale+coin)
+        cutoff_120d = now_ts() - 120 * 86400
         big_fills = con.execute(
             """
             SELECT tid, addr, ts, coin, dir, sz, px, pnl
             FROM fills
-            WHERE ABS(sz * px) >= 100000 OR ABS(pnl) >= 10000
-            ORDER BY ts DESC LIMIT 15
+            WHERE ABS(sz * px) >= 150000 OR ABS(pnl) >= 15000
+            ORDER BY ts DESC LIMIT 800
             """
         ).fetchall()
+        fill_buckets: set[tuple[str, str, int]] = set()
+        fill_events_added = 0
         for r in big_fills:
             fts = normalize_ts(r["ts"])
+            if not fts or fts < cutoff_120d:
+                continue
             addr = str(r["addr"] or "").lower()
             alias = str(by_addr.get(addr, {}).get("alias") or short_addr(addr))
+            coin_sym = str(r["coin"]).split(":")[-1]
+            bucket_key = (alias, coin_sym, int(fts // (6 * 3600)))
+            if bucket_key in fill_buckets:
+                continue
+            fill_buckets.add(bucket_key)
             notional = abs(safe_float(r["sz"]) * safe_float(r["px"]))
             pnl = safe_float(r["pnl"])
             direction_str = str(r["dir"])
@@ -314,7 +324,7 @@ def export_whales(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], l
                     "sourceName": alias,
                     "swimlane": "whale",
                     "market": "crypto",
-                    "symbols": [str(r["coin"]).split(":")[-1]],
+                    "symbols": [coin_sym],
                     "title": f"{alias} {direction_str} {r['coin']} (${notional:,.0f})",
                     "summary": f"成交价 {safe_float(r['px']):,.2f} · 已实现 PnL {pnl:+,.0f} USD" if pnl else f"成交价 {safe_float(r['px']):,.2f}",
                     "occurredAt": iso_from_ts(fts),
@@ -325,29 +335,34 @@ def export_whales(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], l
                     "impactWindow": {"leadMinutes": 0, "decayMinutes": 240, "source": "taxonomy_default"},
                 }
             )
+            fill_events_added += 1
+            if fill_events_added >= 100:
+                break
 
         # Recent ledger
         ledger_rows = con.execute(
-            "SELECT hash, addr, ts, kind, usd, token, dest FROM ledger ORDER BY ts DESC LIMIT 60"
+            "SELECT hash, addr, ts, kind, usd, token, dest FROM ledger ORDER BY ts DESC LIMIT 160"
         ).fetchall()
-        for r in ledger_rows:
+        ledger_events_added = 0
+        for idx, r in enumerate(ledger_rows):
             lts = normalize_ts(r["ts"])
             addr = str(r["addr"] or "").lower()
             alias = str(by_addr.get(addr, {}).get("alias") or short_addr(addr))
             usd = safe_float(r["usd"])
-            recent_ledger.append(
-                {
-                    "hash": short_addr(str(r["hash"])),
-                    "alias": alias,
-                    "ts": lts,
-                    "time": iso_from_ts(lts),
-                    "kind": str(r["kind"]),
-                    "usd": round(usd, 2),
-                    "token": str(r["token"] or "USDC"),
-                    "dest": short_addr(str(r["dest"] or "")),
-                }
-            )
-            if usd >= 500_000 and len([e for e in timeline_events if e["eventId"].startswith("hl:ledger:")]) < 8:
+            if idx < 60:
+                recent_ledger.append(
+                    {
+                        "hash": short_addr(str(r["hash"])),
+                        "alias": alias,
+                        "ts": lts,
+                        "time": iso_from_ts(lts),
+                        "kind": str(r["kind"]),
+                        "usd": round(usd, 2),
+                        "token": str(r["token"] or "USDC"),
+                        "dest": short_addr(str(r["dest"] or "")),
+                    }
+                )
+            if lts and lts >= cutoff_120d and usd >= 500_000 and ledger_events_added < 40:
                 timeline_events.append(
                     {
                         "eventId": f"hl:ledger:{str(r['hash'])[:16]}",
@@ -366,6 +381,7 @@ def export_whales(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], l
                         "impactWindow": {"leadMinutes": 0, "decayMinutes": 360, "source": "taxonomy_default"},
                     }
                 )
+                ledger_events_added += 1
     finally:
         con.close()
 
@@ -473,9 +489,10 @@ def export_opportunities(sm_root: Path) -> tuple[dict[str, Any], list[dict[str, 
                     histogram["lt60"] += 1
 
             log_rows = calib_con.execute(
-                "SELECT ts, coin, dir, total, parts, price, regime, why FROM score_log ORDER BY ts DESC LIMIT 80"
+                "SELECT ts, coin, dir, total, parts, price, regime, why FROM score_log ORDER BY ts DESC LIMIT 400"
             ).fetchall()
-            for r in log_rows:
+            score_buckets: set[tuple[str, int]] = set()
+            for idx, r in enumerate(log_rows):
                 ts = normalize_ts(r["ts"])
                 coin = str(r["coin"]).upper()
                 try:
@@ -499,28 +516,32 @@ def export_opportunities(sm_root: Path) -> tuple[dict[str, Any], list[dict[str, 
                     "isRangeRegime": abs(safe_float(r["regime"], 999.0)) <= 3.0 if r["regime"] is not None else False,
                     "why": why_list,
                 }
-                score_logs.append(rec)
+                if idx < 80:
+                    score_logs.append(rec)
                 if coin not in latest_score_by_coin:
                     latest_score_by_coin[coin] = rec
-                if total >= 65 and len(timeline_events) < 10:
-                    timeline_events.append(
-                        {
-                            "eventId": f"hunt:score:{coin}:{int(ts or 0)}",
-                            "source": "hunt_signal",
-                            "sourceName": "Smart Money 评分",
-                            "swimlane": "signal",
-                            "market": "crypto",
-                            "symbols": [coin],
-                            "title": f"{coin} {str(r['dir']).upper()} 机会评分 {total:.1f}（{verdict}）",
-                            "summary": " · ".join(why_list[:2]) or "六维模型扫描产出",
-                            "occurredAt": iso_from_ts(ts),
-                            "occurredTs": ts,
-                            "isScheduled": False,
-                            "direction": "bullish" if str(r["dir"]).lower() == "long" else "bearish",
-                            "severity": "critical" if total >= 85 else "high" if total >= 70 else "medium",
-                            "impactWindow": {"leadMinutes": 0, "decayMinutes": 240, "source": "taxonomy_default"},
-                        }
-                    )
+                if ts and total >= 65 and len(timeline_events) < 60:
+                    sb = (coin, int(ts // (4 * 3600)))
+                    if sb not in score_buckets:
+                        score_buckets.add(sb)
+                        timeline_events.append(
+                            {
+                                "eventId": f"hunt:score:{coin}:{int(ts)}",
+                                "source": "hunt_signal",
+                                "sourceName": "Smart Money 评分",
+                                "swimlane": "signal",
+                                "market": "crypto",
+                                "symbols": [coin],
+                                "title": f"{coin} {str(r['dir']).upper()} 机会评分 {total:.1f}（{verdict}）",
+                                "summary": " · ".join(why_list[:2]) or "六维模型扫描产出",
+                                "occurredAt": iso_from_ts(ts),
+                                "occurredTs": ts,
+                                "isScheduled": False,
+                                "direction": "bullish" if str(r["dir"]).lower() == "long" else "bearish",
+                                "severity": "critical" if total >= 85 else "high" if total >= 70 else "medium",
+                                "impactWindow": {"leadMinutes": 0, "decayMinutes": 240, "source": "taxonomy_default"},
+                            }
+                        )
         finally:
             calib_con.close()
 
@@ -830,6 +851,8 @@ def export_traders(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], 
         ).fetchall()
         for r in close_rows:
             cts = normalize_ts(r["close_time"])
+            if not cts or cts <= 0:
+                continue
             code = str(r["code"])
             alias = str(okx_meta.get(code, {}).get("alias") or code[:8])
             pnl = safe_float(r["pnl"])
@@ -846,7 +869,7 @@ def export_traders(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], 
                     "pnlRatioPct": round(ratio, 2),
                 }
             )
-            if abs(pnl) >= 300 and len(timeline_events) < 6:
+            if abs(pnl) >= 300 and len(timeline_events) < 40:
                 sym = str(r["inst_id"]).split("-")[0]
                 timeline_events.append(
                     {
@@ -983,8 +1006,14 @@ def export_intel(sm_root: Path, tg_db_path: Path, cfg: dict[str, Any]) -> tuple[
     urgent_count = sum(1 for item in items if item["urgent"])
 
     timeline_events = []
+    intel_buckets: set[tuple[str, int]] = set()
     for item in items:
-        if item["urgent"] or len(timeline_events) < 8:
+        ts_val = item["ts"]
+        if not ts_val:
+            continue
+        ib = (item["source"], int(ts_val // (4 * 3600)))
+        if item["urgent"] or (ib not in intel_buckets and len(timeline_events) < 80):
+            intel_buckets.add(ib)
             timeline_events.append(
                 {
                     "eventId": f"intel:{item['id']}",
@@ -997,14 +1026,14 @@ def export_intel(sm_root: Path, tg_db_path: Path, cfg: dict[str, Any]) -> tuple[
                     "summary": f"紧急命中: {', '.join(item['urgentMatches'])}" if item["urgentMatches"] else item["source"],
                     "url": item["url"],
                     "occurredAt": item["time"],
-                    "occurredTs": item["ts"],
+                    "occurredTs": ts_val,
                     "isScheduled": False,
                     "direction": "bearish" if item["urgent"] else "neutral",
                     "severity": "critical" if item["urgent"] else "low",
-                    "impactWindow": {"leadMinutes": 0, "decayMinutes": 720 if item["urgent"] else 120, "source": "taxonomy_default"},
+                    "impactWindow": {"leadMinutes": 0, "decayMinutes": 720 if item["urgent"] else 180, "source": "taxonomy_default"},
                 }
             )
-            if len(timeline_events) >= 12:
+            if len(timeline_events) >= 80:
                 break
 
     sources_list = sorted(source_stats.values(), key=lambda x: x["latestTs"] or 0, reverse=True)
@@ -1193,11 +1222,12 @@ def export_equities_and_timetable(
                 }
             )
 
-        # BTC 1d reference from bars_1h (daily last close) for 30d comparison
-        btc_daily_map: dict[str, float] = {}
-        for r in con.execute("SELECT ts, close FROM bars_1h WHERE symbol='BTC' ORDER BY ts ASC"):
-            d_str = datetime.fromtimestamp(int(r["ts"]), tz=UTC).strftime("%Y-%m-%d")
-            btc_daily_map[d_str] = safe_float(r["close"])
+        # BTC 1d reference (prefer bars_1d collected from Binance 200d, fallback to bars_1h)
+        btc_daily_map: dict[str, float] = {b["date"]: b["close"] for b in raw_bars_by_sym.get("BTC", [])}
+        if not btc_daily_map:
+            for r in con.execute("SELECT ts, close FROM bars_1h WHERE symbol='BTC' ORDER BY ts ASC"):
+                d_str = datetime.fromtimestamp(int(r["ts"]), tz=UTC).strftime("%Y-%m-%d")
+                btc_daily_map[d_str] = safe_float(r["close"])
         spy_daily_map = {b["date"]: b["close"] for b in raw_bars_by_sym.get("SPY", [])}
 
         items_out: list[dict[str, Any]] = []
@@ -1299,9 +1329,9 @@ def export_equities_and_timetable(
                 }
             )
 
-        # Calendar events (past 10d through next 21d)
-        min_cal = now_i - 10 * 86400
-        max_cal = now_i + 21 * 86400
+        # Calendar events (past 120d through next 45d for historical + future zoomable timetable)
+        min_cal = now_i - 120 * 86400
+        max_cal = now_i + 45 * 86400
         cal_events: list[dict[str, Any]] = []
         for r in con.execute(
             "SELECT * FROM calendar_events WHERE occurred_ts BETWEEN ? AND ? ORDER BY occurred_ts ASC",
@@ -1335,19 +1365,52 @@ def export_equities_and_timetable(
                 }
             )
 
-        # 1h price overlay series (past 14 days)
-        overlay_cutoff = now_i - 14 * 86400
+        # 1h price overlay series (past 60 days)
+        overlay_cutoff = now_i - 60 * 86400
         price_overlay: dict[str, list[list[float]]] = collections.defaultdict(list)
+        min_1h_ts: int | None = None
         for r in con.execute(
             "SELECT symbol, ts, close FROM bars_1h WHERE ts >= ? ORDER BY symbol, ts ASC",
             (overlay_cutoff,),
         ):
-            price_overlay[str(r["symbol"])].append([int(r["ts"]), round(safe_float(r["close"]), 4)])
+            ts_v = int(r["ts"])
+            if min_1h_ts is None or ts_v < min_1h_ts:
+                min_1h_ts = ts_v
+            price_overlay[str(r["symbol"])].append([ts_v, round(safe_float(r["close"]), 4)])
+
+        # 1d price overlay series (past 180 days) for multi-month historical pan/zoom & homepage hero chart
+        daily_cutoff = now_i - 185 * 86400
+        price_overlay_daily: dict[str, list[list[float]]] = {}
+        min_1d_ts: int | None = None
+        for sym_k, bars_list in raw_bars_by_sym.items():
+            pts_d: list[list[float]] = []
+            for b in bars_list:
+                try:
+                    # 21:00 UTC aligns nicely with US close & daily crypto progression
+                    dt_d = datetime.strptime(b["date"], "%Y-%m-%d").replace(hour=21, tzinfo=UTC)
+                    ts_d = int(dt_d.timestamp())
+                except ValueError:
+                    continue
+                if ts_d >= daily_cutoff:
+                    if min_1d_ts is None or ts_d < min_1d_ts:
+                        min_1d_ts = ts_d
+                    pts_d.append([ts_d, round(safe_float(b["close"]), 4)])
+            if pts_d:
+                price_overlay_daily[sym_k] = pts_d
     finally:
         con.close()
 
-    all_tt_events = cal_events + sm_events
+    # Preserve all calendar events (historical + future) alongside up to 340 smart-money events (total <= 500)
+    capped_sm = sorted(sm_events, key=lambda e: e.get("occurredTs") or 0, reverse=True)[:340]
+    all_tt_events = cal_events + capped_sm
     all_tt_events.sort(key=lambda e: e.get("occurredTs") or 0, reverse=True)
+    all_tt_events = all_tt_events[:500]
+
+    ev_ts_vals = [int(e["occurredTs"]) for e in all_tt_events if e.get("occurredTs")]
+    earliest_ev_ts = min(ev_ts_vals) if ev_ts_vals else now_i - 90 * 86400
+    latest_ev_ts = max(ev_ts_vals) if ev_ts_vals else now_i + 30 * 86400
+    min_bound_ts = min(t for t in (min_1d_ts, earliest_ev_ts, now_i - 120 * 86400) if t is not None)
+    max_bound_ts = max(latest_ev_ts + 2 * 86400, now_i + 35 * 86400)
 
     upcoming_highlights = [
         {
@@ -1363,7 +1426,7 @@ def export_equities_and_timetable(
         }
         for e in sorted(cal_events, key=lambda x: x["occurredTs"])
         if (e["occurredTs"] or 0) >= now_i - 3600
-    ][:8]
+    ][:12]
 
     anchor_syms = ("SPY", "QQQ", "NVDA", "ANT", "SKHY", "MSTR")
     items_by_sym = {i["symbol"]: i for i in items_out}
@@ -1381,8 +1444,17 @@ def export_equities_and_timetable(
         "available": bool(all_tt_events),
         "nowTs": now_i,
         "nowIso": iso_from_ts(now_i),
-        "events": all_tt_events[:140],
+        "bounds": {
+            "minTs": min_bound_ts,
+            "maxTs": max_bound_ts,
+            "earliestEventTs": earliest_ev_ts,
+            "latestEventTs": latest_ev_ts,
+            "hourlyFromTs": min_1h_ts,
+            "dailyFromTs": min_1d_ts,
+        },
+        "events": all_tt_events,
         "priceOverlay": dict(price_overlay),
+        "priceOverlayDaily": price_overlay_daily,
         "upcomingHighlights": upcoming_highlights,
     }
     overview_eq_summary = {
