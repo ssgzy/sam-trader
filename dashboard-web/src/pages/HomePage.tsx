@@ -262,7 +262,7 @@ export function HomePage({
     stratRes.refresh();
   };
 
-  const workspaceModules = useMemo(() => ALL_NAV_ITEMS.filter((n) => n.id !== "home"), []);
+  const workspaceModules = useMemo(() => ALL_NAV_ITEMS.filter((n) => n.id !== "home" && n.id !== "console"), []);
   const btcCorrLeaders = useMemo(() => {
     return [...(eqData?.items || [])]
       .filter((i) => i.corrBtc30d !== null)
@@ -281,10 +281,12 @@ export function HomePage({
                 <span className="brand-mark">S</span>
                 <span>
                   <strong>Sam Trader</strong>
-                  <small>CONSOLE OS · V2</small>
+                  <small>CONSOLE DECK · /console</small>
                 </span>
               </Link>
-              <StatusChip text="DRY-RUN · READ-ONLY" tone="good" />
+              <Link className="button" style={{ minHeight: 28, padding: "0 9px", fontSize: 11.5 }} to="/">
+                ← 项目主页
+              </Link>
             </div>
 
             <div className="console-bar__part console-bar__center">

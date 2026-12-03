@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { Layout } from "./components/Layout";
 import { CommandPalette } from "./components/CommandPalette";
 import { useConsoleTheme } from "./lib/theme";
+import { LandingPage } from "./pages/LandingPage";
 import { HomePage } from "./pages/HomePage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { TimetablePage } from "./pages/TimetablePage";
@@ -51,6 +52,16 @@ function AppRoutes() {
       <Routes>
         <Route
           path="/"
+          element={
+            <LandingPage
+              theme={theme}
+              onToggleTheme={toggleTheme}
+              onOpenCommand={() => setCmdOpen(true)}
+            />
+          }
+        />
+        <Route
+          path="/console"
           element={
             <HomePage
               theme={theme}
