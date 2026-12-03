@@ -57,14 +57,24 @@ interface StreamEvent {
 }
 
 const MARKET_EVENTS: StreamEvent[] = [
-  { name: "whale.long.btc", raw: '{"src":"hl","sym":"BTC","usd":640000}' },
-  { name: "equity.ant.1h", raw: '{"src":"yahoo","sym":"ANT","ccy":"USD"}' },
-  { name: "score.eth.78", raw: '{"src":"sm6d","sym":"ETH","dir":"long"}' },
-  { name: "macro.nfp.utc", raw: '{"src":"bls","ev":"NFP","sev":"crit"}' },
-  { name: "equity.skhy.1d", raw: '{"src":"yahoo","sym":"SKHY","grp":"ai"}' },
-  { name: "xmon.urgent", raw: '{"src":"xmon","tag":"hack","lane":"int"}' },
-  { name: "duckdb.snap.v4", raw: '{"src":"p4","rows":515,"stale":false}' },
-  { name: "deribit.opex", raw: '{"src":"opex","sym":"BTC","utc":"08:00"}' },
+  { name: "BTC", raw: "BTC · CRYPTO" },
+  { name: "NVDA", raw: "NVDA · NASDAQ" },
+  { name: "ETH", raw: "ETH · CRYPTO" },
+  { name: "SPY", raw: "SPY · S&P500" },
+  { name: "SOL", raw: "SOL · CRYPTO" },
+  { name: "QQQ", raw: "QQQ · NASDAQ" },
+  { name: "ANT", raw: "ANT · NASDAQ" },
+  { name: "SKHY", raw: "SKHY · SEMI" },
+  { name: "TSLA", raw: "TSLA · NASDAQ" },
+  { name: "MSTR", raw: "MSTR · CRYPTO" },
+  { name: "TSM", raw: "TSM · NYSE" },
+  { name: "HYPE", raw: "HYPE · ONCHAIN" },
+  { name: "AAPL", raw: "AAPL · NASDAQ" },
+  { name: "MSFT", raw: "MSFT · NASDAQ" },
+  { name: "AVGO", raw: "AVGO · SEMI" },
+  { name: "COIN", raw: "COIN · NASDAQ" },
+  { name: "XRP", raw: "XRP · CRYPTO" },
+  { name: "GLD", raw: "GLD · MACRO" },
 ];
 
 interface Packet {
@@ -237,13 +247,18 @@ export function WireFieldCanvas({
       spawned = 0;
       const span = Math.max(10, cols - gate);
       const plan = [
-        { lane: 0, ev: 0, x: cols * 0.12 },
-        { lane: 0, ev: 4, x: gate + span * 0.36 },
-        { lane: 1, ev: 1, x: gate + span * 0.08 },
-        { lane: 2, ev: 2, x: gate - 16 },
-        { lane: 3, ev: 3, x: gate + span * 0.24, guarded: true, state: "wait" as const, w: 0.35 },
-        { lane: 4, ev: 5, x: gate - 30 },
-        { lane: 4, ev: 6, x: gate + span * 0.44 },
+        { lane: 0, ev: 0, x: cols * 0.14 },
+        { lane: 0, ev: 5, x: gate + span * 0.38 },
+        { lane: 1, ev: 1, x: gate + span * 0.1 },
+        { lane: 1, ev: 8, x: cols * 0.28 },
+        { lane: 2, ev: 2, x: gate - 14 },
+        { lane: 2, ev: 6, x: gate + span * 0.56 },
+        { lane: 3, ev: 3, x: cols * 0.2 },
+        { lane: 3, ev: 7, x: gate + span * 0.26, guarded: true, state: "wait" as const, w: 0.35 },
+        { lane: 4, ev: 4, x: gate - 26 },
+        { lane: 4, ev: 9, x: gate + span * 0.46 },
+        { lane: 5, ev: 10, x: cols * 0.1 },
+        { lane: 5, ev: 11, x: gate + span * 0.2 },
       ];
       plan.forEach((p) => {
         if (p.lane < nb) {
@@ -392,10 +407,10 @@ export function WireFieldCanvas({
           laneNext[i] = now + 0.6;
           continue;
         }
-        const guarded = !packets.some((p) => p.guarded && p.state !== "deliver" && p.x < cols) && spawned % 4 === 1;
+        const guarded = !packets.some((p) => p.guarded && p.state !== "deliver" && p.x < cols) && spawned % 6 === 2;
         const ev = MARKET_EVENTS[(spawned * 3 + i) % MARKET_EVENTS.length];
-        packets.push(makePacket(i, ev, -ev.raw.length - 8, { guarded }));
-        laneNext[i] = now + 3.2 + ((spawned * 1.7 + i * 0.9) % 3.8);
+        packets.push(makePacket(i, ev, -ev.raw.length - 6, { guarded }));
+        laneNext[i] = now + 2.4 + ((spawned * 1.5 + i * 0.8) % 2.8);
       }
     }
 
@@ -517,20 +532,20 @@ export function WireFieldCanvas({
       ctx.font = `500 13px ${MONO}`;
       const end = x0 + p.ls + p.label.length;
       if (p.state === "stutter") {
-        " DRY".split("").forEach((ch, i) => cellText(ch, end + i, row, C.warn, 1));
+        " ···".split("").forEach((ch, i) => cellText(ch, end + i, row, C.warn, 1));
       } else if (p.state === "wait") {
-        const G = 16;
+        const G = 12;
         const w = Math.round(G * Math.max(0, 1 - (now - p.since) / 2.4));
         ctx.globalAlpha = 1;
         ctx.fillStyle = C.paper;
-        ctx.fillRect(end * CW, (row - 1) * CH, (w + 9) * CW, CH * 3);
-        " DRY-RUN".split("").forEach((ch, i) => cellText(ch, end + i, row, C.warn, 1));
-        for (let i = 0; i < w; i++) cellText("┄", end + 9 + i, row, C.warn, 0.55);
-        cellText("┤", end + 9 + w, row, C.warn, 0.9);
+        ctx.fillRect(end * CW, (row - 1) * CH, (w + 7) * CW, CH * 3);
+        " SYNC".split("").forEach((ch, i) => cellText(ch, end + i, row, C.warn, 1));
+        for (let i = 0; i < w; i++) cellText("┄", end + 6 + i, row, C.warn, 0.55);
+        cellText("┤", end + 6 + w, row, C.warn, 0.9);
       } else if (p.state === "deliver") {
         " ✓".split("").forEach((ch, i) => cellText(ch, end + i, row, C.ok, p.alpha));
       } else if (p.checked) {
-        " OK".split("").forEach((ch, i) => cellText(ch, end + i, row, C.ok, 1));
+        " ·".split("").forEach((ch, i) => cellText(ch, end + i, row, C.ok, 1));
       }
       ctx.globalAlpha = 1;
     }
@@ -587,10 +602,10 @@ export function WireFieldCanvas({
       ctx.font = `500 13px ${MONO}`;
       ctx.textBaseline = "middle";
       if (wide) {
-        caption("sam-trader.pi", gate, gTop - 1, "center");
-        caption("read-only console →", cols - 3, gTop - 1, "right");
+        caption("CRYPTO × US", gate, gTop - 1, "center");
+        caption("LIVE STREAM →", cols - 3, gTop - 1, "right");
       } else {
-        caption("sam-trader", gate, gTop - 1, "center");
+        caption("MARKETS", gate, gTop - 1, "center");
       }
       for (const p of packets) drawPacket(p, now);
     }
