@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sam-research-core"
+version = "0.1.0"
+description = "Immutable research fact store and DuckDB read models for Sam Trader"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+authors = [{ name = "Sam Trader" }]
+dependencies = [
+  "duckdb==1.4.3",
+  "pytz==2025.2",
+]
+
+[project.optional-dependencies]
+test = [
+  "pytest>=8,<10",
+]
+
+[project.scripts]
+sam-research-core = "sam_research_core.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sam_research_core"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]

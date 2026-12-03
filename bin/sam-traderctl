@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+IFS=$'\n\t'
+
+ROOT="/srv/sam-trader"
+cd "$ROOT"
+
+source "$ROOT/.env"
+PORT="${SAM_TRADER_HOST_PORT:-8080}"
+CONFIG="/freqtrade/user_data/config.json"
+STRATEGY="SamDryRunBaselineV1"
+AUDIT="$ROOT/audit/operations.log"
+
+mkdir -p "$(dirname "$AUDIT")"
+printf '%s user=%q command=%q args=%q\n' \
+  "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
+  "${USER:-unknown}" \
+  "${1:-help}" \
+  "${*:2}" >> "$AUDIT"
+
+usage() {
+  cat <<'EOF'
+Usage: sam-traderctl <command> [arguments]
+
+Safe commands:
+  status                    Container, API, resources, and dry-run checks
+  logs [lines]              Show recent Freqtrade logs (default 120)
+  validate                  Validate Compose, config, and strategy loading
+  start                     Start dry-run container only
+  stop                      Gracefully stop the dry-run container
+  restart                   Restart dry-run container
+  download [days]           Download 1h/4h BTC and ETH data (default 730)
+  backtest [timerange]      Backtest baseline strategy with protections
+  lookahead [timerange]     Run Freqtrade lookahead analysis
+  recursive [timerange]     Run Freqtrade recursive analysis
+  manifest                  Verify deployment file hashes
+  help                      Show this help
+
+Hard restrictions:
+  - This tool refuses to run when config.json does not contain "dry_run": true.
+  - It never accepts or writes exchange API keys.
+  - It does not expose force-entry, live mode, leverage, futures, or withdrawals.
+EOF
+}
+
+assert_dry_run() {
+  python3 - "$ROOT/freqtrade/user_data/config.json" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as handle:
+    config = json.load(handle)
+
+if config.get("dry_run") is not True:
+    raise SystemExit("REFUSED: dry_run is not exactly true.")
+if config.get("trading_mode") != "spot":
+    raise SystemExit("REFUSED: trading_mode is not spot.")
+if config.get("force_entry_enable") is not False:
+    raise SystemExit("REFUSED: force_entry_enable must remain false.")
+if config.get("exchange", {}).get("key"):
+    raise SystemExit("REFUSED: exchange.key must remain empty in V1.")
+if config.get("exchange", {}).get("secret"):
+    raise SystemExit("REFUSED: exchange.secret must remain empty in V1.")
+PY
+}
+
+default_timerange() {
+  local start end
+  start="$(date -u -d '730 days ago' +%Y%m%d)"
+  end="$(date -u +%Y%m%d)"
+  printf '%s-%s' "$start" "$end"
+}
+
+case "${1:-help}" in
+  status)
+    assert_dry_run
+    docker compose ps
+    printf '\nAPI ping:\n'
+    curl -fsS "http://127.0.0.1:${PORT}/api/v1/ping" || true
+    printf '\n\nHost resources:\n'
+    free -h
+    df -h "$ROOT"
+    printf '\nThermal/throttle:\n'
+    command -v vcgencmd >/dev/null 2>&1 && vcgencmd measure_temp || true
+    command -v vcgencmd >/dev/null 2>&1 && vcgencmd get_throttled || true
+    printf '\nConfiguration safety:\n'
+    python3 - <<'PY'
+import json
+from pathlib import Path
+
+p = Path("/srv/sam-trader/freqtrade/user_data/config.json")
+c = json.loads(p.read_text())
+print({
+    "dry_run": c.get("dry_run"),
+    "trading_mode": c.get("trading_mode"),
+    "force_entry_enable": c.get("force_entry_enable"),
+    "exchange": c.get("exchange", {}).get("name"),
+    "pairs": c.get("exchange", {}).get("pair_whitelist"),
+})
+PY
+    ;;
+
+  logs)
+    lines="${2:-120}"
+    [[ "$lines" =~ ^[0-9]+$ ]] || { echo "lines must be numeric" >&2; exit 2; }
+    docker compose logs --tail="$lines" freqtrade
+    ;;
+
+  validate)
+    assert_dry_run
+    docker compose config -q
+    docker compose run --rm freqtrade \
+      show-config \
+      --config "$CONFIG"
+    docker compose run --rm freqtrade \
+      list-strategies \
+      --config "$CONFIG"
+    ;;
+
+  start)
+    assert_dry_run
+    docker compose up -d freqtrade
+    ;;
+
+  stop)
+    docker compose stop -t 45 freqtrade
+    ;;
+
+  restart)
+    assert_dry_run
+    docker compose restart -t 45 freqtrade
+    ;;
+
+  download)
+    assert_dry_run
+    days="${2:-730}"
+    [[ "$days" =~ ^[0-9]+$ ]] || { echo "days must be numeric" >&2; exit 2; }
+    docker compose run --rm freqtrade \
+      download-data \
+      --config "$CONFIG" \
+      --pairs BTC/USDT ETH/USDT \
+      --timeframes 1h 4h \
+      --days "$days" \
+      --data-format-ohlcv feather
+    ;;
+
+  backtest)
+    assert_dry_run
+    timerange="${2:-$(default_timerange)}"
+    docker compose run --rm freqtrade \
+      backtesting \
+      --config "$CONFIG" \
+      --strategy "$STRATEGY" \
+      --timeframe 4h \
+      --timerange "$timerange" \
+      --enable-protections \
+      --cache none
+    ;;
+
+  lookahead)
+    assert_dry_run
+    timerange="${2:-$(default_timerange)}"
+    docker compose run --rm freqtrade \
+      lookahead-analysis \
+      --config "$CONFIG" \
+      --strategy "$STRATEGY" \
+      --timeframe 4h \
+      --timerange "$timerange"
+    ;;
+
+  recursive)
+    assert_dry_run
+    timerange="${2:-$(default_timerange)}"
+    docker compose run --rm freqtrade \
+      recursive-analysis \
+      --config "$CONFIG" \
+      --strategy "$STRATEGY" \
+      --timeframe 4h \
+      --timerange "$timerange" \
+      --pairs BTC/USDT ETH/USDT
+    ;;
+
+  manifest)
+    (
+      cd "$ROOT"
+      sha256sum -c manifest.sha256
+    )
+    ;;
+
+  help|-h|--help)
+    usage
+    ;;
+
+  *)
+    echo "Unknown command: $1" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

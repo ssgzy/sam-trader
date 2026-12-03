@@ -1,0 +1,314 @@
+from __future__ import annotations
+
+import json
+import os
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from sam_research_core.errors import DataQualityError, IntegrityError, ManifestError
+from sam_research_core.fixtures import fixture_records
+from sam_research_core.staging import StagingConsumer
+from sam_research_core.storage import SnapshotMaterializer
+from sam_research_core.util import canonical_json_bytes, sha256_bytes, utc_now
+
+SOURCE = "binance_public_data_api"
+
+
+def _roots(root: Path) -> tuple[Path, Path, Path]:
+    staging = root / "staging" / "incoming"
+    receipts = root / "receipts" / "incoming"
+    processed = root / "receipts" / "processed"
+    staging.mkdir(parents=True)
+    receipts.mkdir(parents=True)
+    return staging, receipts, processed
+
+
+def _worker_envelopes(collected_at) -> list[dict]:
+    fixture = fixture_records()
+    symbol_map = {"BTC": "BTC/USDT", "ETH": "ETH/USDT"}
+    envelopes: list[dict] = []
+
+    for raw in fixture["instruments"][:2]:
+        record = dict(raw)
+        old_symbol = record["symbol"]
+        record.update(
+            {
+                "instrument_id": f"crypto:{old_symbol}-USDT",
+                "symbol": symbol_map[old_symbol],
+                "name": f"{old_symbol}/USDT",
+                "source": SOURCE,
+                "source_record_id": f"instrument-{old_symbol}USDT",
+                "ingested_at": collected_at,
+            }
+        )
+        envelopes.append({"dataset": "instruments", "record": record})
+
+    first_bar = {}
+    for raw in fixture["market_bars"]:
+        if raw["symbol"] in symbol_map and raw["symbol"] not in first_bar:
+            first_bar[raw["symbol"]] = raw
+    for old_symbol, raw in first_bar.items():
+        record = dict(raw)
+        record.update(
+            {
+                "symbol": symbol_map[old_symbol],
+                "source": SOURCE,
+                "source_record_id": f"kline-{old_symbol}USDT-2025-01-01",
+                "ingested_at": collected_at,
+            }
+        )
+        envelopes.append({"dataset": "market_bars", "record": record})
+
+    metric_time = collected_at - timedelta(minutes=1)
+    for old_symbol, normalized in symbol_map.items():
+        for metric_name, value, unit in (
+            ("last_price", "50000" if old_symbol == "BTC" else "3000", "USDT"),
+            ("price_change_pct_24h", "-2.5", "percent"),
+            ("quote_volume_24h", "120000000", "USDT"),
+        ):
+            record = {
+                "symbol": normalized,
+                "asset_class": "crypto",
+                "exchange": "GLOBAL",
+                "metric_time": metric_time,
+                "event_time": metric_time,
+                "available_at": metric_time,
+                "metric_name": metric_name,
+                "value": value,
+                "unit": unit,
+                "interval": "24h",
+                "source": SOURCE,
+                "source_record_id": f"ticker-{old_symbol}USDT-{metric_name}",
+                "ingested_at": collected_at,
+                "schema_version": 1,
+            }
+            envelopes.append({"dataset": "market_metrics", "record": record})
+
+    for dataset in ("instruments", "market_bars", "market_metrics"):
+        record = {
+            "dataset_name": dataset,
+            "status": "healthy",
+            "observed_at": collected_at,
+            "event_time": collected_at,
+            "available_at": collected_at,
+            "last_success_at": collected_at - timedelta(minutes=1),
+            "last_event_time": collected_at - timedelta(minutes=1),
+            "freshness_seconds": 60,
+            "error_count": 0,
+            "message": "official public-data fixture",
+            "source": SOURCE,
+            "source_record_id": f"state-{dataset}",
+            "ingested_at": collected_at,
+            "schema_version": 1,
+        }
+        envelopes.append({"dataset": "source_state", "record": record})
+
+    return sorted(
+        envelopes,
+        key=lambda item: (
+            item["dataset"],
+            item["record"]["source"],
+            item["record"]["source_record_id"],
+        ),
+    )
+
+
+def _commit_batch(root: Path) -> tuple[Path, Path, dict]:
+    staging, receipts, _ = _roots(root)
+    collected = utc_now().replace(microsecond=123000)
+    envelopes = _worker_envelopes(collected)
+    batch_bytes = b"".join(canonical_json_bytes(item) + b"\n" for item in envelopes)
+    digest = sha256_bytes(batch_bytes)
+    batch_name = f"batch-{digest}.ndjson"
+    receipt_name = f"receipt-{digest}.json"
+    counts: dict[str, int] = {}
+    for item in envelopes:
+        counts[item["dataset"]] = counts.get(item["dataset"], 0) + 1
+    responses = []
+    for symbol in ("BTCUSDT", "ETHUSDT"):
+        for endpoint in ("/api/v3/klines", "/api/v3/ticker/24hr"):
+            raw_response = f"{symbol}:{endpoint}".encode()
+            responses.append(
+                {
+                    "endpoint": endpoint,
+                    "symbol": symbol,
+                    "request_path": f"{endpoint}?symbol={symbol}",
+                    "sha256": sha256_bytes(raw_response),
+                    "bytes": len(raw_response),
+                }
+            )
+    receipt = {
+        "manifest_version": 1,
+        "batch_id": f"binance-public-{digest}",
+        "source": SOURCE,
+        "provider": "Binance",
+        "origin": "https://data-api.binance.vision",
+        "normalization_contract": {"name": "sam-research-core", "schema_version": 1},
+        "collected_at": collected.isoformat().replace("+00:00", "Z"),
+        "coverage": {
+            "symbols": ["BTCUSDT", "ETHUSDT"],
+            "normalized_symbols": {"BTCUSDT": "BTC/USDT", "ETHUSDT": "ETH/USDT"},
+            "kline_interval": "1d",
+            "lookback_days": 7,
+            "ticker_window": "24h-rolling",
+        },
+        "records": {"total": len(envelopes), "by_dataset": counts},
+        "staging": {"file": batch_name, "sha256": digest, "bytes": len(batch_bytes)},
+        "responses": responses,
+        "provenance": {
+            "authority": "official_binance_public_data_api",
+            "authentication": "none",
+            "trading_capability": "none",
+        },
+    }
+    batch_path = staging / batch_name
+    receipt_path = receipts / receipt_name
+    batch_path.write_bytes(batch_bytes)
+    receipt_path.write_bytes(canonical_json_bytes(receipt) + b"\n")
+    return batch_path, receipt_path, receipt
+
+
+def test_valid_receipt_batch_is_consumed_and_raw_files_are_preserved(tmp_path: Path) -> None:
+    batch, receipt, payload = _commit_batch(tmp_path)
+    result = StagingConsumer(tmp_path).consume()
+
+    assert result.receipts_seen == 1
+    assert result.receipts_processed == 1
+    assert result.accepted_rows == payload["records"]["total"]
+    assert batch.is_file() and receipt.is_file()
+    sidecars = list((tmp_path / "receipts" / "processed").glob("processed-*.json"))
+    assert len(sidecars) == 1
+    assert list(tmp_path.rglob("*.parquet"))
+    manifest = SnapshotMaterializer(tmp_path).materialize()
+    assert manifest["quality_summary"]["status"] == "pass"
+    assert manifest["row_counts"]["market_metrics"] == 6
+
+
+def test_duplicate_consume_is_idempotent(tmp_path: Path) -> None:
+    _commit_batch(tmp_path)
+    first = StagingConsumer(tmp_path).consume()
+    parquet_before = sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*.parquet"))
+    second = StagingConsumer(tmp_path).consume()
+
+    assert first.receipts_processed == 1
+    assert second.receipts_processed == 0
+    assert second.receipts_already_processed == 1
+    assert second.accepted_rows == 0
+    assert sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*.parquet")) == parquet_before
+
+
+def test_unreceipted_canonical_batch_is_ignored(tmp_path: Path) -> None:
+    batch, receipt, _ = _commit_batch(tmp_path)
+    receipt.unlink()
+    result = StagingConsumer(tmp_path).consume()
+
+    assert batch.is_file()
+    assert result.receipts_seen == 0
+    assert result.accepted_rows == 0
+    assert not list(tmp_path.rglob("*.parquet"))
+
+
+def test_tampered_batch_bytes_fail_before_fact_write(tmp_path: Path) -> None:
+    batch, _, _ = _commit_batch(tmp_path)
+    with batch.open("ab") as handle:
+        handle.write(b"tamper")
+    with pytest.raises(IntegrityError, match="byte count"):
+        StagingConsumer(tmp_path).consume()
+    assert not list(tmp_path.rglob("*.parquet"))
+
+
+def test_tampered_receipt_contract_fails_before_fact_write(tmp_path: Path) -> None:
+    _, receipt, payload = _commit_batch(tmp_path)
+    payload["unexpected"] = True
+    receipt.write_bytes(canonical_json_bytes(payload) + b"\n")
+    with pytest.raises(ManifestError, match="keys differ"):
+        StagingConsumer(tmp_path).consume()
+    assert not list(tmp_path.rglob("*.parquet"))
+
+
+def test_receipt_path_escape_is_rejected(tmp_path: Path) -> None:
+    _, receipt, payload = _commit_batch(tmp_path)
+    payload["staging"]["file"] = "../outside.ndjson"
+    receipt.write_bytes(canonical_json_bytes(payload) + b"\n")
+    with pytest.raises(ManifestError, match="staging fields"):
+        StagingConsumer(tmp_path).consume()
+    assert not list(tmp_path.rglob("*.parquet"))
+
+
+def test_staging_symlink_is_rejected_even_with_canonical_name(tmp_path: Path) -> None:
+    batch, _, _ = _commit_batch(tmp_path)
+    raw = batch.read_bytes()
+    outside = tmp_path / "outside.ndjson"
+    outside.write_bytes(raw)
+    batch.unlink()
+    os.symlink(outside, batch)
+    with pytest.raises(IntegrityError, match="non-regular staging"):
+        StagingConsumer(tmp_path).consume()
+    assert not list(tmp_path.rglob("*.parquet"))
+
+
+def test_unexpected_incoming_entry_fails_closed(tmp_path: Path) -> None:
+    _commit_batch(tmp_path)
+    (tmp_path / "receipts" / "incoming" / "notes.txt").write_text("unexpected")
+    with pytest.raises(ManifestError, match="noncanonical receipt filename"):
+        StagingConsumer(tmp_path).consume()
+    assert not list(tmp_path.rglob("*.parquet"))
+
+
+def test_materially_future_collection_time_fails_closed(tmp_path: Path) -> None:
+    _, receipt, payload = _commit_batch(tmp_path)
+    future = utc_now() + timedelta(hours=1)
+    payload["collected_at"] = future.isoformat().replace("+00:00", "Z")
+    receipt.write_bytes(canonical_json_bytes(payload) + b"\n")
+    with pytest.raises(ManifestError, match="future"):
+        StagingConsumer(tmp_path).consume()
+    assert not list(tmp_path.rglob("*.parquet"))
+
+
+def test_processed_directory_symlink_is_rejected(tmp_path: Path) -> None:
+    _commit_batch(tmp_path)
+    target = tmp_path / "outside-processed"
+    target.mkdir()
+    os.symlink(target, tmp_path / "receipts" / "processed")
+    with pytest.raises(IntegrityError, match="processed"):
+        StagingConsumer(tmp_path).consume()
+    assert not list(tmp_path.rglob("*.parquet"))
+
+
+def test_negative_last_price_is_rejected_but_signed_change_is_allowed(tmp_path: Path) -> None:
+    _, receipt, payload = _commit_batch(tmp_path)
+    batch_path = tmp_path / "staging" / "incoming" / payload["staging"]["file"]
+    envelopes = [json.loads(line) for line in batch_path.read_text().splitlines()]
+    target = next(
+        item
+        for item in envelopes
+        if item["dataset"] == "market_metrics"
+        and item["record"]["metric_name"] == "last_price"
+    )
+    target["record"]["value"] = "-1"
+    envelopes.sort(
+        key=lambda item: (
+            item["dataset"], item["record"]["source"], item["record"]["source_record_id"]
+        )
+    )
+    raw = b"".join(canonical_json_bytes(item) + b"\n" for item in envelopes)
+    old_digest = payload["staging"]["sha256"]
+    new_digest = sha256_bytes(raw)
+    batch_path.unlink()
+    receipt.unlink()
+    new_batch = tmp_path / "staging" / "incoming" / f"batch-{new_digest}.ndjson"
+    new_receipt = tmp_path / "receipts" / "incoming" / f"receipt-{new_digest}.json"
+    new_batch.write_bytes(raw)
+    payload["batch_id"] = f"binance-public-{new_digest}"
+    payload["staging"] = {
+        "file": f"batch-{new_digest}.ndjson",
+        "sha256": new_digest,
+        "bytes": len(raw),
+    }
+    new_receipt.write_bytes(canonical_json_bytes(payload) + b"\n")
+    assert old_digest != new_digest
+    with pytest.raises(DataQualityError, match="last_price"):
+        StagingConsumer(tmp_path).consume()
+    assert not list(tmp_path.rglob("*.parquet"))

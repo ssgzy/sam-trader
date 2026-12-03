@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+
+
+def write_fixture(root: Path, filename: str, data: dict, age_seconds: float = 5.0) -> None:
+    payload = {
+        "meta": {
+            "generatedAt": "2026-12-03T18:00:00Z",
+            "generatedTs": time.time() - age_seconds,
+            "asOf": "2026-12-03T17:59:55Z",
+        },
+        "data": data,
+    }
+    (root / filename).write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_endpoints_and_safety_contract(tmp_path: Path):
+    write_fixture(tmp_path, "health.json", {"overall": "healthy", "checks": []})
+    write_fixture(tmp_path, "overview.json", {"timeline": []})
+    write_fixture(
+        tmp_path,
+        "opportunities.json",
+        {"available": True, "coins": [{"symbol": "BTC"}, {"symbol": "ETH"}], "recentScoreLog": [], "hourlySeries": {}},
+    )
+    write_fixture(
+        tmp_path,
+        "intel.json",
+        {
+            "available": True,
+            "items": [
+                {"id": "1", "source": "Lookonchain", "channel": "xmon", "urgent": True},
+                {"id": "2", "source": "Ai姨", "channel": "xmon", "urgent": False},
+            ],
+        },
+    )
+    write_fixture(tmp_path, "dryrun_portfolio.json", {"available": True, "currentEquity": 997.9})
+
+    client = TestClient(create_app(runtime_dir=tmp_path, max_stale_seconds=300), base_url="http://localhost")
+
+    r = client.get("/healthz")
+    assert r.status_code == 200
+    assert r.json()["dataReady"] is True
+
+    for path in (
+        "/api/smart-money/health",
+        "/api/smart-money/overview",
+        "/api/smart-money/opportunities?coin=BTC",
+        "/api/smart-money/intel?urgentOnly=true",
+        "/api/smart-money/dryrun-portfolio",
+    ):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["schemaVersion"] == "smartmoney.v1"
+        assert body["actionable"] is False
+        assert body["safety"]["dryRun"] is True
+        assert body["safety"]["liveTradingEnabled"] is False
+        assert body["safety"]["orderEndpointsExposed"] is False
+        assert resp.headers["cache-control"] == "no-store"
+
+    assert len(client.get("/api/smart-money/opportunities?coin=BTC").json()["data"]["coins"]) == 1
+    assert len(client.get("/api/smart-money/intel?urgentOnly=true").json()["data"]["items"]) == 1
+
+
+def test_stale_missing_and_method_not_allowed(tmp_path: Path):
+    write_fixture(tmp_path, "health.json", {"overall": "healthy"}, age_seconds=999.0)
+    client = TestClient(create_app(runtime_dir=tmp_path, max_stale_seconds=60), base_url="http://localhost")
+
+    stale_resp = client.get("/api/smart-money/health")
+    assert stale_resp.status_code == 200
+    assert stale_resp.json()["stale"] is True
+    assert stale_resp.json()["sourceState"] == "stale"
+
+    missing_resp = client.get("/api/smart-money/whales")
+    assert missing_resp.status_code == 503
+
+    for method in ("post", "put", "delete", "patch"):
+        res = getattr(client, method)("/api/smart-money/health")
+        assert res.status_code == 405

@@ -1,0 +1,527 @@
+export interface SafetyEnvelope {
+  dryRun: boolean;
+  liveTradingEnabled?: boolean;
+  liveTrading?: boolean;
+  autoExecutionEnabled?: boolean;
+  autoExecution?: boolean;
+  humanApprovalRequired: boolean;
+  orderEndpointsExposed: boolean;
+}
+
+export interface SmartMoneyEnvelope<T> {
+  schemaVersion: "smartmoney.v1";
+  sourceState: "live" | "partial" | "stale" | "unavailable";
+  asOf: string | null;
+  generatedAt: string;
+  stale: boolean;
+  freshness: {
+    ageSeconds: number;
+    maxAgeSeconds: number;
+    state: string;
+  };
+  actionable: false;
+  safety: SafetyEnvelope;
+  data: T;
+}
+
+export interface SystemStatusPayload {
+  updatedAt: string;
+  source: string;
+  node: { name: string; status: string; uptime: string; health: number };
+  hardware: Array<{ label: string; value: string; detail: string; level: number }>;
+  services: Array<{ name: string; status: string; version: string }>;
+  data: Array<{ name: string; updated: string; integrity: number }>;
+  docker: {
+    version: string;
+    status: string;
+    containers: Record<string, { state: string; status: string; image: string }>;
+  };
+  safety: SafetyEnvelope;
+}
+
+export interface StrategyStatusPayload {
+  updatedAt: string;
+  source: string;
+  name: string;
+  version: string;
+  mode: string;
+  state: string;
+  timeframe: string;
+  universe: string[];
+  metrics: {
+    return: number;
+    sharpe: number;
+    maxDrawdown: number;
+    winRate: number;
+    trades: number;
+    profitFactor: number;
+  };
+  signals: Array<{ time: string; pair: string; signal: string; confidence: number | null; reason: string }>;
+  openTrades: Array<{ id: number; pair: string; isOpen: boolean; profitPercent: number; openedAt: string }>;
+  safety: SafetyEnvelope;
+}
+
+export interface MarketOverviewPayload {
+  updatedAt: string;
+  source: string;
+  timeframe: string;
+  regime: string;
+  assets: Array<{
+    symbol: string;
+    pair: string;
+    price: number;
+    change24h: number;
+    volatility: number;
+    trend: string;
+    spark: number[];
+  }>;
+  sentiment: Array<{ market: string; score: number; label: string; change: string }>;
+  scan: Array<{ symbol: string; signal: string; score: number; timeframe: string; state: string }>;
+  safety: SafetyEnvelope;
+}
+
+export interface ResearchEnvelope<T> {
+  schemaVersion: "research.v1";
+  sourceState: "live" | "partial" | "unavailable";
+  asOf: string | null;
+  generatedAt: string;
+  stale: boolean;
+  freshness: { state: string; ageSeconds: number; maxAgeSeconds: number };
+  provenance: Array<{
+    source: string;
+    dataset: string;
+    state: string;
+    observedAt: string | null;
+    lastSuccessAt: string | null;
+    lastEventAt: string | null;
+    freshnessSeconds: number | null;
+    errorCount: number;
+  }>;
+  missingSources: string[];
+  actionable: false;
+  safety: SafetyEnvelope;
+  data: T;
+}
+
+export interface ResearchStatusData {
+  service: string;
+  snapshotId: string;
+  snapshotCreatedAt: string;
+  rowCounts: Record<string, number>;
+  coverage: {
+    state: string;
+    marketMetrics: { state: string; observedMetrics: string[]; missingMetrics: string[] };
+    implementedNow: string[];
+    notYetImplemented: string[];
+  };
+}
+
+export interface ResearchInstrument {
+  instrumentId: string;
+  symbol: string;
+  name: string;
+  assetClass: string;
+  exchange: string;
+  currency: string;
+  active: boolean;
+  source: string;
+}
+
+export interface ResearchBar {
+  barId: string;
+  symbol: string;
+  interval: string;
+  openTime: string;
+  closeTime: string;
+  currency: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  source: string;
+}
+
+export interface ResearchMetric {
+  metricId: string;
+  symbol: string;
+  metricTime: string;
+  metricName: string;
+  value: number;
+  unit: string;
+  source: string;
+}
+
+export interface IntelEvent {
+  eventId: string;
+  source: string;
+  sourceName: string;
+  swimlane: "macro" | "us_equity" | "whale" | "intel" | "signal";
+  market: "crypto" | "us_equity" | "macro";
+  symbols: string[];
+  title: string;
+  summary?: string;
+  url?: string;
+  occurredAt: string | null;
+  occurredTs: number | null;
+  isScheduled: boolean;
+  direction: "bullish" | "bearish" | "neutral" | "volatility";
+  severity: "low" | "medium" | "high" | "critical";
+  impactWindow: {
+    leadMinutes: number;
+    decayMinutes: number;
+    source: string;
+  };
+}
+
+export interface SmartMoneyHealthData {
+  overall: "healthy" | "warning" | "error";
+  errorCount: number;
+  warningCount: number;
+  cronCount: number;
+  quietActive: boolean;
+  quietUntil: string | null;
+  totalDbMb: number;
+  databases: Array<{ name: string; sizeMb: number; exists: boolean }>;
+  checks: Array<{ key: string; label: string; status: "healthy" | "warning" | "error"; detail: string; ageSeconds: number | null }>;
+}
+
+export interface CoinOpportunity {
+  symbol: string;
+  isCore: boolean;
+  price: number | null;
+  changeWindowPct: number | null;
+  spark: number[];
+  derivatives: {
+    ts: number;
+    time: string;
+    symbol: string;
+    price: number;
+    oiUsd: number;
+    liqLongUsd: number;
+    liqShortUsd: number;
+    cvdBuyUsd: number;
+    cvdSellUsd: number;
+    cvdDeltaUsd: number;
+    fundingBinance: number;
+    fundingOkx: number;
+  } | null;
+  score: {
+    ts: number;
+    time: string;
+    coin: string;
+    direction: string;
+    total: number;
+    verdict: string;
+    parts: Record<string, number>;
+    price: number | null;
+    regimePct: number | null;
+    isRangeRegime: boolean;
+    why: string[];
+  } | null;
+  recentHuntPush: Array<{ key: string; pushedAt: string }>;
+}
+
+export interface OpportunitiesData {
+  available: boolean;
+  coreCoins: string[];
+  coins: CoinOpportunity[];
+  hourlySeries: Record<string, Array<{
+    ts: number;
+    time: string;
+    price: number;
+    oiUsd: number;
+    cvdDeltaUsd: number;
+    liqLongUsd: number;
+    liqShortUsd: number;
+    fundingBinance: number;
+  }>>;
+  recentScoreLog: Array<{
+    ts: number;
+    time: string;
+    coin: string;
+    direction: string;
+    total: number;
+    verdict: string;
+    parts: Record<string, number>;
+    price: number;
+    regimePct: number | null;
+    isRangeRegime: boolean;
+    why: string[];
+  }>;
+  activeHuntAlerts: Array<{ key: string; pushedAt: string; ts: number }>;
+  calibration: {
+    weights: Record<string, { weight: number; ic: number | null; note: string }>;
+    baseline: {
+      windowDays: number;
+      coins: string[];
+      roundTripFeePct: number;
+      unfilteredWinRatePct: number;
+      unfilteredRawEvPct: number;
+      unfilteredNetEvPct: number;
+      topQuintileNetEvPct: number;
+      bottomQuintileNetEvPct: number;
+      rrGateMin: number;
+      rrGateCapScore: number;
+      pushThreshold: number;
+    };
+    scoreLogCount: number;
+    scoreEvalCount: number;
+    marketHourlyRows: number;
+    histogram: { lt60: number; "60_69": number; "70_84": number; gte85: number };
+  };
+}
+
+export interface WhalesData {
+  available: boolean;
+  whales: Array<{
+    alias: string;
+    address: string;
+    shortAddress: string;
+    role: string;
+    mode: string;
+    note: string;
+    everyMin: number;
+    suppressMin: number;
+    minDeltaUsd: number;
+    updatedAt: string | null;
+    updatedTs: number | null;
+    accountValueUsd: number;
+    positionCount: number;
+    longNotionalUsd: number;
+    shortNotionalUsd: number;
+    netNotionalUsd: number;
+    totalUnrealizedPnlUsd: number;
+    positions: Array<{
+      coin: string;
+      side: "long" | "short";
+      size: number;
+      notionalUsd: number;
+      entryPrice: number;
+      unrealizedPnlUsd: number;
+      leverage: number;
+      liqPrice: number | null;
+      roePct: number;
+    }>;
+  }>;
+  consensus: Array<{
+    coin: string;
+    longCount: number;
+    shortCount: number;
+    longNotionalUsd: number;
+    shortNotionalUsd: number;
+    netNotionalUsd: number;
+    bias: "long" | "short" | "mixed";
+    whales: Array<{ alias: string; side: string; notionalUsd: number; role: string }>;
+  }>;
+  recentFills: Array<{
+    tid: number;
+    alias: string;
+    address: string;
+    ts: number;
+    time: string;
+    coin: string;
+    dir: string;
+    size: number;
+    price: number;
+    notionalUsd: number;
+    realizedPnlUsd: number;
+    feeUsd: number;
+  }>;
+  recentLedger: Array<{
+    hash: string;
+    alias: string;
+    ts: number;
+    time: string;
+    kind: string;
+    usd: number;
+    token: string;
+    dest: string;
+  }>;
+}
+
+export interface TapePoolData {
+  available: boolean;
+  stats: {
+    tradeCount: number;
+    totalVolumeUsd: number;
+    flowCount: number;
+    seenAddresses: number;
+    reportedCount: number;
+    lastTradeAt: string | null;
+    lastTradeTs: number | null;
+    kv: Record<string, string>;
+  };
+  byCoin: Array<{ coin: string; trades24h: number; volume24hUsd: number; maxTrade24hUsd: number }>;
+  whaleFlow: Array<{
+    id: number;
+    ts: number;
+    time: string;
+    coin: string;
+    price: number;
+    size: number;
+    notionalUsd: number;
+    whaleAlias: string;
+    side: string;
+    counterparty: string;
+    counterpartyShort: string;
+  }>;
+  topAddresses: Array<{
+    address: string;
+    shortAddress: string;
+    notionalUsd: number;
+    tradeCount: number;
+    buyRatioPct: number;
+    coins: string[];
+    maxNotionalUsd: number;
+    firstSeenAt: string | null;
+    lastSeenAt: string | null;
+    activeSpanHours: number;
+    reported: boolean;
+    reportedAt: string | null;
+  }>;
+  reportedCandidates: Array<{ address: string; shortAddress: string; reportedAt: string | null; ts: number | null }>;
+}
+
+export interface TradersData {
+  available: boolean;
+  binanceLead: {
+    nickname: string;
+    badge: string;
+    updatedAt: string | null;
+    aumUsd: number;
+    copyAumUsd: number;
+    marginUsd: number;
+    copierPnlTotalUsd: number;
+    slotsNow: number;
+    slotsMax: number;
+    totalCopy: number;
+    positionShow: boolean;
+    sharpe: number;
+    perf7: { roi?: number; pnl?: number; mdd?: number; winRate?: number; totalOrder?: number };
+    perf30: { roi?: number; pnl?: number; mdd?: number; winRate?: number; totalOrder?: number };
+    aumSpark: number[];
+  } | null;
+  okxTraders: Array<{
+    code: string;
+    alias: string;
+    note: string;
+    updatedAt: string | null;
+    positionCount: number;
+    totalMarginUsd: number;
+    totalUplUsd: number;
+    positions: Array<{
+      instId: string;
+      posSide: string;
+      leverage: number;
+      marginUsd: number;
+      openAvgPx: number;
+      markPx: number;
+      uplUsd: number;
+      uplRatioPct: number;
+      openTime: string | null;
+    }>;
+  }>;
+  recentCloses: Array<{
+    id: string;
+    alias: string;
+    code: string;
+    instId: string;
+    closeTime: string | null;
+    pnlUsd: number;
+    pnlRatioPct: number;
+  }>;
+  posts: Array<{ id: string; postedAt: string | null; text: string; url: string }>;
+}
+
+export interface IntelData {
+  available: boolean;
+  commercialFeedStatus: {
+    connected: boolean;
+    phase: string;
+    supportedAdapters: string[];
+    note: string;
+  };
+  summary: { totalItems: number; urgentItems: number; activeSources: number; latestAt: string | null };
+  sources: Array<{ source: string; channel: string; count: number; latestTs: number | null; latestAt: string | null }>;
+  items: Array<{
+    id: string;
+    channel: string;
+    source: string;
+    handle: string;
+    ts: number | null;
+    time: string | null;
+    text: string;
+    url: string;
+    urgent: boolean;
+    urgentMatches: string[];
+    symbols: string[];
+    tradeGate: { trade: boolean; confidence: number; reason: string } | null;
+  }>;
+}
+
+export interface DryRunPortfolioData {
+  available: boolean;
+  mode: string;
+  strategy: string;
+  exchange: string;
+  stakeCurrency: string;
+  startingBalance: number;
+  currentEquity: number;
+  realizedPnl: number;
+  realizedReturnPct: number;
+  maxDrawdownPct: number;
+  closedTrades: number;
+  openTradesCount: number;
+  winRatePct: number;
+  openTrades: Array<{
+    id: number;
+    pair: string;
+    amount: number;
+    stakeAmount: number;
+    openRate: number;
+    openDate: string;
+    enterTag: string;
+  }>;
+  trades: Array<{
+    id: number;
+    pair: string;
+    isOpen: boolean;
+    amount: number;
+    stakeAmount: number;
+    openRate: number;
+    closeRate: number | null;
+    profitPct: number;
+    profitAbs: number;
+    openDate: string;
+    closeDate: string | null;
+    enterTag: string;
+    exitReason: string;
+    strategy: string;
+  }>;
+  equityCurve: Array<{ time: string; equity: number; pnl: number; pair?: string }>;
+}
+
+export interface SmartMoneyOverviewData {
+  healthSummary: {
+    overall: "healthy" | "warning" | "error";
+    errorCount: number;
+    warningCount: number;
+    totalDbMb: number;
+    quietActive: boolean;
+  };
+  topOpportunities: CoinOpportunity[];
+  whaleSummary: {
+    activeWhales: number;
+    totalAccountValueUsd: number;
+    topConsensus: WhalesData["consensus"];
+  };
+  intelSummary: IntelData["summary"];
+  dryrunSummary: {
+    currentEquity: number | null;
+    realizedPnl: number | null;
+    closedTrades: number | null;
+    openTradesCount: number | null;
+  };
+  timeline: IntelEvent[];
+}

@@ -1,0 +1,20 @@
+[Unit]
+Description=Export read-only Sam Trader Smart Money snapshots to tmpfs
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/sam-trader/smartmoney-api
+ExecStart=/usr/bin/python3 -I /srv/sam-trader/smartmoney-api/bin/export_snapshots.py
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/run/user/1000 /home/sammier/hermes-work/aoying-tracker /home/sammier/hermes-work/tg-watch /srv/sam-trader/freqtrade/user_data
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+TimeoutStartSec=25s
+
+[Install]
+WantedBy=default.target

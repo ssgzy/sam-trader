@@ -1,0 +1,30 @@
+[Unit]
+Description=Sam Trader Phase 4 research snapshot refresh
+After=docker.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/srv/sam-trader/research-ops/compose.phase4.yaml
+ConditionPathExists=/srv/sam-trader/research-ops/research.env
+
+[Service]
+Type=oneshot
+Environment=DOCKER_CONFIG=/tmp/docker-empty
+ExecStart=/srv/sam-trader/research-ops/bin/run-research-refresh.sh
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/sam-trader-data
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=default.target
+

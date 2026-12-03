@@ -1,0 +1,52 @@
+name: sam-smartmoney
+
+services:
+  sam-smartmoney-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sam-smartmoney-api:1.0.0
+    container_name: sam-smartmoney-api
+    restart: unless-stopped
+    user: "1000:1000"
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 0.25
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      SAM_SMARTMONEY_RUNTIME_DIR: /runtime
+      SAM_SMARTMONEY_MAX_STALE_SECONDS: "300"
+    volumes:
+      - type: bind
+        source: /run/user/1000/sam-smartmoney
+        target: /runtime
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      dashboard_internal: {}
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/healthz', timeout=2).read()"]
+      interval: 20s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+networks:
+  dashboard_internal:
+    external: true
+    name: sam-dashboard_dashboard_internal

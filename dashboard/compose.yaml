@@ -1,0 +1,115 @@
+name: sam-dashboard
+
+x-api-security: &api-security
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 128
+  mem_limit: 256m
+  cpus: 0.75
+
+services:
+  freqtrade-read-proxy:
+    build:
+      context: ../dashboard-api
+      dockerfile: Dockerfile
+    image: sam-dashboard-api:1.0.0
+    container_name: sam-freqtrade-read-proxy
+    restart: unless-stopped
+    env_file:
+      - ../secrets/dashboard-freqtrade-read-proxy.env
+    environment:
+      FREQTRADE_UPSTREAM_URL: http://sam-freqtrade:8080
+    command: ["uvicorn", "app.freqtrade_proxy:app", "--host", "0.0.0.0", "--port", "8001", "--workers", "1", "--no-access-log"]
+    networks:
+      - freqtrade_read_internal
+      - sam_trader
+    <<: *api-security
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=2).read()"]
+      interval: 20s
+      timeout: 3s
+      retries: 3
+
+  dashboard-api:
+    build:
+      context: ../dashboard-api
+      dockerfile: Dockerfile
+    image: sam-dashboard-api:1.0.0
+    container_name: sam-dashboard-api
+    restart: unless-stopped
+    env_file:
+      - ../secrets/dashboard-adapter.env
+    environment:
+      FREQTRADE_BASE_URL: http://freqtrade-read-proxy:8001
+    depends_on:
+      freqtrade-read-proxy:
+        condition: service_healthy
+    volumes:
+      - /proc/stat:/host/proc/stat:ro
+      - /proc/meminfo:/host/proc/meminfo:ro
+      - /proc/uptime:/host/proc/uptime:ro
+      - /proc/loadavg:/host/proc/loadavg:ro
+      - /sys/devices/virtual/thermal:/host/sys/thermal:ro
+      - /etc/hostname:/host/etc/hostname:ro
+      - /srv/sam-trader/dashboard-api/.disk-probe:/host/storage:ro
+      - /srv/sam-trader/dashboard-api/runtime:/runtime:ro
+    networks:
+      - dashboard_internal
+      - freqtrade_read_internal
+    <<: *api-security
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).read()"]
+      interval: 20s
+      timeout: 3s
+      retries: 3
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sam-dashboard-web:1.0.0
+    container_name: sam-dashboard
+    restart: unless-stopped
+    depends_on:
+      dashboard-api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8088:8088"
+    networks:
+      edge_loopback:
+        gw_priority: 1
+      dashboard_internal: {}
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 64m
+    cpus: 0.25
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8088/healthz"]
+      interval: 20s
+      timeout: 3s
+      retries: 3
+
+networks:
+  edge_loopback:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: nat
+      com.docker.network.bridge.host_binding_ipv4: 127.0.0.1
+  dashboard_internal:
+    internal: true
+  freqtrade_read_internal:
+    internal: true
+  sam_trader:
+    external: true
+    name: sam-trader_default

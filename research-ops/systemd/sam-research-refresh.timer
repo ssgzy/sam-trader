@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh Sam Trader research read model daily
+
+[Timer]
+OnCalendar=*-*-* 02:17:00
+RandomizedDelaySec=10m
+AccuracySec=1m
+Persistent=true
+Unit=sam-research-refresh.service
+
+[Install]
+WantedBy=timers.target

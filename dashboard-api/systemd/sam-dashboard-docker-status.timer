@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh Sam Trader dashboard Docker status snapshot
+
+[Timer]
+OnBootSec=15s
+OnActiveSec=5s
+OnUnitInactiveSec=15s
+AccuracySec=2s
+Unit=sam-dashboard-docker-status.service
+
+[Install]
+WantedBy=timers.target

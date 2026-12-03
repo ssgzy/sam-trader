@@ -1,0 +1,226 @@
+name: sam-research
+
+x-sam-research-security: &sam-research-security
+  user: "${SAM_RESEARCH_UID:?SAM_RESEARCH_UID is required}:${SAM_RESEARCH_GID:?SAM_RESEARCH_GID is required}"
+  read_only: true
+  init: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+  pids_limit: 96
+  ulimits:
+    nofile:
+      soft: 1024
+      hard: 2048
+  logging:
+    driver: local
+    options:
+      max-size: 10m
+      max-file: "3"
+
+x-sam-research-data: &sam-research-data
+  type: bind
+  source: ${SAM_RESEARCH_DATA_ROOT:?SAM_RESEARCH_DATA_ROOT is required}
+  target: /data
+  bind:
+    create_host_path: false
+
+services:
+  sam-research-api:
+    build:
+      context: ${SAM_RESEARCH_API_CONTEXT:?SAM_RESEARCH_API_CONTEXT is required}
+      dockerfile: Dockerfile
+    image: sam-research-api:1.0.0
+    container_name: sam-research-api
+    restart: unless-stopped
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      SAM_RESEARCH_DATA_ROOT: /data
+      SAM_RESEARCH_POINTER: /data/CURRENT.json
+      SAM_RESEARCH_EXPECTED_SOURCES: >-
+        binance_public_data_api,sec_edgar_public,hkex_public,news_public
+      SAM_RESEARCH_MAX_STALE_SECONDS: "108000"
+    volumes:
+      - <<: *sam-research-data
+        read_only: true
+    networks:
+      dashboard_internal: {}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          urllib.request.urlopen('http://127.0.0.1:8002/healthz', timeout=2).read()
+      interval: 20s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    mem_limit: 256m
+    cpus: 0.50
+    <<: *sam-research-security
+
+  # The reviewed public-data worker is built locally at deploy time, but it is
+  # never run unless the separate exact acknowledgement file exists.
+  sam-research-worker:
+    profiles:
+      - research-worker
+    build:
+      context: ${SAM_RESEARCH_WORKER_CONTEXT:?SAM_RESEARCH_WORKER_CONTEXT is required}
+      dockerfile: Dockerfile
+    image: sam-research-worker:1.0.0
+    pull_policy: never
+    container_name: sam-research-worker
+    restart: "no"
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      SAM_RESEARCH_STAGING_ROOT: /staging
+      SAM_RESEARCH_RECEIPT_ROOT: /receipts
+      SAM_RESEARCH_BACKFILL_ENABLED: "0"
+      SAM_RESEARCH_MAX_LOOKBACK_DAYS: "${SAM_RESEARCH_MAX_LOOKBACK_DAYS:-7}"
+      SAM_RESEARCH_STAGING_MAX_BYTES: "${SAM_RESEARCH_MAX_STAGING_BYTES:-268435456}"
+      SAM_RESEARCH_HTTP_TIMEOUT_SECONDS: "${SAM_RESEARCH_HTTP_TIMEOUT_SECONDS:-5}"
+      SAM_RESEARCH_MAX_RESPONSE_BYTES: "${SAM_RESEARCH_MAX_RESPONSE_BYTES:-262144}"
+    volumes:
+      - type: bind
+        source: ${SAM_RESEARCH_DATA_ROOT:?SAM_RESEARCH_DATA_ROOT is required}/staging/incoming
+        target: /staging
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SAM_RESEARCH_DATA_ROOT:?SAM_RESEARCH_DATA_ROOT is required}/receipts/incoming
+        target: /receipts
+        read_only: false
+        bind:
+          create_host_path: false
+    networks:
+      research_egress: {}
+    mem_limit: 384m
+    cpus: 0.75
+    <<: *sam-research-security
+
+  # Receipt verification and normalization happen without a network namespace.
+  # This service consumes only fully receipted staging batches and appends
+  # validated immutable facts before materialization.
+  sam-research-ingest:
+    profiles:
+      - research-ingest
+    build:
+      context: ${SAM_RESEARCH_CORE_CONTEXT:?SAM_RESEARCH_CORE_CONTEXT is required}
+      dockerfile: Dockerfile
+    image: sam-research-core:1.0.0
+    container_name: sam-research-ingest
+    restart: "no"
+    command:
+      - ingest-staging
+      - --data-root
+      - /data
+      - --min-free-bytes
+      - "${SAM_RESEARCH_MIN_FREE_BYTES:-8589934592}"
+      - --max-fact-bytes
+      - "${SAM_RESEARCH_MAX_FACT_BYTES:-1073741824}"
+      - --max-fact-files
+      - "${SAM_RESEARCH_MAX_FACT_FILES:-5000}"
+      - --retain-snapshots
+      - "${SAM_RESEARCH_KEEP_SNAPSHOTS:-2}"
+      - --max-batch-bytes
+      - "${SAM_RESEARCH_MAX_BATCH_BYTES:-67108864}"
+      - --max-receipt-bytes
+      - "${SAM_RESEARCH_MAX_SINGLE_RECEIPT_BYTES:-65536}"
+      - --max-records
+      - "${SAM_RESEARCH_MAX_RECORDS_PER_BATCH:-100000}"
+      - --max-line-bytes
+      - "${SAM_RESEARCH_MAX_LINE_BYTES:-1048576}"
+      - --max-receipts
+      - "${SAM_RESEARCH_MAX_PENDING_RECEIPTS:-1000}"
+      - --max-future-seconds
+      - "${SAM_RESEARCH_MAX_FUTURE_SECONDS:-300}"
+    network_mode: none
+    volumes:
+      - <<: *sam-research-data
+        read_only: false
+    mem_limit: 512m
+    cpus: 0.75
+    pids_limit: 128
+    <<: *sam-research-security
+
+  sam-research-materializer:
+    profiles:
+      - research-refresh
+    build:
+      context: ${SAM_RESEARCH_CORE_CONTEXT:?SAM_RESEARCH_CORE_CONTEXT is required}
+      dockerfile: Dockerfile
+    image: sam-research-core:1.0.0
+    container_name: sam-research-materializer
+    restart: "no"
+    command:
+      - materialize
+      - --data-root
+      - /data
+      - --min-free-bytes
+      - "${SAM_RESEARCH_MIN_FREE_BYTES:-8589934592}"
+      - --max-fact-bytes
+      - "${SAM_RESEARCH_MAX_FACT_BYTES:-1073741824}"
+      - --max-fact-files
+      - "${SAM_RESEARCH_MAX_FACT_FILES:-5000}"
+      - --retain-snapshots
+      - "${SAM_RESEARCH_KEEP_SNAPSHOTS:-2}"
+    network_mode: none
+    volumes:
+      - <<: *sam-research-data
+        read_only: false
+    mem_limit: 768m
+    cpus: 1.00
+    pids_limit: 128
+    <<: *sam-research-security
+
+  sam-research-bootstrap:
+    profiles:
+      - research-bootstrap
+    build:
+      context: ${SAM_RESEARCH_CORE_CONTEXT:?SAM_RESEARCH_CORE_CONTEXT is required}
+      dockerfile: Dockerfile
+    image: sam-research-core:1.0.0
+    container_name: sam-research-bootstrap
+    restart: "no"
+    command:
+      - bootstrap
+      - --data-root
+      - /data
+      - --min-free-bytes
+      - "${SAM_RESEARCH_MIN_FREE_BYTES:-8589934592}"
+      - --max-fact-bytes
+      - "${SAM_RESEARCH_MAX_FACT_BYTES:-1073741824}"
+      - --max-fact-files
+      - "${SAM_RESEARCH_MAX_FACT_FILES:-5000}"
+      - --retain-snapshots
+      - "${SAM_RESEARCH_KEEP_SNAPSHOTS:-2}"
+    network_mode: none
+    volumes:
+      - <<: *sam-research-data
+        read_only: false
+    mem_limit: 768m
+    cpus: 1.00
+    pids_limit: 128
+    <<: *sam-research-security
+
+networks:
+  # Created and owned by the existing sam-dashboard Compose project. The API
+  # receives no other network and publishes no host port.
+  dashboard_internal:
+    external: true
+    name: sam-dashboard_dashboard_internal
+
+  # Non-internal by design: only the optional one-shot worker joins this bridge.
+  # No port is published, so it is egress-only at the Compose boundary.
+  research_egress:
+    name: sam-research-egress
+    driver: bridge
+    attachable: false

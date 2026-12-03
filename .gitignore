@@ -1,0 +1,40 @@
+# Secrets, credentials, and host-specific environment files (NEVER commit)
+secrets/
+.env
+.env.*
+*.env
+!*.env.example
+freqtrade/user_data/config.json
+research-ops/research.env
+research-ops/ENABLE_NETWORK_WORKER
+research-ops/LAST_BACKUP
+
+# Runtime data, databases, logs, locks, and backups
+backups/
+audit/
+*.lock
+.sam-trader-managed
+dashboard-api/runtime/
+dashboard-api/.disk-probe
+freqtrade/user_data/tradesv3*
+freqtrade/user_data/logs/
+freqtrade/user_data/data/
+freqtrade/user_data/backtest_results/
+freqtrade/user_data/hyperopt_results/
+freqtrade/user_data/plot/
+freqtrade/user_data/notebooks/
+freqtrade/user_data/freqaimodels/
+freqtrade/user_data/hyperopts/
+
+# Build artifacts & dependencies
+dashboard-web/node_modules/
+dashboard-web/dist/
+dashboard/dist/
+dashboard/legacy-v1/
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.venv/
+**/venv/
+*.egg-info/
+.DS_Store

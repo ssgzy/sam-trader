@@ -1,0 +1,6 @@
+0edd56ae6db5015098a757f8189cf8f23bc7911d621bf8844ecb1acb885491c2  ./bin/sam-traderctl
+4dc424f1180160c7cc81cb593894002a750bec181ce3f6014a3be30bba0e500d  ./docker-compose.yml
+487fb3fe9173407e6e0cf89480da797129f46608012a93d19e8ee67791efa29e  ./.env
+b2a7deaa2ee1906db1357b939bce55d1649b8b2db9ccb0027f5c098008e66daa  ./freqtrade/user_data/config.json
+2b9853d4ef4876aecc2d1a20a920d7387f070897437c19fc24f279035ba83cc4  ./freqtrade/user_data/strategies/SamDryRunBaselineV1.py
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ./.sam-trader-managed

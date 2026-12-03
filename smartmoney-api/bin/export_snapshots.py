@@ -1,0 +1,1337 @@
+#!/usr/bin/env python3
+"""Read-only snapshot exporter for Sam Trader V2 (Smart Money + Dry-Run Portfolio).
+
+Reads smart-money SQLite WAL databases, tg-watch messages, and Freqtrade dry-run
+SQLite strictly in read-only mode on the host, then atomically writes compact
+JSON snapshots into tmpfs (/run/user/<uid>/sam-smartmoney) for zero microSD wear.
+
+Never touches exchange credentials, Discord tokens, or live order endpoints.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import math
+import os
+import re
+import sqlite3
+import subprocess
+import tempfile
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+
+CORE_COINS = ("BTC", "ETH", "SOL", "HYPE", "ZEC", "DOGE", "SUI", "TRX")
+SCORE_WEIGHTS = {
+    "市场趋势": {"weight": 26, "ic": 0.037, "note": "上涨/下跌均为正"},
+    "聪明钱共识": {"weight": 20, "ic": None, "note": "待线上样本校准"},
+    "衍生品": {"weight": 24, "ic": 0.140, "note": "下跌 IC +0.140；震荡 |regime|<=3% 自动折半"},
+    "关键位置": {"weight": 8, "ic": -0.064, "note": "三种行情均负，已从 15 降权至 8"},
+    "量能资金流": {"weight": 12, "ic": 0.014, "note": "基于 4h CVD 统计"},
+    "消息面": {"weight": 10, "ic": None, "note": "待商业新闻源与线上样本校准"},
+}
+CALIBRATION_BASELINE = {
+    "windowDays": 180,
+    "coins": ["BTC", "ETH", "SOL"],
+    "roundTripFeePct": 0.09,
+    "unfilteredWinRatePct": 39.5,
+    "unfilteredRawEvPct": -0.002,
+    "unfilteredNetEvPct": -0.068,
+    "topQuintileNetEvPct": 0.280,
+    "bottomQuintileNetEvPct": -0.294,
+    "rrGateMin": 1.2,
+    "rrGateCapScore": 55,
+    "pushThreshold": 70,
+}
+
+
+def now_ts() -> float:
+    return time.time()
+
+
+def normalize_ts(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if not math.isfinite(num) or num <= 0:
+            return None
+        return num / 1000.0 if num > 1e11 else num
+    text = str(value).strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d+(\.\d+)?", text):
+        return normalize_ts(float(text))
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.timestamp()
+    except ValueError:
+        return None
+
+
+def iso_from_ts(ts: float | None) -> str | None:
+    if ts is None or not math.isfinite(ts):
+        return None
+    return datetime.fromtimestamp(ts, tz=UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        num = float(value)
+        return num if math.isfinite(num) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def open_ro_db(path: Path) -> sqlite3.Connection | None:
+    if not path.is_file():
+        return None
+    con = sqlite3.connect(str(path), timeout=5.0)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA query_only = ON")
+    con.execute("PRAGMA busy_timeout = 5000")
+    return con
+
+
+def load_json_file(path: Path, default: Any) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, target)
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+
+
+def short_addr(addr: str) -> str:
+    text = str(addr or "")
+    if len(text) <= 14:
+        return text
+    return f"{text[:6]}…{text[-4:]}"
+
+
+def extract_symbols(text: str) -> list[str]:
+    upper = text.upper()
+    found: list[str] = []
+    for sym in ("BTC", "ETH", "SOL", "HYPE", "ZEC", "DOGE", "SUI", "TRX", "XRP", "BNB", "NVDA", "TSLA", "MSTR", "COIN", "SPY", "QQQ"):
+        if re.search(rf"(?<![A-Z0-9])\$?{sym}(?![A-Z0-9])", upper):
+            found.append(sym)
+    return found[:6]
+
+
+def export_whales(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], float | None]:
+    wallets_cfg = cfg.get("hl_wallets", [])
+    by_addr: dict[str, dict[str, Any]] = {}
+    for w in wallets_cfg:
+        addr = str(w.get("addr", "")).lower()
+        if addr:
+            by_addr[addr] = w
+
+    con = open_ro_db(sm_root / "wallets.db")
+    if con is None:
+        return {"available": False, "whales": [], "consensus": [], "recentFills": [], "recentLedger": []}, [], None
+
+    whales_out: list[dict[str, Any]] = []
+    consensus_map: dict[str, dict[str, Any]] = {}
+    recent_fills: list[dict[str, Any]] = []
+    recent_ledger: list[dict[str, Any]] = []
+    timeline_events: list[dict[str, Any]] = []
+    latest_snap_ts: float | None = None
+
+    try:
+        snap_rows = con.execute(
+            """
+            SELECT s.addr, s.ts, s.payload
+            FROM snapshots s
+            INNER JOIN (
+                SELECT addr, MAX(ts) AS max_ts FROM snapshots GROUP BY addr
+            ) m ON s.addr = m.addr AND s.ts = m.max_ts
+            """
+        ).fetchall()
+        snaps_by_addr = {str(r["addr"]).lower(): r for r in snap_rows}
+
+        for w in wallets_cfg:
+            addr = str(w.get("addr", "")).lower()
+            alias = str(w.get("alias") or short_addr(addr))
+            row = snaps_by_addr.get(addr)
+            ts = normalize_ts(row["ts"]) if row else None
+            if ts and (latest_snap_ts is None or ts > latest_snap_ts):
+                latest_snap_ts = ts
+            payload = {}
+            if row and row["payload"]:
+                try:
+                    payload = json.loads(row["payload"])
+                except ValueError:
+                    payload = {}
+
+            raw_positions = payload.get("positions") or {}
+            positions_list: list[dict[str, Any]] = []
+            long_usd = 0.0
+            short_usd = 0.0
+            total_upnl = 0.0
+            is_active_trader = w.get("mode") != "silent"
+
+            for coin, pos in raw_positions.items():
+                if not isinstance(pos, dict):
+                    continue
+                szi = safe_float(pos.get("szi"))
+                notional = abs(safe_float(pos.get("notional")))
+                if notional < 1.0 and abs(szi) == 0:
+                    continue
+                side = "long" if szi >= 0 else "short"
+                upnl = safe_float(pos.get("upnl"))
+                total_upnl += upnl
+                if side == "long":
+                    long_usd += notional
+                else:
+                    short_usd += notional
+                positions_list.append(
+                    {
+                        "coin": str(coin),
+                        "side": side,
+                        "size": round(szi, 6),
+                        "notionalUsd": round(notional, 2),
+                        "entryPrice": round(safe_float(pos.get("entry")), 6),
+                        "unrealizedPnlUsd": round(upnl, 2),
+                        "leverage": safe_float(pos.get("lev")),
+                        "liqPrice": round(safe_float(pos.get("liq")), 6) if pos.get("liq") else None,
+                        "roePct": round(safe_float(pos.get("roe")), 2),
+                    }
+                )
+                if is_active_trader and notional >= 100_000:
+                    entry = consensus_map.setdefault(
+                        str(coin),
+                        {
+                            "coin": str(coin),
+                            "longCount": 0,
+                            "shortCount": 0,
+                            "longNotionalUsd": 0.0,
+                            "shortNotionalUsd": 0.0,
+                            "whales": [],
+                        },
+                    )
+                    if side == "long":
+                        entry["longCount"] += 1
+                        entry["longNotionalUsd"] += notional
+                    else:
+                        entry["shortCount"] += 1
+                        entry["shortNotionalUsd"] += notional
+                    entry["whales"].append({"alias": alias, "side": side, "notionalUsd": round(notional, 2), "role": str(w.get("role") or "")})
+
+            positions_list.sort(key=lambda item: item["notionalUsd"], reverse=True)
+            whales_out.append(
+                {
+                    "alias": alias,
+                    "address": addr,
+                    "shortAddress": short_addr(addr),
+                    "role": str(w.get("role") or w.get("purpose") or "tracked"),
+                    "mode": str(w.get("mode") or "active"),
+                    "note": str(w.get("note") or ""),
+                    "everyMin": int(w.get("every_min") or 10),
+                    "suppressMin": int(w.get("suppress_min") or 30),
+                    "minDeltaUsd": safe_float(w.get("min_delta_usd")),
+                    "updatedAt": iso_from_ts(ts),
+                    "updatedTs": ts,
+                    "accountValueUsd": round(safe_float(payload.get("account_value")), 2),
+                    "positionCount": len(positions_list),
+                    "longNotionalUsd": round(long_usd, 2),
+                    "shortNotionalUsd": round(short_usd, 2),
+                    "netNotionalUsd": round(long_usd - short_usd, 2),
+                    "totalUnrealizedPnlUsd": round(total_upnl, 2),
+                    "positions": positions_list[:40],
+                }
+            )
+
+        # Recent fills (top 120, skipping dust < $500 if plenty exist, or just latest 120)
+        fill_rows = con.execute(
+            "SELECT tid, addr, ts, coin, dir, sz, px, pnl, fee FROM fills ORDER BY ts DESC LIMIT 160"
+        ).fetchall()
+        for r in fill_rows[:120]:
+            fts = normalize_ts(r["ts"])
+            addr = str(r["addr"] or "").lower()
+            alias = str(by_addr.get(addr, {}).get("alias") or short_addr(addr))
+            sz = safe_float(r["sz"])
+            px = safe_float(r["px"])
+            notional = abs(sz * px)
+            pnl = safe_float(r["pnl"])
+            item = {
+                "tid": int(r["tid"]),
+                "alias": alias,
+                "address": short_addr(addr),
+                "ts": fts,
+                "time": iso_from_ts(fts),
+                "coin": str(r["coin"]),
+                "dir": str(r["dir"]),
+                "size": round(sz, 6),
+                "price": round(px, 6),
+                "notionalUsd": round(notional, 2),
+                "realizedPnlUsd": round(pnl, 2),
+                "feeUsd": round(safe_float(r["fee"]), 4),
+            }
+            recent_fills.append(item)
+
+        # Significant fills for overview timeline (>= $50k or |pnl| >= $5k)
+        big_fills = con.execute(
+            """
+            SELECT tid, addr, ts, coin, dir, sz, px, pnl
+            FROM fills
+            WHERE ABS(sz * px) >= 100000 OR ABS(pnl) >= 10000
+            ORDER BY ts DESC LIMIT 15
+            """
+        ).fetchall()
+        for r in big_fills:
+            fts = normalize_ts(r["ts"])
+            addr = str(r["addr"] or "").lower()
+            alias = str(by_addr.get(addr, {}).get("alias") or short_addr(addr))
+            notional = abs(safe_float(r["sz"]) * safe_float(r["px"]))
+            pnl = safe_float(r["pnl"])
+            direction_str = str(r["dir"])
+            ev_dir = "bullish" if "Long" in direction_str and "Close" not in direction_str else "bearish" if "Short" in direction_str and "Close" not in direction_str else "neutral"
+            timeline_events.append(
+                {
+                    "eventId": f"hl:fill:{r['tid']}",
+                    "source": "hl_whale",
+                    "sourceName": alias,
+                    "swimlane": "whale",
+                    "market": "crypto",
+                    "symbols": [str(r["coin"]).split(":")[-1]],
+                    "title": f"{alias} {direction_str} {r['coin']} (${notional:,.0f})",
+                    "summary": f"成交价 {safe_float(r['px']):,.2f} · 已实现 PnL {pnl:+,.0f} USD" if pnl else f"成交价 {safe_float(r['px']):,.2f}",
+                    "occurredAt": iso_from_ts(fts),
+                    "occurredTs": fts,
+                    "isScheduled": False,
+                    "direction": ev_dir,
+                    "severity": "high" if notional >= 500_000 else "medium",
+                    "impactWindow": {"leadMinutes": 0, "decayMinutes": 240, "source": "taxonomy_default"},
+                }
+            )
+
+        # Recent ledger
+        ledger_rows = con.execute(
+            "SELECT hash, addr, ts, kind, usd, token, dest FROM ledger ORDER BY ts DESC LIMIT 60"
+        ).fetchall()
+        for r in ledger_rows:
+            lts = normalize_ts(r["ts"])
+            addr = str(r["addr"] or "").lower()
+            alias = str(by_addr.get(addr, {}).get("alias") or short_addr(addr))
+            usd = safe_float(r["usd"])
+            recent_ledger.append(
+                {
+                    "hash": short_addr(str(r["hash"])),
+                    "alias": alias,
+                    "ts": lts,
+                    "time": iso_from_ts(lts),
+                    "kind": str(r["kind"]),
+                    "usd": round(usd, 2),
+                    "token": str(r["token"] or "USDC"),
+                    "dest": short_addr(str(r["dest"] or "")),
+                }
+            )
+            if usd >= 500_000 and len([e for e in timeline_events if e["eventId"].startswith("hl:ledger:")]) < 8:
+                timeline_events.append(
+                    {
+                        "eventId": f"hl:ledger:{str(r['hash'])[:16]}",
+                        "source": "hl_whale",
+                        "sourceName": alias,
+                        "swimlane": "whale",
+                        "market": "crypto",
+                        "symbols": [str(r["token"] or "USDC")],
+                        "title": f"{alias} 资金异动：{r['kind']} ${usd:,.0f}",
+                        "summary": f"资产 {r['token'] or 'USDC'} · 目标 {short_addr(str(r['dest'] or 'self'))}",
+                        "occurredAt": iso_from_ts(lts),
+                        "occurredTs": lts,
+                        "isScheduled": False,
+                        "direction": "volatility",
+                        "severity": "high" if usd >= 1_000_000 else "medium",
+                        "impactWindow": {"leadMinutes": 0, "decayMinutes": 360, "source": "taxonomy_default"},
+                    }
+                )
+    finally:
+        con.close()
+
+    consensus_list = sorted(
+        (
+            {
+                **item,
+                "longNotionalUsd": round(item["longNotionalUsd"], 2),
+                "shortNotionalUsd": round(item["shortNotionalUsd"], 2),
+                "netNotionalUsd": round(item["longNotionalUsd"] - item["shortNotionalUsd"], 2),
+                "bias": "long" if item["longNotionalUsd"] > item["shortNotionalUsd"] * 1.15 else "short" if item["shortNotionalUsd"] > item["longNotionalUsd"] * 1.15 else "mixed",
+            }
+            for item in consensus_map.values()
+        ),
+        key=lambda x: x["longNotionalUsd"] + x["shortNotionalUsd"],
+        reverse=True,
+    )[:20]
+
+    return (
+        {
+            "available": True,
+            "whales": whales_out,
+            "consensus": consensus_list,
+            "recentFills": recent_fills,
+            "recentLedger": recent_ledger,
+        },
+        timeline_events,
+        latest_snap_ts,
+    )
+
+
+def export_opportunities(sm_root: Path) -> tuple[dict[str, Any], list[dict[str, Any]], float | None]:
+    score_cache = load_json_file(sm_root / "score_cache.json", {})
+    hunt_state = load_json_file(sm_root / "hunt_state.json", {})
+
+    market_con = open_ro_db(sm_root / "market.db")
+    calib_con = open_ro_db(sm_root / "calib.db")
+
+    latest_market: dict[str, dict[str, Any]] = {}
+    hourly_series: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    latest_market_ts: float | None = None
+    market_row_count = 0
+
+    if market_con is not None:
+        try:
+            market_row_count = int(market_con.execute("SELECT COUNT(*) FROM hourly").fetchone()[0])
+            rows = market_con.execute(
+                """
+                SELECT ts, symbol, liq_long, liq_short, cvd_buy, cvd_sell, cvd_delta,
+                       funding_binance, funding_okx, oi_usd, price
+                FROM hourly
+                ORDER BY ts DESC
+                LIMIT 400
+                """
+            ).fetchall()
+            for r in rows:
+                ts = normalize_ts(r["ts"])
+                sym = str(r["symbol"]).upper()
+                if ts and (latest_market_ts is None or ts > latest_market_ts):
+                    latest_market_ts = ts
+                rec = {
+                    "ts": ts,
+                    "time": iso_from_ts(ts),
+                    "symbol": sym,
+                    "price": round(safe_float(r["price"]), 6),
+                    "oiUsd": round(safe_float(r["oi_usd"]), 2),
+                    "liqLongUsd": round(safe_float(r["liq_long"]), 2),
+                    "liqShortUsd": round(safe_float(r["liq_short"]), 2),
+                    "cvdBuyUsd": round(safe_float(r["cvd_buy"]), 2),
+                    "cvdSellUsd": round(safe_float(r["cvd_sell"]), 2),
+                    "cvdDeltaUsd": round(safe_float(r["cvd_delta"]), 2),
+                    "fundingBinance": round(safe_float(r["funding_binance"]) * 100, 5),
+                    "fundingOkx": round(safe_float(r["funding_okx"]) * 100, 5),
+                }
+                if sym not in latest_market:
+                    latest_market[sym] = rec
+                if len(hourly_series[sym]) < 48:
+                    hourly_series[sym].append(rec)
+        finally:
+            market_con.close()
+
+    for sym in hourly_series:
+        hourly_series[sym].reverse()
+
+    score_logs: list[dict[str, Any]] = []
+    latest_score_by_coin: dict[str, dict[str, Any]] = {}
+    score_log_count = 0
+    score_eval_count = 0
+    histogram = {"lt60": 0, "60_69": 0, "70_84": 0, "gte85": 0}
+    timeline_events: list[dict[str, Any]] = []
+
+    if calib_con is not None:
+        try:
+            score_log_count = int(calib_con.execute("SELECT COUNT(*) FROM score_log").fetchone()[0])
+            score_eval_count = int(calib_con.execute("SELECT COUNT(*) FROM score_eval").fetchone()[0])
+            for row in calib_con.execute("SELECT total FROM score_log"):
+                val = safe_float(row["total"])
+                if val >= 85:
+                    histogram["gte85"] += 1
+                elif val >= 70:
+                    histogram["70_84"] += 1
+                elif val >= 60:
+                    histogram["60_69"] += 1
+                else:
+                    histogram["lt60"] += 1
+
+            log_rows = calib_con.execute(
+                "SELECT ts, coin, dir, total, parts, price, regime, why FROM score_log ORDER BY ts DESC LIMIT 80"
+            ).fetchall()
+            for r in log_rows:
+                ts = normalize_ts(r["ts"])
+                coin = str(r["coin"]).upper()
+                try:
+                    parts = json.loads(r["parts"]) if r["parts"] else {}
+                except ValueError:
+                    parts = {}
+                total = round(safe_float(r["total"]), 1)
+                why_text = str(r["why"] or "")
+                why_list = [seg.strip() for seg in why_text.split("；") if seg.strip()]
+                verdict = "重点研究" if total >= 85 else "等待触发" if total >= 70 else "继续观察" if total >= 60 else "不建议交易"
+                rec = {
+                    "ts": ts,
+                    "time": iso_from_ts(ts),
+                    "coin": coin,
+                    "direction": str(r["dir"]),
+                    "total": total,
+                    "verdict": verdict,
+                    "parts": parts,
+                    "price": round(safe_float(r["price"]), 6),
+                    "regimePct": round(safe_float(r["regime"]), 2) if r["regime"] is not None else None,
+                    "isRangeRegime": abs(safe_float(r["regime"], 999.0)) <= 3.0 if r["regime"] is not None else False,
+                    "why": why_list,
+                }
+                score_logs.append(rec)
+                if coin not in latest_score_by_coin:
+                    latest_score_by_coin[coin] = rec
+                if total >= 65 and len(timeline_events) < 10:
+                    timeline_events.append(
+                        {
+                            "eventId": f"hunt:score:{coin}:{int(ts or 0)}",
+                            "source": "hunt_signal",
+                            "sourceName": "Smart Money 评分",
+                            "swimlane": "signal",
+                            "market": "crypto",
+                            "symbols": [coin],
+                            "title": f"{coin} {str(r['dir']).upper()} 机会评分 {total:.1f}（{verdict}）",
+                            "summary": " · ".join(why_list[:2]) or "六维模型扫描产出",
+                            "occurredAt": iso_from_ts(ts),
+                            "occurredTs": ts,
+                            "isScheduled": False,
+                            "direction": "bullish" if str(r["dir"]).lower() == "long" else "bearish",
+                            "severity": "critical" if total >= 85 else "high" if total >= 70 else "medium",
+                            "impactWindow": {"leadMinutes": 0, "decayMinutes": 240, "source": "taxonomy_default"},
+                        }
+                    )
+        finally:
+            calib_con.close()
+
+    # Merge score_cache into latest_score_by_coin if newer
+    for key, val in (score_cache.items() if isinstance(score_cache, dict) else []):
+        if ":" not in key or not isinstance(val, dict):
+            continue
+        coin, direction = key.split(":", 1)
+        coin = coin.upper()
+        ts = normalize_ts(val.get("ts"))
+        prev = latest_score_by_coin.get(coin)
+        if prev is None or (ts or 0) > (prev.get("ts") or 0):
+            latest_score_by_coin[coin] = {
+                "ts": ts,
+                "time": iso_from_ts(ts),
+                "coin": coin,
+                "direction": direction,
+                "total": round(safe_float(val.get("total")), 1),
+                "verdict": str(val.get("verdict") or ""),
+                "parts": val.get("parts") or {},
+                "price": latest_market.get(coin, {}).get("price"),
+                "regimePct": prev.get("regimePct") if prev else None,
+                "isRangeRegime": prev.get("isRangeRegime", False) if prev else False,
+                "why": val.get("why") or [],
+            }
+
+    all_coins = list(CORE_COINS) + sorted(set(latest_market.keys()) | set(latest_score_by_coin.keys()) - set(CORE_COINS))
+    coin_cards: list[dict[str, Any]] = []
+    for coin in all_coins:
+        mkt = latest_market.get(coin)
+        sc = latest_score_by_coin.get(coin)
+        series = hourly_series.get(coin, [])
+        price_spark = [pt["price"] for pt in series if pt["price"] > 0][-24:]
+        change_pct = None
+        if len(price_spark) >= 2 and price_spark[0] > 0:
+            change_pct = round(((price_spark[-1] / price_spark[0]) - 1) * 100, 2)
+        hunt_keys = [k for k in hunt_state.keys() if k.upper().startswith(f"{coin}:")] if isinstance(hunt_state, dict) else []
+        coin_cards.append(
+            {
+                "symbol": coin,
+                "isCore": coin in CORE_COINS,
+                "price": mkt["price"] if mkt else (sc.get("price") if sc else None),
+                "changeWindowPct": change_pct,
+                "spark": price_spark,
+                "derivatives": mkt,
+                "score": sc,
+                "recentHuntPush": [
+                    {"key": k, "pushedAt": iso_from_ts(normalize_ts(hunt_state[k]))}
+                    for k in hunt_keys
+                ],
+            }
+        )
+
+    coin_cards.sort(key=lambda item: (item["score"]["total"] if item["score"] else -1, 1 if item["isCore"] else 0), reverse=True)
+
+    return (
+        {
+            "available": bool(latest_market or latest_score_by_coin),
+            "coreCoins": list(CORE_COINS),
+            "coins": coin_cards,
+            "hourlySeries": {k: v for k, v in hourly_series.items() if k in CORE_COINS},
+            "recentScoreLog": score_logs,
+            "activeHuntAlerts": [
+                {"key": k, "pushedAt": iso_from_ts(normalize_ts(v)), "ts": normalize_ts(v)}
+                for k, v in (hunt_state.items() if isinstance(hunt_state, dict) else [])
+            ],
+            "calibration": {
+                "weights": SCORE_WEIGHTS,
+                "baseline": CALIBRATION_BASELINE,
+                "scoreLogCount": score_log_count,
+                "scoreEvalCount": score_eval_count,
+                "marketHourlyRows": market_row_count,
+                "histogram": histogram,
+            },
+        },
+        timeline_events,
+        latest_market_ts,
+    )
+
+
+def export_tape_pool(sm_root: Path) -> tuple[dict[str, Any], float | None]:
+    reported = load_json_file(sm_root / "pool_reported.json", {})
+    reported_map = {str(k).lower(): normalize_ts(v) for k, v in reported.items()} if isinstance(reported, dict) else {}
+
+    con = open_ro_db(sm_root / "tape.db")
+    if con is None:
+        return {"available": False, "stats": {}, "byCoin": [], "whaleFlow": [], "topAddresses": [], "reportedCandidates": []}, None
+
+    latest_trade_ts: float | None = None
+    try:
+        kv = {str(r["k"]): str(r["v"]) for r in con.execute("SELECT k, v FROM kv")}
+        trade_stats = con.execute("SELECT COUNT(*) AS n, MAX(ts) AS max_ts, MIN(ts) AS min_ts, COALESCE(SUM(notional), 0) AS vol FROM trades").fetchone()
+        flow_count = int(con.execute("SELECT COUNT(*) FROM flow").fetchone()[0])
+        seen_count = int(con.execute("SELECT COUNT(*) FROM seen").fetchone()[0])
+        latest_trade_ts = normalize_ts(trade_stats["max_ts"])
+
+        cutoff_24h = (now_ts() - 86400)
+        by_coin_rows = con.execute(
+            """
+            SELECT coin, COUNT(*) AS trades_24h, COALESCE(SUM(notional), 0) AS volume_24h,
+                   MAX(notional) AS max_trade_24h
+            FROM trades
+            WHERE ts >= ?
+            GROUP BY coin
+            ORDER BY volume_24h DESC
+            """,
+            (cutoff_24h,),
+        ).fetchall()
+        by_coin = [
+            {
+                "coin": str(r["coin"]),
+                "trades24h": int(r["trades_24h"]),
+                "volume24hUsd": round(safe_float(r["volume_24h"]), 2),
+                "maxTrade24hUsd": round(safe_float(r["max_trade_24h"]), 2),
+            }
+            for r in by_coin_rows
+        ]
+
+        flow_rows = con.execute(
+            """
+            SELECT id, ts, coin, px, sz, notional, whale, alias, side, cpty
+            FROM flow
+            ORDER BY id DESC
+            LIMIT 100
+            """
+        ).fetchall()
+        whale_flow = [
+            {
+                "id": int(r["id"]),
+                "ts": normalize_ts(r["ts"]),
+                "time": iso_from_ts(normalize_ts(r["ts"])),
+                "coin": str(r["coin"]),
+                "price": round(safe_float(r["px"]), 6),
+                "size": round(safe_float(r["sz"]), 6),
+                "notionalUsd": round(safe_float(r["notional"]), 2),
+                "whaleAlias": str(r["alias"] or short_addr(str(r["whale"]))),
+                "side": str(r["side"]),
+                "counterparty": str(r["cpty"]),
+                "counterpartyShort": short_addr(str(r["cpty"])),
+            }
+            for r in flow_rows
+        ]
+
+        seen_rows = con.execute(
+            """
+            SELECT addr, notional, n, nbuy, coins, first_ts, last_ts, max_notional
+            FROM seen
+            ORDER BY notional DESC
+            LIMIT 50
+            """
+        ).fetchall()
+        top_addresses = []
+        for r in seen_rows:
+            addr = str(r["addr"]).lower()
+            n_trades = max(1, int(r["n"] or 0))
+            first_ts = normalize_ts(r["first_ts"])
+            last_ts = normalize_ts(r["last_ts"])
+            span_hours = round(max(0.0, (last_ts - first_ts) / 3600.0), 1) if first_ts and last_ts else 0.0
+            top_addresses.append(
+                {
+                    "address": addr,
+                    "shortAddress": short_addr(addr),
+                    "notionalUsd": round(safe_float(r["notional"]), 2),
+                    "tradeCount": int(r["n"] or 0),
+                    "buyRatioPct": round((int(r["nbuy"] or 0) / n_trades) * 100.0, 1),
+                    "coins": [c for c in str(r["coins"] or "").split(",") if c],
+                    "maxNotionalUsd": round(safe_float(r["max_notional"]), 2),
+                    "firstSeenAt": iso_from_ts(first_ts),
+                    "lastSeenAt": iso_from_ts(last_ts),
+                    "activeSpanHours": span_hours,
+                    "reported": addr in reported_map,
+                    "reportedAt": iso_from_ts(reported_map.get(addr)),
+                }
+            )
+    finally:
+        con.close()
+
+    reported_candidates = [
+        {"address": addr, "shortAddress": short_addr(addr), "reportedAt": iso_from_ts(ts), "ts": ts}
+        for addr, ts in sorted(reported_map.items(), key=lambda x: x[1] or 0, reverse=True)
+    ]
+
+    return (
+        {
+            "available": True,
+            "stats": {
+                "tradeCount": int(trade_stats["n"] or 0),
+                "totalVolumeUsd": round(safe_float(trade_stats["vol"]), 2),
+                "flowCount": flow_count,
+                "seenAddresses": seen_count,
+                "reportedCount": len(reported_candidates),
+                "lastTradeAt": iso_from_ts(latest_trade_ts),
+                "lastTradeTs": latest_trade_ts,
+                "kv": kv,
+            },
+            "byCoin": by_coin,
+            "whaleFlow": whale_flow,
+            "topAddresses": top_addresses,
+            "reportedCandidates": reported_candidates,
+        },
+        latest_trade_ts,
+    )
+
+
+def export_traders(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], float | None]:
+    okx_meta = {str(item.get("code")): item for item in cfg.get("okx_watchlist", []) if isinstance(item, dict)}
+    con = open_ro_db(sm_root / "aoying.db")
+    if con is None:
+        return {"available": False, "binanceLead": None, "okxTraders": [], "recentCloses": [], "posts": []}, [], None
+
+    latest_ts: float | None = None
+    binance_lead: dict[str, Any] | None = None
+    okx_traders: list[dict[str, Any]] = []
+    recent_closes: list[dict[str, Any]] = []
+    posts: list[dict[str, Any]] = []
+    timeline_events: list[dict[str, Any]] = []
+
+    try:
+        # Binance lead latest + AUM sparkline
+        bn_row = con.execute("SELECT ts, payload FROM snapshots WHERE kind = 'binance' ORDER BY ts DESC LIMIT 1").fetchone()
+        if bn_row:
+            bn_ts = normalize_ts(bn_row["ts"])
+            latest_ts = bn_ts
+            bn_payload = json.loads(bn_row["payload"])
+            spark_rows = con.execute("SELECT ts, payload FROM snapshots WHERE kind = 'binance' ORDER BY ts DESC LIMIT 48").fetchall()
+            aum_spark: list[float] = []
+            for sr in reversed(spark_rows):
+                try:
+                    sp = json.loads(sr["payload"])
+                    val = safe_float(sp.get("aum"), -1)
+                    if val > 0:
+                        aum_spark.append(round(val, 2))
+                except ValueError:
+                    continue
+            binance_lead = {
+                "nickname": str(bn_payload.get("nickname") or cfg.get("nickname") or "熬鹰资本"),
+                "badge": str(bn_payload.get("badge") or ""),
+                "updatedAt": iso_from_ts(bn_ts),
+                "updatedTs": bn_ts,
+                "aumUsd": round(safe_float(bn_payload.get("aum")), 2),
+                "copyAumUsd": round(safe_float(bn_payload.get("copy_aum")), 2),
+                "marginUsd": round(safe_float(bn_payload.get("margin")), 2),
+                "copierPnlTotalUsd": round(safe_float(bn_payload.get("copier_pnl_total")), 2),
+                "slotsNow": int(safe_float(bn_payload.get("slots_now"))),
+                "slotsMax": int(safe_float(bn_payload.get("slots_max"))),
+                "totalCopy": int(safe_float(bn_payload.get("total_copy"))),
+                "positionShow": bool(bn_payload.get("position_show")),
+                "sharpe": round(safe_float(bn_payload.get("sharpe")), 2),
+                "perf7": bn_payload.get("perf7") or {},
+                "perf30": bn_payload.get("perf30") or {},
+                "aumSpark": aum_spark[-30:],
+            }
+
+        # OKX traders
+        for code, meta in okx_meta.items():
+            kind = f"okx:{code}"
+            row = con.execute("SELECT ts, payload FROM snapshots WHERE kind = ? ORDER BY ts DESC LIMIT 1", (kind,)).fetchone()
+            ts = normalize_ts(row["ts"]) if row else None
+            if ts and (latest_ts is None or ts > latest_ts):
+                latest_ts = ts
+            raw_pos = []
+            if row and row["payload"]:
+                try:
+                    raw_pos = json.loads(row["payload"])
+                except ValueError:
+                    raw_pos = []
+            positions = []
+            total_margin = 0.0
+            total_upl = 0.0
+            for p in (raw_pos if isinstance(raw_pos, list) else []):
+                if not isinstance(p, dict):
+                    continue
+                margin = safe_float(p.get("margin"))
+                upl = safe_float(p.get("upl"))
+                total_margin += margin
+                total_upl += upl
+                positions.append(
+                    {
+                        "instId": str(p.get("instId") or ""),
+                        "posSide": str(p.get("posSide") or "net"),
+                        "leverage": safe_float(p.get("lever")),
+                        "marginUsd": round(margin, 2),
+                        "openAvgPx": round(safe_float(p.get("openAvgPx")), 6),
+                        "markPx": round(safe_float(p.get("markPx")), 6),
+                        "uplUsd": round(upl, 2),
+                        "uplRatioPct": round(safe_float(p.get("uplRatio")) * 100.0, 2),
+                        "openTime": iso_from_ts(normalize_ts(p.get("openTime"))),
+                    }
+                )
+            okx_traders.append(
+                {
+                    "code": code,
+                    "alias": str(meta.get("alias") or code[:8]),
+                    "note": str(meta.get("note") or ""),
+                    "updatedAt": iso_from_ts(ts),
+                    "updatedTs": ts,
+                    "positionCount": len(positions),
+                    "totalMarginUsd": round(total_margin, 2),
+                    "totalUplUsd": round(total_upl, 2),
+                    "positions": positions[:30],
+                }
+            )
+
+        # Recent OKX closes
+        close_rows = con.execute(
+            "SELECT sub_pos_id, code, inst_id, close_time, pnl, pnl_ratio FROM okx_closes ORDER BY close_time DESC LIMIT 50"
+        ).fetchall()
+        for r in close_rows:
+            cts = normalize_ts(r["close_time"])
+            code = str(r["code"])
+            alias = str(okx_meta.get(code, {}).get("alias") or code[:8])
+            pnl = safe_float(r["pnl"])
+            ratio = safe_float(r["pnl_ratio"]) * 100.0
+            recent_closes.append(
+                {
+                    "id": str(r["sub_pos_id"]),
+                    "alias": alias,
+                    "code": code,
+                    "instId": str(r["inst_id"]),
+                    "closeTime": iso_from_ts(cts),
+                    "ts": cts,
+                    "pnlUsd": round(pnl, 2),
+                    "pnlRatioPct": round(ratio, 2),
+                }
+            )
+            if abs(pnl) >= 300 and len(timeline_events) < 6:
+                sym = str(r["inst_id"]).split("-")[0]
+                timeline_events.append(
+                    {
+                        "eventId": f"copy:close:{r['sub_pos_id']}",
+                        "source": "copy_trader",
+                        "sourceName": f"OKX {alias}",
+                        "swimlane": "whale",
+                        "market": "crypto",
+                        "symbols": [sym],
+                        "title": f"带单员 {alias} 平仓 {r['inst_id']} ({pnl:+,.0f} USD / {ratio:+.1f}%)",
+                        "summary": "OKX 跟单平仓记录",
+                        "occurredAt": iso_from_ts(cts),
+                        "occurredTs": cts,
+                        "isScheduled": False,
+                        "direction": "bullish" if pnl > 0 else "bearish",
+                        "severity": "medium",
+                        "impactWindow": {"leadMinutes": 0, "decayMinutes": 120, "source": "taxonomy_default"},
+                    }
+                )
+
+        # Posts
+        post_rows = con.execute("SELECT id, posted_at, text, url, first_seen FROM posts ORDER BY first_seen DESC LIMIT 25").fetchall()
+        for r in post_rows:
+            pts = normalize_ts(r["posted_at"]) or normalize_ts(r["first_seen"])
+            posts.append(
+                {
+                    "id": str(r["id"]),
+                    "postedAt": iso_from_ts(pts),
+                    "ts": pts,
+                    "text": str(r["text"] or "")[:500],
+                    "url": str(r["url"] or ""),
+                }
+            )
+    finally:
+        con.close()
+
+    return (
+        {
+            "available": True,
+            "binanceLead": binance_lead,
+            "okxTraders": okx_traders,
+            "recentCloses": recent_closes,
+            "posts": posts,
+        },
+        timeline_events,
+        latest_ts,
+    )
+
+
+def export_intel(sm_root: Path, tg_db_path: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], float | None]:
+    urgent_keywords = [str(k).lower() for k in cfg.get("x_render", {}).get("urgent_keywords", [])]
+    items: list[dict[str, Any]] = []
+    source_stats: dict[str, dict[str, Any]] = {}
+    latest_x_ts: float | None = None
+
+    def register_source(name: str, channel: str, ts: float | None) -> None:
+        st = source_stats.setdefault(name, {"source": name, "channel": channel, "count": 0, "latestTs": None, "latestAt": None})
+        st["count"] += 1
+        if ts and (st["latestTs"] is None or ts > st["latestTs"]):
+            st["latestTs"] = ts
+            st["latestAt"] = iso_from_ts(ts)
+
+    wcon = open_ro_db(sm_root / "wallets.db")
+    if wcon is not None:
+        try:
+            rows = wcon.execute("SELECT key, source, handle, ts, text, url FROM x_posts ORDER BY ts DESC LIMIT 150").fetchall()
+            for r in rows:
+                ts = normalize_ts(r["ts"])
+                if ts and (latest_x_ts is None or ts > latest_x_ts):
+                    latest_x_ts = ts
+                text = str(r["text"] or "").strip()
+                lower = text.lower()
+                matched_kw = [kw for kw in urgent_keywords if kw in lower]
+                src = str(r["source"] or r["handle"] or "X")
+                register_source(src, "xmon", ts)
+                items.append(
+                    {
+                        "id": f"x:{r['key']}",
+                        "channel": "xmon",
+                        "source": src,
+                        "handle": str(r["handle"] or ""),
+                        "ts": ts,
+                        "time": iso_from_ts(ts),
+                        "text": text[:600],
+                        "url": str(r["url"] or ""),
+                        "urgent": bool(matched_kw),
+                        "urgentMatches": matched_kw[:4],
+                        "symbols": extract_symbols(text),
+                        "tradeGate": None,
+                    }
+                )
+        finally:
+            wcon.close()
+
+    tg_con = open_ro_db(tg_db_path)
+    if tg_con is not None:
+        try:
+            rows = tg_con.execute(
+                "SELECT msg_id, date, sender_label, trade, conf, reason, text FROM msgs ORDER BY msg_id DESC LIMIT 40"
+            ).fetchall()
+            for r in rows:
+                ts = normalize_ts(r["date"])
+                text = str(r["text"] or "").strip()
+                if not text:
+                    continue
+                lower = text.lower()
+                matched_kw = [kw for kw in urgent_keywords if kw in lower]
+                sender = str(r["sender_label"] or "TG Admin")
+                register_source("TG Watch", "tg_watch", ts)
+                items.append(
+                    {
+                        "id": f"tg:{r['msg_id']}",
+                        "channel": "tg_watch",
+                        "source": f"TG · {sender}",
+                        "handle": sender,
+                        "ts": ts,
+                        "time": iso_from_ts(ts),
+                        "text": text[:600],
+                        "url": "",
+                        "urgent": bool(matched_kw) or bool(r["trade"]),
+                        "urgentMatches": matched_kw[:4],
+                        "symbols": extract_symbols(text),
+                        "tradeGate": {
+                            "trade": bool(r["trade"]),
+                            "confidence": round(safe_float(r["conf"]), 2),
+                            "reason": str(r["reason"] or ""),
+                        },
+                    }
+                )
+        finally:
+            tg_con.close()
+
+    items.sort(key=lambda item: item["ts"] or 0, reverse=True)
+    urgent_count = sum(1 for item in items if item["urgent"])
+
+    timeline_events = []
+    for item in items:
+        if item["urgent"] or len(timeline_events) < 8:
+            timeline_events.append(
+                {
+                    "eventId": f"intel:{item['id']}",
+                    "source": item["channel"],
+                    "sourceName": item["source"],
+                    "swimlane": "intel",
+                    "market": "crypto",
+                    "symbols": item["symbols"] or ["CRYPTO"],
+                    "title": item["text"][:110] + ("…" if len(item["text"]) > 110 else ""),
+                    "summary": f"紧急命中: {', '.join(item['urgentMatches'])}" if item["urgentMatches"] else item["source"],
+                    "url": item["url"],
+                    "occurredAt": item["time"],
+                    "occurredTs": item["ts"],
+                    "isScheduled": False,
+                    "direction": "bearish" if item["urgent"] else "neutral",
+                    "severity": "critical" if item["urgent"] else "low",
+                    "impactWindow": {"leadMinutes": 0, "decayMinutes": 720 if item["urgent"] else 120, "source": "taxonomy_default"},
+                }
+            )
+            if len(timeline_events) >= 12:
+                break
+
+    sources_list = sorted(source_stats.values(), key=lambda x: x["latestTs"] or 0, reverse=True)
+    return (
+        {
+            "available": bool(items),
+            "commercialFeedStatus": {
+                "connected": False,
+                "phase": "Phase 3",
+                "supportedAdapters": ["Benzinga", "Polygon", "NewsAPI"],
+                "note": "商业实时快讯适配器待接入 Key；当前展示真实 xmon 链上 6 源与 tg-watch 群管情报。",
+            },
+            "summary": {
+                "totalItems": len(items),
+                "urgentItems": urgent_count,
+                "activeSources": len(sources_list),
+                "latestAt": iso_from_ts(latest_x_ts),
+            },
+            "sources": sources_list,
+            "items": items[:150],
+        },
+        timeline_events,
+        latest_x_ts,
+    )
+
+
+def export_dryrun_portfolio(ft_db_path: Path, ft_config_path: Path) -> dict[str, Any]:
+    ft_cfg = load_json_file(ft_config_path, {})
+    starting_balance = safe_float(ft_cfg.get("dry_run_wallet"), 1000.0)
+    stake_currency = str(ft_cfg.get("stake_currency") or "USDT")
+
+    con = open_ro_db(ft_db_path)
+    if con is None:
+        return {"available": False, "startingBalance": starting_balance, "stakeCurrency": stake_currency, "trades": [], "equityCurve": []}
+
+    try:
+        rows = con.execute(
+            """
+            SELECT id, pair, is_open, amount, stake_amount, open_rate, close_rate,
+                   close_profit, close_profit_abs, open_date, close_date,
+                   enter_tag, exit_reason, strategy
+            FROM trades
+            ORDER BY id ASC
+            """
+        ).fetchall()
+    finally:
+        con.close()
+
+    equity = starting_balance
+    equity_curve = [{"time": "Initial", "equity": round(equity, 2), "pnl": 0.0}]
+    trades_out = []
+    wins = 0
+    closed_count = 0
+    open_trades = []
+    realized_pnl = 0.0
+    peak = starting_balance
+    max_dd_pct = 0.0
+
+    for r in rows:
+        is_open = bool(r["is_open"])
+        pnl_abs = safe_float(r["close_profit_abs"]) if not is_open else 0.0
+        pnl_pct = safe_float(r["close_profit"]) * 100.0 if not is_open else 0.0
+        item = {
+            "id": int(r["id"]),
+            "pair": str(r["pair"]),
+            "isOpen": is_open,
+            "amount": round(safe_float(r["amount"]), 8),
+            "stakeAmount": round(safe_float(r["stake_amount"]), 4),
+            "openRate": round(safe_float(r["open_rate"]), 4),
+            "closeRate": round(safe_float(r["close_rate"]), 4) if r["close_rate"] is not None else None,
+            "profitPct": round(pnl_pct, 3),
+            "profitAbs": round(pnl_abs, 4),
+            "openDate": str(r["open_date"] or ""),
+            "closeDate": str(r["close_date"] or "") if r["close_date"] else None,
+            "enterTag": str(r["enter_tag"] or ""),
+            "exitReason": str(r["exit_reason"] or ""),
+            "strategy": str(r["strategy"] or "SamDryRunBaselineV1"),
+        }
+        trades_out.append(item)
+        if is_open:
+            open_trades.append(item)
+        else:
+            closed_count += 1
+            if pnl_abs > 0:
+                wins += 1
+            realized_pnl += pnl_abs
+            equity += pnl_abs
+            if equity > peak:
+                peak = equity
+            dd = ((peak - equity) / peak) * 100.0 if peak > 0 else 0.0
+            if dd > max_dd_pct:
+                max_dd_pct = dd
+            equity_curve.append(
+                {
+                    "time": str(r["close_date"] or "")[:10],
+                    "equity": round(equity, 2),
+                    "pnl": round(pnl_abs, 4),
+                    "pair": str(r["pair"]),
+                }
+            )
+
+    trades_out.reverse()
+    return {
+        "available": True,
+        "mode": "DRY-RUN",
+        "strategy": str(ft_cfg.get("strategy") or "SamDryRunBaselineV1"),
+        "exchange": str(ft_cfg.get("exchange", {}).get("name") or "bitget"),
+        "stakeCurrency": stake_currency,
+        "startingBalance": round(starting_balance, 2),
+        "currentEquity": round(equity, 2),
+        "realizedPnl": round(realized_pnl, 4),
+        "realizedReturnPct": round((realized_pnl / starting_balance) * 100.0, 3) if starting_balance else 0.0,
+        "maxDrawdownPct": round(max_dd_pct, 3),
+        "closedTrades": closed_count,
+        "openTradesCount": len(open_trades),
+        "winRatePct": round((wins / closed_count) * 100.0, 1) if closed_count else 0.0,
+        "openTrades": open_trades,
+        "trades": trades_out,
+        "equityCurve": equity_curve,
+    }
+
+
+def export_health(
+    sm_root: Path,
+    whale_ts: float | None,
+    market_ts: float | None,
+    tape_ts: float | None,
+    traders_ts: float | None,
+    intel_ts: float | None,
+) -> dict[str, Any]:
+    now = now_ts()
+    checks: list[dict[str, Any]] = []
+
+    def add_check(key: str, label: str, ok: bool, detail: str, age_seconds: float | None = None, warn_only: bool = False) -> None:
+        status = "healthy" if ok else ("warning" if warn_only else "error")
+        checks.append(
+            {
+                "key": key,
+                "label": label,
+                "status": status,
+                "detail": detail,
+                "ageSeconds": round(age_seconds, 1) if age_seconds is not None else None,
+            }
+        )
+
+    # 1. Crontab check (graceful fallback under systemd NoNewPrivileges sandbox where sgid crontab is blocked)
+    cron_count = 0
+    push_log = sm_root / "push.log"
+    push_age = max(0.0, now - push_log.stat().st_mtime) if push_log.is_file() else None
+    try:
+        cp = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=5)
+        if cp.returncode == 0:
+            txt = cp.stdout
+            cron_lines = [ln for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            cron_count = len(cron_lines)
+            required = ("push.py poll", "push.py hl", "push.py xrt", "push.py digest", "tape_boot.sh", "pool.py scan", "hunt.py")
+            missing = [k for k in required if k not in txt]
+            add_check("crontab", "Crontab 定时任务", not missing, f"{cron_count} 条生效" if not missing else f"缺少 {', '.join(missing)}")
+        else:
+            inferred_ok = push_age is not None and push_age <= 600 and whale_ts is not None and (now - whale_ts) <= 600
+            add_check(
+                "crontab",
+                "Crontab 调度活性",
+                inferred_ok,
+                "沙盒隔离 · 已由 push.log 与快照心跳证实调度活跃" if inferred_ok else "调度心跳超时，请在宿主机执行 crontab -l 核对",
+                push_age,
+                warn_only=not inferred_ok,
+            )
+    except Exception as exc:
+        add_check("crontab", "Crontab 定时任务", False, f"检查异常: {exc}", warn_only=True)
+
+    # 2. push.log freshness & 2h errors
+    if push_log.is_file():
+        age_s = push_age if push_age is not None else max(0.0, now - push_log.stat().st_mtime)
+        lines = push_log.read_text(encoding="utf-8", errors="replace").splitlines()[-300:]
+        err_cnt = sum(1 for ln in lines if "✗" in ln)
+        add_check("push_log", "Discord 直推日志 (push.log)", age_s <= 600, f"{int(age_s)}s 前更新 · 近300行失败 {err_cnt} 次", age_s, warn_only=age_s <= 1800)
+    else:
+        add_check("push_log", "Discord 直推日志 (push.log)", False, "文件不存在")
+
+    # 3-7. DB freshness
+    def check_ts(key: str, label: str, ts: float | None, max_s: float, warn_s: float | None = None) -> None:
+        if ts is None:
+            add_check(key, label, False, "无时间戳")
+            return
+        age = max(0.0, now - ts)
+        ok = age <= max_s
+        warn_only = bool(warn_s and age <= warn_s)
+        mins = age / 60.0
+        detail = f"{int(age)}s 前" if age < 120 else f"{mins:.1f} 分钟前"
+        add_check(key, label, ok, detail, age, warn_only=warn_only)
+
+    check_ts("whales_db", "HL 巨鲸快照 (wallets.db)", whale_ts, 600, 1200)
+    check_ts("traders_db", "带单员快照 (aoying.db)", traders_ts, 900, 1800)
+    check_ts("tape_ws", "WS 逐笔成交流 (tape.db)", tape_ts, 180, 600)
+    check_ts("market_db", "CoinGlass 衍生品 (market.db)", market_ts, 4800, 9000)
+    check_ts("intel_x", "X 链上情报 (x_posts)", intel_ts, 14400, 28800)
+
+    # 8-9. Scheduled logs
+    for fname, key, label, max_h in (("hunt.log", "hunt_log", "机会扫描 (hunt.log)", 3.0), ("pool.log", "pool_log", "候选池扫描 (pool.log)", 9.0)):
+        p = sm_root / fname
+        if p.is_file():
+            age_s = max(0.0, now - p.stat().st_mtime)
+            add_check(key, label, age_s <= max_h * 3600, f"{age_s / 3600:.1f} 小时前更新", age_s)
+        else:
+            add_check(key, label, False, "日志未生成", warn_only=True)
+
+    # 10. Quiet window
+    quiet = load_json_file(sm_root / "quiet.json", {})
+    quiet_until = normalize_ts(quiet.get("until")) if isinstance(quiet, dict) else None
+    quiet_active = bool(quiet_until and quiet_until > now)
+    add_check("quiet_window", "推送静默窗口", True, f"静默至 {iso_from_ts(quiet_until)}" if quiet_active else "正常推送中")
+
+    # DB sizes
+    db_sizes = []
+    total_db_bytes = 0
+    for name in ("wallets.db", "tape.db", "aoying.db", "market.db", "calib.db"):
+        p = sm_root / name
+        sz = p.stat().st_size if p.is_file() else 0
+        total_db_bytes += sz
+        db_sizes.append({"name": name, "sizeMb": round(sz / 1024 / 1024, 2), "exists": p.is_file()})
+
+    error_count = sum(1 for c in checks if c["status"] == "error")
+    warn_count = sum(1 for c in checks if c["status"] == "warning")
+    overall = "error" if error_count else ("warning" if warn_count else "healthy")
+
+    return {
+        "overall": overall,
+        "errorCount": error_count,
+        "warningCount": warn_count,
+        "cronCount": cron_count,
+        "quietActive": quiet_active,
+        "quietUntil": iso_from_ts(quiet_until) if quiet_active else None,
+        "totalDbMb": round(total_db_bytes / 1024 / 1024, 2),
+        "databases": db_sizes,
+        "checks": checks,
+    }
+
+
+def run_export(sm_root: Path, tg_db: Path, ft_db: Path, ft_cfg: Path, out_dir: Path) -> dict[str, Any]:
+    started = now_ts()
+    cfg = load_json_file(sm_root / "config.json", {})
+
+    whales_data, whale_events, whale_ts = export_whales(sm_root, cfg)
+    opp_data, opp_events, market_ts = export_opportunities(sm_root)
+    tape_data, tape_ts = export_tape_pool(sm_root)
+    traders_data, trader_events, traders_ts = export_traders(sm_root, cfg)
+    intel_data, intel_events, intel_ts = export_intel(sm_root, tg_db, cfg)
+    portfolio_data = export_dryrun_portfolio(ft_db, ft_cfg)
+    health_data = export_health(sm_root, whale_ts, market_ts, tape_ts, traders_ts, intel_ts)
+
+    all_events = whale_events + opp_events + trader_events + intel_events
+    all_events.sort(key=lambda e: e.get("occurredTs") or 0, reverse=True)
+
+    generated_ts = now_ts()
+    generated_iso = iso_from_ts(generated_ts)
+    latest_data_ts = max((t for t in (whale_ts, market_ts, tape_ts, traders_ts, intel_ts) if t is not None), default=generated_ts)
+
+    top_opps = [c for c in opp_data["coins"] if c.get("score")][:4]
+    overview_data = {
+        "healthSummary": {
+            "overall": health_data["overall"],
+            "errorCount": health_data["errorCount"],
+            "warningCount": health_data["warningCount"],
+            "totalDbMb": health_data["totalDbMb"],
+            "quietActive": health_data["quietActive"],
+        },
+        "topOpportunities": top_opps,
+        "whaleSummary": {
+            "activeWhales": sum(1 for w in whales_data["whales"] if w["mode"] != "silent"),
+            "totalAccountValueUsd": round(sum(w["accountValueUsd"] for w in whales_data["whales"]), 2),
+            "topConsensus": whales_data["consensus"][:6],
+        },
+        "intelSummary": intel_data["summary"],
+        "dryrunSummary": {
+            "currentEquity": portfolio_data.get("currentEquity"),
+            "realizedPnl": portfolio_data.get("realizedPnl"),
+            "closedTrades": portfolio_data.get("closedTrades"),
+            "openTradesCount": portfolio_data.get("openTradesCount"),
+        },
+        "timeline": all_events[:40],
+    }
+
+    meta = {
+        "generatedAt": generated_iso,
+        "generatedTs": generated_ts,
+        "asOf": iso_from_ts(latest_data_ts),
+        "durationMs": round((generated_ts - started) * 1000, 1),
+    }
+
+    files = {
+        "health.json": {"meta": meta, "data": health_data},
+        "opportunities.json": {"meta": meta, "data": opp_data},
+        "whales.json": {"meta": meta, "data": whales_data},
+        "tape_pool.json": {"meta": meta, "data": tape_data},
+        "traders.json": {"meta": meta, "data": traders_data},
+        "intel.json": {"meta": meta, "data": intel_data},
+        "dryrun_portfolio.json": {"meta": meta, "data": portfolio_data},
+        "overview.json": {"meta": meta, "data": overview_data},
+    }
+
+    out_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    for filename, content in files.items():
+        atomic_write_json(out_dir / filename, content)
+
+    return {
+        "status": "ok",
+        "outDir": str(out_dir),
+        "files": len(files),
+        "durationMs": meta["durationMs"],
+        "health": health_data["overall"],
+        "timelineEvents": len(overview_data["timeline"]),
+    }
+
+
+def main() -> None:
+    uid = os.getuid()
+    parser = argparse.ArgumentParser(description="Export read-only Smart Money snapshots to tmpfs.")
+    parser.add_argument("--smart-money-root", type=Path, default=Path("/home/sammier/hermes-work/aoying-tracker"))
+    parser.add_argument("--tg-db", type=Path, default=Path("/home/sammier/hermes-work/tg-watch/messages.sqlite"))
+    parser.add_argument("--freqtrade-db", type=Path, default=Path("/srv/sam-trader/freqtrade/user_data/tradesv3.dryrun.sqlite"))
+    parser.add_argument("--freqtrade-config", type=Path, default=Path("/srv/sam-trader/freqtrade/user_data/config.json"))
+    parser.add_argument("--out-dir", type=Path, default=Path(f"/run/user/{uid}/sam-smartmoney"))
+    args = parser.parse_args()
+    summary = run_export(args.smart_money_root, args.tg_db, args.freqtrade_db, args.freqtrade_config, args.out_dir)
+    print(json.dumps(summary, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

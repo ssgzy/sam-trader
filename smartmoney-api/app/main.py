@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+import json
+import os
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import JSONResponse
+
+from . import __version__
+
+
+SCHEMA_VERSION = "smartmoney.v1"
+SAFETY = MappingProxyType(
+    {
+        "dryRun": True,
+        "liveTradingEnabled": False,
+        "autoExecutionEnabled": False,
+        "humanApprovalRequired": True,
+        "orderEndpointsExposed": False,
+    }
+)
+
+
+def iso_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def create_app(runtime_dir: Path | None = None, max_stale_seconds: int | None = None) -> FastAPI:
+    resolved_dir = runtime_dir or Path(os.getenv("SAM_SMARTMONEY_RUNTIME_DIR", "/runtime"))
+    resolved_max_stale = max_stale_seconds if max_stale_seconds is not None else int(os.getenv("SAM_SMARTMONEY_MAX_STALE_SECONDS", "300"))
+    allowed_hosts = [
+        h.strip()
+        for h in os.getenv(
+            "SAM_SMARTMONEY_ALLOWED_HOSTS",
+            "127.0.0.1,localhost,pi.local,sam-smartmoney-api,smartmoney-api",
+        ).split(",")
+        if h.strip()
+    ]
+
+    application = FastAPI(
+        title="Sam Trader Read-Only Smart Money API",
+        version=__version__,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    application.state.runtime_dir = resolved_dir
+    application.state.max_stale_seconds = resolved_max_stale
+    application.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
+
+    @application.middleware("http")
+    async def read_only_and_headers(request: Request, call_next):
+        if request.method != "GET":
+            response = JSONResponse(
+                status_code=405,
+                content={
+                    "schemaVersion": SCHEMA_VERSION,
+                    "sourceState": "unavailable",
+                    "actionable": False,
+                    "safety": dict(SAFETY),
+                    "error": {"code": "method_not_allowed", "message": "Read-only GET endpoints only"},
+                },
+                headers={"Allow": "GET"},
+            )
+        else:
+            response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-Robots-Tag"] = "noindex, nofollow"
+        return response
+
+    def load_snapshot(filename: str) -> dict[str, Any]:
+        base = application.state.runtime_dir.resolve()
+        candidate = (base / filename).resolve()
+        if candidate.parent != base or candidate.suffix != ".json":
+            raise HTTPException(status_code=400, detail="Invalid snapshot name")
+        if not candidate.is_file() or candidate.is_symlink():
+            raise HTTPException(status_code=503, detail=f"Smart Money snapshot unavailable: {filename}")
+        try:
+            raw = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=503, detail="Smart Money snapshot unreadable") from exc
+        if not isinstance(raw, dict) or "data" not in raw:
+            raise HTTPException(status_code=503, detail="Malformed snapshot envelope")
+        return raw
+
+    def wrap(raw: dict[str, Any], data: Any) -> dict[str, Any]:
+        meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
+        gen_ts = meta.get("generatedTs")
+        age = max(0.0, time.time() - float(gen_ts)) if isinstance(gen_ts, (int, float)) else float(application.state.max_stale_seconds + 1)
+        stale = age > application.state.max_stale_seconds
+        avail = True
+        if isinstance(data, dict) and data.get("available") is False:
+            avail = False
+        source_state = "unavailable" if not avail else ("stale" if stale else "live")
+        return {
+            "schemaVersion": SCHEMA_VERSION,
+            "sourceState": source_state,
+            "asOf": meta.get("asOf"),
+            "generatedAt": meta.get("generatedAt") or iso_now(),
+            "stale": stale,
+            "freshness": {
+                "ageSeconds": round(age, 1),
+                "maxAgeSeconds": application.state.max_stale_seconds,
+                "state": "stale" if stale else "fresh",
+            },
+            "actionable": False,
+            "safety": dict(SAFETY),
+            "data": data,
+        }
+
+    @application.get("/healthz")
+    def healthz() -> dict[str, Any]:
+        base: Path = application.state.runtime_dir
+        ready = (base / "health.json").is_file() and (base / "overview.json").is_file()
+        return {"status": "ok", "mode": "read-only", "version": __version__, "dataReady": ready}
+
+    @application.get("/api/smart-money/health")
+    def get_health() -> dict[str, Any]:
+        raw = load_snapshot("health.json")
+        return wrap(raw, raw["data"])
+
+    @application.get("/api/smart-money/overview")
+    def get_overview() -> dict[str, Any]:
+        raw = load_snapshot("overview.json")
+        return wrap(raw, raw["data"])
+
+    @application.get("/api/smart-money/opportunities")
+    def get_opportunities(coin: str | None = Query(default=None, max_length=16)) -> dict[str, Any]:
+        raw = load_snapshot("opportunities.json")
+        data = dict(raw["data"])
+        if coin:
+            sym = coin.strip().upper()
+            data["coins"] = [c for c in data.get("coins", []) if str(c.get("symbol", "")).upper() == sym]
+            data["recentScoreLog"] = [r for r in data.get("recentScoreLog", []) if str(r.get("coin", "")).upper() == sym]
+            if isinstance(data.get("hourlySeries"), dict):
+                data["hourlySeries"] = {k: v for k, v in data["hourlySeries"].items() if k.upper() == sym}
+        return wrap(raw, data)
+
+    @application.get("/api/smart-money/whales")
+    def get_whales(alias: str | None = Query(default=None, max_length=32)) -> dict[str, Any]:
+        raw = load_snapshot("whales.json")
+        data = dict(raw["data"])
+        if alias:
+            target = alias.strip()
+            data["whales"] = [w for w in data.get("whales", []) if w.get("alias") == target]
+            data["recentFills"] = [f for f in data.get("recentFills", []) if f.get("alias") == target]
+            data["recentLedger"] = [l for l in data.get("recentLedger", []) if l.get("alias") == target]
+        return wrap(raw, data)
+
+    @application.get("/api/smart-money/tape")
+    def get_tape(
+        coin: str | None = Query(default=None, max_length=16),
+        limit: int = Query(default=60, ge=1, le=100),
+    ) -> dict[str, Any]:
+        raw = load_snapshot("tape_pool.json")
+        data = dict(raw["data"])
+        flow = data.get("whaleFlow", [])
+        if coin:
+            sym = coin.strip().upper()
+            flow = [item for item in flow if str(item.get("coin", "")).upper() == sym]
+        data["whaleFlow"] = flow[:limit]
+        return wrap(raw, data)
+
+    @application.get("/api/smart-money/traders")
+    def get_traders() -> dict[str, Any]:
+        raw = load_snapshot("traders.json")
+        return wrap(raw, raw["data"])
+
+    @application.get("/api/smart-money/intel")
+    def get_intel(
+        urgentOnly: bool = Query(default=False),
+        source: str | None = Query(default=None, max_length=48),
+        limit: int = Query(default=100, ge=1, le=150),
+    ) -> dict[str, Any]:
+        raw = load_snapshot("intel.json")
+        data = dict(raw["data"])
+        items = data.get("items", [])
+        if urgentOnly:
+            items = [i for i in items if i.get("urgent") is True]
+        if source:
+            needle = source.strip().lower()
+            items = [i for i in items if needle in str(i.get("source", "")).lower() or needle == str(i.get("channel", "")).lower()]
+        data["items"] = items[:limit]
+        return wrap(raw, data)
+
+    @application.get("/api/smart-money/dryrun-portfolio")
+    def get_dryrun_portfolio() -> dict[str, Any]:
+        raw = load_snapshot("dryrun_portfolio.json")
+        return wrap(raw, raw["data"])
+
+    return application
+
+
+app = create_app()

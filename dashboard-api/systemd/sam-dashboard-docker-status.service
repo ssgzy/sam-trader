@@ -1,0 +1,22 @@
+[Unit]
+Description=Sam Trader dashboard Docker status snapshot
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/sam-trader/dashboard-api
+Environment=DOCKER_CONFIG=/tmp/docker-empty
+ExecStart=/usr/bin/python3 -I /srv/sam-trader/dashboard-api/bin/collect_docker_status.py
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/sam-trader/dashboard-api/runtime
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target

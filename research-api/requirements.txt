@@ -1,0 +1,4 @@
+duckdb==1.4.3
+fastapi==0.141.1
+pytz==2025.2
+uvicorn==0.52.1
