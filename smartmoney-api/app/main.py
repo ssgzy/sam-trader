@@ -198,6 +198,42 @@ def create_app(runtime_dir: Path | None = None, max_stale_seconds: int | None = 
         raw = load_snapshot("dryrun_portfolio.json")
         return wrap(raw, raw["data"])
 
+    @application.get("/api/smart-money/equities")
+    def get_equities(
+        group: str | None = Query(default=None, max_length=32),
+        symbol: str | None = Query(default=None, max_length=16),
+    ) -> dict[str, Any]:
+        raw = load_snapshot("equities.json")
+        data = dict(raw["data"])
+        items = data.get("items", [])
+        if group:
+            g = group.strip().lower()
+            items = [i for i in items if str(i.get("group", "")).lower() == g]
+        if symbol:
+            sym = symbol.strip().upper()
+            items = [i for i in items if str(i.get("symbol", "")).upper() == sym]
+            if isinstance(data.get("seriesBySymbol"), dict):
+                data["seriesBySymbol"] = {k: v for k, v in data["seriesBySymbol"].items() if k.upper() == sym}
+        data["items"] = items
+        return wrap(raw, data)
+
+    @application.get("/api/smart-money/timetable")
+    def get_timetable(
+        symbol: str | None = Query(default=None, max_length=16),
+        swimlane: str | None = Query(default=None, max_length=24),
+    ) -> dict[str, Any]:
+        raw = load_snapshot("timetable.json")
+        data = dict(raw["data"])
+        events = data.get("events", [])
+        if symbol:
+            sym = symbol.strip().upper()
+            events = [e for e in events if sym in [str(s).upper() for s in e.get("symbols", [])]]
+        if swimlane:
+            lane = swimlane.strip().lower()
+            events = [e for e in events if str(e.get("swimlane", "")).lower() == lane]
+        data["events"] = events
+        return wrap(raw, data)
+
     return application
 
 

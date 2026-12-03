@@ -16,7 +16,7 @@ export const NAV_GROUPS: NavGroup[] = [
     label: "WORKSPACE",
     items: [
       { id: "overview", path: "/overview", code: "01", label: "Overview", badge: { text: "LIVE", tone: "live" } },
-      { id: "timetable", path: "/timetable", code: "02", label: "Intel Timetable", badge: { text: "P2", tone: "planned" } },
+      { id: "timetable", path: "/timetable", code: "02", label: "Intel Timetable", badge: { text: "LIVE", tone: "live" } },
     ],
   },
   {

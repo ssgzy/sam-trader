@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh Sam Trader US equities daily data before Phase 4 materialization
+
+[Timer]
+OnCalendar=*-*-* 02:05:00
+RandomizedDelaySec=3m
+AccuracySec=1m
+Persistent=true
+Unit=sam-equities-daily.service
+
+[Install]
+WantedBy=timers.target

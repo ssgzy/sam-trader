@@ -14,6 +14,7 @@ backups/
 audit/
 *.lock
 .sam-trader-managed
+market-intel/data/
 dashboard-api/runtime/
 dashboard-api/.disk-probe
 freqtrade/user_data/tradesv3*

@@ -41,6 +41,30 @@ def test_endpoints_and_safety_contract(tmp_path: Path):
         },
     )
     write_fixture(tmp_path, "dryrun_portfolio.json", {"available": True, "currentEquity": 997.9})
+    write_fixture(
+        tmp_path,
+        "equities.json",
+        {
+            "available": True,
+            "items": [
+                {"symbol": "ANT", "group": "ai_semi"},
+                {"symbol": "SPY", "group": "macro_etf"},
+            ],
+            "seriesBySymbol": {"ANT": {}, "SPY": {}},
+        },
+    )
+    write_fixture(
+        tmp_path,
+        "timetable.json",
+        {
+            "available": True,
+            "events": [
+                {"eventId": "m1", "swimlane": "macro", "symbols": ["SPY", "BTC"]},
+                {"eventId": "e1", "swimlane": "us_equity", "symbols": ["ANT"]},
+            ],
+            "priceOverlay": {"BTC": [], "SPY": []},
+        },
+    )
 
     client = TestClient(create_app(runtime_dir=tmp_path, max_stale_seconds=300), base_url="http://localhost")
 
@@ -54,6 +78,8 @@ def test_endpoints_and_safety_contract(tmp_path: Path):
         "/api/smart-money/opportunities?coin=BTC",
         "/api/smart-money/intel?urgentOnly=true",
         "/api/smart-money/dryrun-portfolio",
+        "/api/smart-money/equities?group=ai_semi",
+        "/api/smart-money/timetable?swimlane=macro",
     ):
         resp = client.get(path)
         assert resp.status_code == 200
@@ -67,6 +93,8 @@ def test_endpoints_and_safety_contract(tmp_path: Path):
 
     assert len(client.get("/api/smart-money/opportunities?coin=BTC").json()["data"]["coins"]) == 1
     assert len(client.get("/api/smart-money/intel?urgentOnly=true").json()["data"]["items"]) == 1
+    assert len(client.get("/api/smart-money/equities?symbol=ANT").json()["data"]["items"]) == 1
+    assert len(client.get("/api/smart-money/timetable?symbol=ANT").json()["data"]["events"]) == 1
 
 
 def test_stale_missing_and_method_not_allowed(tmp_path: Path):

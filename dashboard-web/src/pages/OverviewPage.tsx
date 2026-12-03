@@ -2,7 +2,7 @@ import { Link } from "react-router-dom";
 import { RefreshCw } from "lucide-react";
 import { useApi } from "../lib/api";
 import { formatLocalTime, formatPct, formatPrice, formatRelative, formatSignedUsd, formatUsd, scoreTone } from "../lib/format";
-import { EmptyState, MetricItem, PageIntro, Panel, PlannedBanner, Sparkline, StatusChip } from "../components/Ui";
+import { EmptyState, MetricItem, PageIntro, Panel, Sparkline, StatusChip } from "../components/Ui";
 import type {
   MarketOverviewPayload,
   SmartMoneyEnvelope,
@@ -18,6 +18,7 @@ export function OverviewPage() {
   const sm = useApi<SmartMoneyEnvelope<SmartMoneyOverviewData>>("/api/smart-money/overview", 30000);
 
   const smData = sm.data?.data;
+  const eqSummary = smData?.usEquitySummary;
   const refreshAll = () => {
     sys.refresh();
     mkt.refresh();
@@ -30,7 +31,7 @@ export function OverviewPage() {
       <PageIntro
         kicker="WORKSPACE / OVERVIEW"
         title="Trading Intelligence Overview"
-        description="融合树莓派硬件健康、Freqtrade 模拟盘状态、Smart Money 链上巨鲸共振与实时多源情报流。"
+        description="融合树莓派健康、加密 Smart Money 巨鲸与衍生品、美股 26 核心标的（含 ANT / SKHY）、宏观/财报倒计时与 Freqtrade 模拟盘状态。"
         actions={
           <>
             <button className="button" onClick={refreshAll}>
@@ -54,9 +55,9 @@ export function OverviewPage() {
           tone={sys.data && sys.data.node.health >= 80 ? "positive" : "warning-text"}
         />
         <MetricItem
-          label="SMART MONEY PIPELINE"
+          label="SMART MONEY + EQUITIES"
           value={smData ? smData.healthSummary.overall.toUpperCase() : "—"}
-          note={smData ? `5 SQLite · ${smData.healthSummary.totalDbMb} MB · ${smData.healthSummary.quietActive ? "静默期" : "正常监控"}` : "读取中…"}
+          note={smData ? `6 SQLite · ${smData.healthSummary.totalDbMb} MB · 美股 ${eqSummary?.advancing ?? 0}↑/${eqSummary?.declining ?? 0}↓` : "读取中…"}
           tone={smData?.healthSummary.overall === "healthy" ? "positive" : "warning-text"}
         />
         <MetricItem
@@ -78,15 +79,15 @@ export function OverviewPage() {
 
       <div className="grid-two section-gap">
         <Panel
-          kicker="MARKET & SCORING"
-          title="高分机会 Top & 主流加密快照"
+          kicker="CRYPTO · SMART MONEY TOP SCORES"
+          title="加密高分机会 Top & 衍生品快照"
           description="来自 Smart Money 六维评分（CoinGlass 衍生品 + 巨鲸共识）与 Freqtrade 4H 公开行情"
           edge="accent"
           flush
           right={
             <>
               <StatusChip text={sm.data?.sourceState || "LOADING"} tone={sm.data?.sourceState === "live" ? "good" : "warn"} />
-              <Link className="button" to="/market-scan">市场扫描 →</Link>
+              <Link className="button" to="/market-scan">双市场扫描 →</Link>
             </>
           }
         >
@@ -191,13 +192,72 @@ export function OverviewPage() {
         </Panel>
       </div>
 
-      <div className="section-gap">
-        <PlannedBanner
-          phase="Phase 2"
-          title="美股核心自选池（15–30 标的）与宏观/财报日历即将接入总览"
-          description="将在 Phase 2 补齐 SPY / QQQ / NVDA / TSLA / MSTR / COIN / SOXL 等日频行情与 FOMC / CPI / 财报日程，与加密 8 币并排呈现双市场全景。"
-          tags={["SPY / QQQ", "NVDA / TSLA / MSTR / COIN", "FOMC / CPI 日历"]}
-        />
+      {/* LIVE Dual-Market US Equity Anchors & Upcoming Macro/Earnings */}
+      <div className="grid-two section-gap">
+        <Panel
+          kicker="US EQUITIES · CORE ANCHORS"
+          title="美股核心锚点（SPY / QQQ / NVDA / ANT / SKHY / MSTR）"
+          description={`自选池 ${eqSummary?.count ?? 26} 标的 · 今日广度 ${eqSummary?.advancing ?? 0} 涨 / ${eqSummary?.declining ?? 0} 跌`}
+          edge="purple"
+          flush
+          right={<Link className="button" to="/market-scan">全部 26 标的 →</Link>}
+        >
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>代码</th>
+                  <th>走势</th>
+                  <th className="right">现价</th>
+                  <th className="right">1D</th>
+                  <th className="right">5D</th>
+                  <th className="right">BTC 30D 相关</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(eqSummary?.anchors || []).map((a) => (
+                  <tr key={a.symbol}>
+                    <td>
+                      <strong>{a.symbol}</strong>
+                      <div className="muted-text" style={{ fontSize: 10 }}>{a.name}</div>
+                    </td>
+                    <td><Sparkline values={a.spark} negative={(a.change5dPct ?? 0) < 0} /></td>
+                    <td className="right mono"><strong>{formatPrice(a.price)}</strong></td>
+                    <td className={`right mono ${(a.change1dPct ?? 0) >= 0 ? "positive" : "negative"}`}>{formatPct(a.change1dPct)}</td>
+                    <td className={`right mono ${(a.change5dPct ?? 0) >= 0 ? "positive" : "negative"}`}>{formatPct(a.change5dPct)}</td>
+                    <td className={`right mono ${(a.corrBtc30d ?? 0) >= 0.6 ? "warning-text" : ""}`}>
+                      {a.corrBtc30d !== null ? a.corrBtc30d.toFixed(2) : "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Panel>
+
+        <Panel
+          kicker="UPCOMING MACRO & CATALYSTS"
+          title="近期宏观、期权交割与财报倒计时"
+          edge="warn"
+          right={<Link className="button primary" to="/timetable">Timetable 全景 →</Link>}
+        >
+          <div className="kv-list">
+            {(eqSummary?.upcomingMacro || []).map((u) => (
+              <div className="kv-row" key={u.eventId}>
+                <div>
+                  <strong>{u.title}</strong>
+                  <span style={{ display: "block" }} className="mono">
+                    {formatLocalTime(u.occurredAt)} · {u.symbols.slice(0, 4).join(", ")}
+                  </span>
+                </div>
+                <StatusChip
+                  text={u.hoursAway <= 0 ? "NOW" : u.hoursAway < 48 ? `${u.hoursAway.toFixed(0)}h` : `${(u.hoursAway / 24).toFixed(1)}d`}
+                  tone={u.severity === "critical" ? "bad" : "warn"}
+                />
+              </div>
+            ))}
+          </div>
+        </Panel>
       </div>
 
       <Panel

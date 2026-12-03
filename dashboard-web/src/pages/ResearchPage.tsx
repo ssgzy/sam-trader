@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { EChartsOption } from "echarts";
 import { RefreshCw } from "lucide-react";
 import { useApi } from "../lib/api";
@@ -14,25 +14,34 @@ import type {
 } from "../types/api";
 
 export function ResearchPage() {
-  const [selectedId, setSelectedId] = useState<string>("crypto:BTC-USDT");
+  const [assetClass, setAssetClass] = useState<"equity" | "crypto">("equity");
+  const [selectedId, setSelectedId] = useState<string>("equity:NVDA");
 
   const statusRes = useApi<ResearchEnvelope<ResearchStatusData>>("/api/research/status", 120000);
   const instRes = useApi<ResearchEnvelope<{ items: ResearchInstrument[] }>>(
-    "/api/research/instruments?assetClass=crypto&active=true&limit=8",
+    `/api/research/instruments?assetClass=${assetClass}&active=true&limit=40`,
     120000
   );
+
+  const instruments = instRes.data?.data?.items || [];
+
+  useEffect(() => {
+    if (instruments.length > 0 && !instruments.some((i) => i.instrumentId === selectedId)) {
+      setSelectedId(instruments[0].instrumentId);
+    }
+  }, [instruments, selectedId]);
+
   const encodedId = encodeURIComponent(selectedId);
   const barsRes = useApi<ResearchEnvelope<{ instrumentId: string; items: ResearchBar[] }>>(
-    `/api/research/instruments/${encodedId}/bars?interval=1d&limit=14`,
+    `/api/research/instruments/${encodedId}/bars?interval=1d&limit=30`,
     120000
   );
   const metricsRes = useApi<ResearchEnvelope<{ instrumentId: string; items: ResearchMetric[] }>>(
-    `/api/research/instruments/${encodedId}/metrics?limit=12`,
+    `/api/research/instruments/${encodedId}/metrics?limit=16`,
     120000
   );
 
   const status = statusRes.data;
-  const instruments = instRes.data?.data?.items || [];
   const bars = useMemo(
     () => [...(barsRes.data?.data?.items || [])].sort((a, b) => Date.parse(a.openTime) - Date.parse(b.openTime)),
     [barsRes.data]
@@ -69,7 +78,7 @@ export function ResearchPage() {
       <PageIntro
         kicker="INTELLIGENCE & RESEARCH / RESEARCH & EVENT STUDY"
         title="Phase 4 不可变研究数据层 & Event Study 引擎"
-        description="基于 /srv/sam-trader-data 不可变 Parquet + DuckDB 只读快照（as_of 防未来数据泄漏）；Phase 3 将在此点亮量化事件研究（T+1h/4h/24h/7d 统计分布与 MFE/MAE）。"
+        description="基于 /srv/sam-trader-data 不可变 Parquet + DuckDB 只读快照（as_of 防未来数据泄漏）；现已通过双写归档接入 26 只美股（含 ANT / SKHY）与 BTC/ETH 日线和指标。"
         actions={
           <button className="button" onClick={refreshAll}>
             <RefreshCw size={12} /> 刷新研究快照
@@ -90,9 +99,10 @@ export function ResearchPage() {
           note={status?.asOf ? formatLocalTime(status.asOf) : "—"}
         />
         <MetricItem
-          label="MARKET BARS"
-          value={status?.data?.rowCounts?.market_bars ?? "—"}
-          note={`标的 ${status?.data?.rowCounts?.instruments ?? 0} · 指标 ${status?.data?.rowCounts?.market_metrics ?? 0}`}
+          label="DUCKDB INSTRUMENTS / BARS"
+          value={`${status?.data?.rowCounts?.instruments ?? 0} / ${status?.data?.rowCounts?.market_bars ?? 0}`}
+          note={`指标行 ${status?.data?.rowCounts?.market_metrics ?? 0} · 含 26 美股 + 2 加密`}
+          tone="positive"
         />
         <MetricItem
           label="EVENT STUDY OUTCOMES"
@@ -104,27 +114,44 @@ export function ResearchPage() {
 
       <div className="grid-two section-gap">
         <Panel
-          kicker="DUCKDB READ MODEL"
-          title="已验证公开市场日线序列（Binance Public Data API）"
+          kicker="DUCKDB IMMUTABLE READ MODEL"
+          title="已归档不可变市场日线（Crypto + US Equity）"
           edge="accent"
           right={
-            <select className="select-field" value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
-              {(instruments.length > 0
-                ? instruments
-                : [
-                    { instrumentId: "crypto:BTC-USDT", symbol: "BTC/USDT" },
-                    { instrumentId: "crypto:ETH-USDT", symbol: "ETH/USDT" },
-                  ]
-              ).map((item) => (
-                <option key={item.instrumentId} value={item.instrumentId}>{item.symbol}</option>
-              ))}
-            </select>
+            <>
+              <button
+                className={`button ${assetClass === "equity" ? "active" : ""}`}
+                onClick={() => { setAssetClass("equity"); setSelectedId("equity:NVDA"); }}
+              >
+                US Equity (26)
+              </button>
+              <button
+                className={`button ${assetClass === "crypto" ? "active" : ""}`}
+                onClick={() => { setAssetClass("crypto"); setSelectedId("crypto:BTC-USDT"); }}
+              >
+                Crypto (2)
+              </button>
+              <select className="select-field" value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
+                {instruments.map((item) => (
+                  <option key={item.instrumentId} value={item.instrumentId}>
+                    {item.symbol} · {item.name}
+                  </option>
+                ))}
+              </select>
+            </>
           }
         >
           <div className="grid-three" style={{ marginBottom: 14 }}>
             <div className="kv-row"><span>最新价</span><strong className="mono">{formatPrice(findMetric("last_price") ?? bars.at(-1)?.close)}</strong></div>
-            <div className="kv-row"><span>24H 涨跌</span><strong className="mono">{formatPct(findMetric("price_change_pct_24h"))}</strong></div>
-            <div className="kv-row"><span>24H 成交额</span><strong className="mono">{formatNumber(findMetric("quote_volume_24h"), 2, true)}</strong></div>
+            <div className="kv-row"><span>日涨跌</span><strong className="mono">{formatPct(findMetric("price_change_pct_24h"))}</strong></div>
+            <div className="kv-row">
+              <span>{assetClass === "equity" ? "20D波动 / RSI14" : "24H 成交额"}</span>
+              <strong className="mono">
+                {assetClass === "equity"
+                  ? `${findMetric("volatility_20d") !== undefined ? `${findMetric("volatility_20d")?.toFixed(1)}%` : "—"} / ${findMetric("rsi_14") !== undefined ? findMetric("rsi_14")?.toFixed(1) : "—"}`
+                  : formatNumber(findMetric("quote_volume_24h"), 2, true)}
+              </strong>
+            </div>
           </div>
 
           <EChartBox option={chartOption} height={220} />
@@ -163,7 +190,7 @@ export function ResearchPage() {
           description={status?.data?.snapshotId ? `Snapshot ${status.data.snapshotId.slice(0, 22)}…` : "读取中…"}
           edge="warn"
         >
-          <span className="eyebrow">已观测指标</span>
+          <span className="eyebrow">已观测指标（Phase 2 已扩充 volatility_20d / sma_20 / rsi_14）</span>
           <div className="tag-row" style={{ margin: "8px 0 14px" }}>
             {(status?.data?.coverage?.marketMetrics?.observedMetrics || []).map((m) => (
               <span className="tag good" key={m}>{m}</span>
@@ -179,7 +206,7 @@ export function ResearchPage() {
 
           <span className="eyebrow">来源凭证 (PROVENANCE)</span>
           <div className="kv-list" style={{ marginTop: 8 }}>
-            {(status?.provenance || []).slice(0, 6).map((p, idx) => (
+            {(status?.provenance || []).slice(0, 8).map((p, idx) => (
               <div className="kv-row" key={`${p.source}-${p.dataset}-${idx}`}>
                 <div>
                   <strong>{p.dataset}</strong>

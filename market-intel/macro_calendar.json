@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "description": "Curated 2026-2027 US Macro Economic Release Schedule (UTC) with default Timetable lead/decay windows.",
+  "events": [
+    { "id": "macro:2026-11-25:pce", "category": "PCE", "title": "美国 10 月核心 PCE 物价指数", "occurredAt": "2026-11-25T13:30:00Z", "severity": "high", "leadMinutes": 120, "decayMinutes": 480, "symbols": ["SPY", "QQQ", "TLT", "BTC"], "summary": "美联储最关注通胀指标" },
+    { "id": "macro:2026-12-01:ism", "category": "ISM", "title": "美国 11 月 ISM 制造业 PMI", "occurredAt": "2026-12-01T15:00:00Z", "severity": "medium", "leadMinutes": 60, "decayMinutes": 300, "symbols": ["SPY", "IWM", "BTC"], "summary": "制造业景气与物价分项" },
+    { "id": "macro:2026-12-04:nfp", "category": "NFP", "title": "美国 11 月非农就业报告 (NFP)", "occurredAt": "2026-12-04T13:30:00Z", "severity": "critical", "leadMinutes": 180, "decayMinutes": 720, "symbols": ["SPY", "QQQ", "TLT", "UUP", "BTC", "ETH"], "summary": "新增非农、失业率与时薪同比，直接影响 12 月 FOMC 定价" },
+    { "id": "macro:2026-12-10:cpi", "category": "CPI", "title": "美国 11 月 CPI 通胀数据", "occurredAt": "2026-12-10T13:30:00Z", "severity": "critical", "leadMinutes": 180, "decayMinutes": 720, "symbols": ["SPY", "QQQ", "TLT", "GLD", "BTC", "ETH"], "summary": "总体与核心 CPI，12 月议息前最后一份关键通胀报告" },
+    { "id": "macro:2026-12-11:ppi", "category": "PPI", "title": "美国 11 月 PPI 生产者物价指数", "occurredAt": "2026-12-11T13:30:00Z", "severity": "medium", "leadMinutes": 60, "decayMinutes": 360, "symbols": ["SPY", "TLT", "BTC"], "summary": "上游通胀传导与 PCE 前瞻" },
+    { "id": "macro:2026-12-16:fomc", "category": "FOMC", "title": "美联储 FOMC 利率决议 + 点阵图 (SEP)", "occurredAt": "2026-12-16T19:00:00Z", "severity": "critical", "leadMinutes": 240, "decayMinutes": 1440, "symbols": ["SPY", "QQQ", "TLT", "UUP", "GLD", "BTC", "ETH"], "summary": "利率决定、季度经济预测点阵图及 19:30 UTC 主席新闻发布会" },
+    { "id": "macro:2026-12-18:quad", "category": "OPEX", "title": "美股四巫日 (Quadruple Witching)", "occurredAt": "2026-12-18T14:30:00Z", "severity": "high", "leadMinutes": 240, "decayMinutes": 480, "symbols": ["SPY", "QQQ", "NVDA", "TSLA"], "summary": "季度股指期货/期权与个股期权集中到期，Gamma 波动放大" },
+    { "id": "macro:2026-12-23:pce", "category": "PCE", "title": "美国 11 月核心 PCE & Q3 GDP 终值", "occurredAt": "2026-12-23T13:30:00Z", "severity": "high", "leadMinutes": 120, "decayMinutes": 480, "symbols": ["SPY", "TLT", "BTC"], "summary": "圣诞节前流动性偏薄窗口的核心通胀数据" },
+
+    { "id": "macro:2027-01-06:fomc_min", "category": "FOMC_MINUTES", "title": "美联储 12 月 FOMC 会议纪要", "occurredAt": "2027-01-06T19:00:00Z", "severity": "high", "leadMinutes": 60, "decayMinutes": 360, "symbols": ["SPY", "QQQ", "TLT", "BTC"], "summary": "披露委员会对 2027 年利率路径的内部讨论分歧" },
+    { "id": "macro:2027-01-08:nfp", "category": "NFP", "title": "美国 12 月非农就业报告 (NFP)", "occurredAt": "2027-01-08T13:30:00Z", "severity": "critical", "leadMinutes": 180, "decayMinutes": 720, "symbols": ["SPY", "QQQ", "TLT", "BTC", "ETH"], "summary": "2027 年首份重磅就业报告" },
+    { "id": "macro:2027-01-13:cpi", "category": "CPI", "title": "美国 12 月 CPI 通胀数据", "occurredAt": "2027-01-13T13:30:00Z", "severity": "critical", "leadMinutes": 180, "decayMinutes": 720, "symbols": ["SPY", "QQQ", "TLT", "BTC", "ETH"], "summary": "年初通胀定价锚" },
+    { "id": "macro:2027-01-27:fomc", "category": "FOMC", "title": "美联储 1 月 FOMC 利率决议", "occurredAt": "2027-01-27T19:00:00Z", "severity": "critical", "leadMinutes": 240, "decayMinutes": 1440, "symbols": ["SPY", "QQQ", "TLT", "UUP", "BTC", "ETH"], "summary": "2027 年首次货币政策决议" },
+    { "id": "macro:2027-01-28:gdp", "category": "GDP", "title": "美国 2026 Q4 GDP 初值", "occurredAt": "2027-01-28T13:30:00Z", "severity": "high", "leadMinutes": 60, "decayMinutes": 360, "symbols": ["SPY", "QQQ", "TLT"], "summary": "四季度经济增长初值" },
+    { "id": "macro:2027-01-29:pce", "category": "PCE", "title": "美国 12 月核心 PCE 物价指数", "occurredAt": "2027-01-29T13:30:00Z", "severity": "high", "leadMinutes": 120, "decayMinutes": 480, "symbols": ["SPY", "TLT", "BTC"], "summary": "12 月核心 PCE 通胀" },
+    { "id": "macro:2027-02-05:nfp", "category": "NFP", "title": "美国 1 月非农就业报告 (NFP)", "occurredAt": "2027-02-05T13:30:00Z", "severity": "critical", "leadMinutes": 180, "decayMinutes": 720, "symbols": ["SPY", "QQQ", "TLT", "BTC"], "summary": "含年度基准修订的 1 月非农" },
+    { "id": "macro:2027-02-10:cpi", "category": "CPI", "title": "美国 1 月 CPI 通胀数据", "occurredAt": "2027-02-10T13:30:00Z", "severity": "critical", "leadMinutes": 180, "decayMinutes": 720, "symbols": ["SPY", "QQQ", "TLT", "BTC"], "summary": "年初调价效应检验" },
+    { "id": "macro:2027-03-17:fomc", "category": "FOMC", "title": "美联储 3 月 FOMC 利率决议 + 点阵图", "occurredAt": "2027-03-17T18:00:00Z", "severity": "critical", "leadMinutes": 240, "decayMinutes": 1440, "symbols": ["SPY", "QQQ", "TLT", "BTC", "ETH"], "summary": "夏令时 18:00 UTC 发布" },
+    { "id": "macro:2027-03-19:quad", "category": "OPEX", "title": "美股 3 月四巫日 (Quadruple Witching)", "occurredAt": "2027-03-19T13:30:00Z", "severity": "high", "leadMinutes": 240, "decayMinutes": 480, "symbols": ["SPY", "QQQ", "NVDA", "TSLA"], "summary": "Q1 期权期货集中到期" },
+    { "id": "macro:2027-04-28:fomc", "category": "FOMC", "title": "美联储 4 月 FOMC 利率决议", "occurredAt": "2027-04-28T18:00:00Z", "severity": "critical", "leadMinutes": 240, "decayMinutes": 1440, "symbols": ["SPY", "QQQ", "TLT", "BTC"], "summary": "4 月货币政策决议" },
+    { "id": "macro:2027-06-16:fomc", "category": "FOMC", "title": "美联储 6 月 FOMC 利率决议 + 点阵图", "occurredAt": "2027-06-16T18:00:00Z", "severity": "critical", "leadMinutes": 240, "decayMinutes": 1440, "symbols": ["SPY", "QQQ", "TLT", "BTC", "ETH"], "summary": "年中点阵图更新" }
+  ]
+}

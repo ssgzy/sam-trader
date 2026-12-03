@@ -130,11 +130,16 @@ def _commit_batch(root: Path) -> tuple[Path, Path, dict]:
     for symbol in ("BTCUSDT", "ETHUSDT"):
         for endpoint in ("/api/v3/klines", "/api/v3/ticker/24hr"):
             raw_response = f"{symbol}:{endpoint}".encode()
+            request_path = (
+                f"{endpoint}?symbol={symbol}&interval=1d&limit=8"
+                if endpoint == "/api/v3/klines"
+                else f"{endpoint}?symbol={symbol}"
+            )
             responses.append(
                 {
                     "endpoint": endpoint,
                     "symbol": symbol,
-                    "request_path": f"{endpoint}?symbol={symbol}",
+                    "request_path": request_path,
                     "sha256": sha256_bytes(raw_response),
                     "bytes": len(raw_response),
                 }
@@ -312,3 +317,97 @@ def test_negative_last_price_is_rejected_but_signed_change_is_allowed(tmp_path: 
     with pytest.raises(DataQualityError, match="last_price"):
         StagingConsumer(tmp_path).consume()
     assert not list(tmp_path.rglob("*.parquet"))
+
+
+def test_yahoo_equity_staging_accepts_valid_and_rejects_bad_origin(tmp_path: Path) -> None:
+    (tmp_path / "staging" / "incoming").mkdir(parents=True)
+    (tmp_path / "receipts" / "incoming").mkdir(parents=True)
+    (tmp_path / "receipts" / "processed").mkdir(parents=True)
+    collected = utc_now().replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    envelopes = [
+        {
+            "dataset": "instruments",
+            "record": {
+                "instrument_id": "equity:ANT",
+                "symbol": "ANT",
+                "name": "Anthropic, PBC",
+                "asset_class": "equity",
+                "exchange": "NasdaqGS",
+                "currency": "USD",
+                "active": True,
+                "effective_time": collected,
+                "event_time": collected,
+                "available_at": collected,
+                "source": "yahoo_finance_public",
+                "source_record_id": "yahoo-instrument:ANT:2026-12-03",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+        {
+            "dataset": "source_state",
+            "record": {
+                "source": "yahoo_finance_public",
+                "dataset_name": "instruments",
+                "status": "healthy",
+                "observed_at": collected,
+                "event_time": collected,
+                "available_at": collected,
+                "last_success_at": collected,
+                "last_event_time": collected,
+                "freshness_seconds": 0,
+                "error_count": 0,
+                "message": "ok",
+                "source_record_id": "yahoo-state:instruments:2026-12-03",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+    ]
+    envelopes.sort(key=lambda e: (e["dataset"], e["record"]["source"], e["record"]["source_record_id"]))
+    raw = b"".join(canonical_json_bytes(e) + b"\n" for e in envelopes)
+    digest = sha256_bytes(raw)
+    (tmp_path / "staging" / "incoming" / f"batch-{digest}.ndjson").write_bytes(raw)
+    receipt = {
+        "manifest_version": 1,
+        "batch_id": f"yahoo-public-{digest}",
+        "source": "yahoo_finance_public",
+        "provider": "Yahoo Finance",
+        "origin": "https://query1.finance.yahoo.com",
+        "normalization_contract": {"name": "sam-research-core", "schema_version": 1},
+        "collected_at": collected,
+        "coverage": {
+            "symbols": ["ANT"],
+            "normalized_symbols": {"ANT": "ANT"},
+            "kline_interval": "1d",
+            "lookback_days": 14,
+            "ticker_window": "1d-close",
+        },
+        "records": {"total": 2, "by_dataset": {"instruments": 1, "source_state": 1}},
+        "staging": {"file": f"batch-{digest}.ndjson", "sha256": digest, "bytes": len(raw)},
+        "responses": [
+            {
+                "endpoint": "/v8/finance/chart/ANT",
+                "symbol": "ANT",
+                "request_path": "/v8/finance/chart/ANT?range=6mo&interval=1d",
+                "sha256": "0" * 64,
+                "bytes": 128,
+            }
+        ],
+        "provenance": {
+            "authority": "public_market_data",
+            "authentication": "none",
+            "trading_capability": "none",
+        },
+    }
+    receipt_path = tmp_path / "receipts" / "incoming" / f"receipt-{digest}.json"
+    receipt_path.write_bytes(canonical_json_bytes(receipt) + b"\n")
+
+    summary = StagingConsumer(tmp_path).consume()
+    assert summary.accepted_rows == 2
+
+    # Tampered origin must fail closed
+    receipt["origin"] = "https://evil.example"
+    receipt_path.write_bytes(canonical_json_bytes(receipt) + b"\n")
+    with pytest.raises(ManifestError, match="origin"):
+        StagingConsumer(tmp_path).consume()

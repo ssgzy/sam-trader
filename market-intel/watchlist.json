@@ -1,0 +1,42 @@
+{
+  "version": 2,
+  "updatedAt": "2026-12-04",
+  "groups": [
+    { "id": "macro_etf", "label": "大盘 / 宏观 ETF" },
+    { "id": "ai_semi", "label": "AI / 半导体" },
+    { "id": "big_tech", "label": "科技巨头" },
+    { "id": "crypto_beta", "label": "加密概念 / 高弹性" }
+  ],
+  "overlaySymbols": ["SPY", "QQQ", "NVDA", "ANT", "SKHY", "TSLA", "MSTR", "COIN", "GLD"],
+  "symbols": [
+    { "symbol": "SPY", "name": "SPDR S&P 500 ETF", "group": "macro_etf", "note": "标普500大盘锚点" },
+    { "symbol": "QQQ", "name": "Invesco QQQ Trust", "group": "macro_etf", "note": "纳指100科技风险偏好" },
+    { "symbol": "IWM", "name": "iShares Russell 2000", "group": "macro_etf", "note": "小盘流动性与广度" },
+    { "symbol": "TLT", "name": "iShares 20+ Yr Treasury", "group": "macro_etf", "note": "长端美债利率锚" },
+    { "symbol": "GLD", "name": "SPDR Gold Shares", "group": "macro_etf", "note": "黄金避险与法币对冲" },
+    { "symbol": "UUP", "name": "Invesco DB US Dollar", "group": "macro_etf", "note": "美元指数 ETF 代理" },
+
+    { "symbol": "NVDA", "name": "NVIDIA Corp.", "group": "ai_semi", "note": "AI GPU 算力龙头" },
+    { "symbol": "ANT", "name": "Anthropic, PBC", "group": "ai_semi", "note": "前沿 AI 大模型龙头" },
+    { "symbol": "SKHY", "name": "SK hynix Inc.", "group": "ai_semi", "note": "HBM 高带宽存储核心" },
+    { "symbol": "AMD", "name": "Advanced Micro Devices", "group": "ai_semi", "note": "AI 加速器与服务器 CPU" },
+    { "symbol": "AVGO", "name": "Broadcom Inc.", "group": "ai_semi", "note": "AI ASIC 与高速网络芯片" },
+    { "symbol": "TSM", "name": "TSMC ADR", "group": "ai_semi", "note": "全球先进制程代工核心" },
+    { "symbol": "MU", "name": "Micron Technology", "group": "ai_semi", "note": "美股 HBM / DRAM 存储" },
+    { "symbol": "SOXL", "name": "Direxion Daily Semi 3x", "group": "ai_semi", "note": "半导体 3x 波动率放大器" },
+
+    { "symbol": "AAPL", "name": "Apple Inc.", "group": "big_tech", "note": "端侧 AI 与权重压舱石" },
+    { "symbol": "MSFT", "name": "Microsoft Corp.", "group": "big_tech", "note": "云与企业 AI 核心" },
+    { "symbol": "META", "name": "Meta Platforms", "group": "big_tech", "note": "开源大模型与广告变现" },
+    { "symbol": "AMZN", "name": "Amazon.com Inc.", "group": "big_tech", "note": "AWS 云基建与消费" },
+    { "symbol": "GOOGL", "name": "Alphabet Inc.", "group": "big_tech", "note": "TPU 与搜索/云 AI" },
+    { "symbol": "TSLA", "name": "Tesla Inc.", "group": "big_tech", "note": "高 Beta 机器人/FSD 情绪锚" },
+
+    { "symbol": "MSTR", "name": "Strategy (MicroStrategy)", "group": "crypto_beta", "note": "BTC 杠杆国库代理" },
+    { "symbol": "COIN", "name": "Coinbase Global", "group": "crypto_beta", "note": "合规加密交易所风向标" },
+    { "symbol": "MARA", "name": "MARA Holdings", "group": "crypto_beta", "note": "BTC 矿企算力弹性" },
+    { "symbol": "IBIT", "name": "iShares Bitcoin Trust", "group": "crypto_beta", "note": "美股现货 BTC ETF 主力" },
+    { "symbol": "HOOD", "name": "Robinhood Markets", "group": "crypto_beta", "note": "散户加密与期权活跃度" },
+    { "symbol": "PLTR", "name": "Palantir Technologies", "group": "crypto_beta", "note": "AI 软件高动量标杆" }
+  ]
+}

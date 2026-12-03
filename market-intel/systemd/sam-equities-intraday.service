@@ -1,0 +1,22 @@
+[Unit]
+Description=Collect Sam Trader US equities intraday 1h bars and quotes
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/sam-trader/market-intel
+ExecStart=/usr/bin/python3 -I /srv/sam-trader/market-intel/collect_equities.py --mode intraday
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/sam-trader/market-intel/data
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+TimeoutStartSec=90s
+
+[Install]
+WantedBy=default.target

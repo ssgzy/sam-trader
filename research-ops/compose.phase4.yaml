@@ -44,6 +44,7 @@ services:
       SAM_RESEARCH_EXPECTED_SOURCES: >-
         binance_public_data_api,sec_edgar_public,hkex_public,news_public
       SAM_RESEARCH_MAX_STALE_SECONDS: "108000"
+      SAM_RESEARCH_MAX_POINTER_BYTES: "1048576"
     volumes:
       - <<: *sam-research-data
         read_only: true

@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh Sam Trader US equities 1h bars every 15 minutes
+
+[Timer]
+OnBootSec=45s
+OnActiveSec=15s
+OnUnitInactiveSec=15m
+AccuracySec=30s
+Unit=sam-equities-intraday.service
+
+[Install]
+WantedBy=timers.target

@@ -502,6 +502,102 @@ export interface DryRunPortfolioData {
   equityCurve: Array<{ time: string; equity: number; pnl: number; pair?: string }>;
 }
 
+export interface EquityEarningsRef {
+  symbol: string;
+  reportDate: string;
+  session: string;
+  companyName: string;
+  epsForecast: string;
+  marketCapUsd: number | null;
+  isWatchlist: boolean;
+  daysAway: number;
+}
+
+export interface EquityItem {
+  symbol: string;
+  name: string;
+  group: string;
+  groupLabel: string;
+  note: string;
+  exchange: string;
+  currency: string;
+  price: number;
+  change1dPct: number | null;
+  change5dPct: number | null;
+  change20dPct: number | null;
+  rsi14: number | null;
+  sma20: number | null;
+  sma50: number | null;
+  volatility20dPct: number | null;
+  volumeRatio20d: number | null;
+  rsVsSpy20dPct: number | null;
+  corrBtc30d: number | null;
+  barCount: number;
+  asOfDate: string;
+  spark: number[];
+  nextEarnings: EquityEarningsRef | null;
+}
+
+export interface EquityGroup {
+  id: string;
+  label: string;
+  count: number;
+  advancing: number;
+  declining: number;
+  avg1dPct: number | null;
+  avg20dPct: number | null;
+  topSymbol: string | null;
+}
+
+export interface EquitySeries {
+  bars: Array<{
+    date: string;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+    sma20: number | null;
+    sma50: number | null;
+  }>;
+  comparison: {
+    dates: string[];
+    symbolPct: Array<number | null>;
+    spyPct: Array<number | null>;
+    btcPct: Array<number | null>;
+  };
+}
+
+export interface EquitiesData {
+  available: boolean;
+  updatedAt: string | null;
+  groups: EquityGroup[];
+  items: EquityItem[];
+  seriesBySymbol: Record<string, EquitySeries>;
+  upcomingEarnings: EquityEarningsRef[];
+}
+
+export interface UpcomingHighlight {
+  eventId: string;
+  title: string;
+  category: string;
+  swimlane: string;
+  severity: string;
+  occurredAt: string;
+  hoursAway: number;
+  symbols: string[];
+  summary: string;
+}
+
+export interface TimetableData {
+  available: boolean;
+  nowTs: number;
+  nowIso: string;
+  events: IntelEvent[];
+  priceOverlay: Record<string, Array<[number, number]>>;
+  upcomingHighlights: UpcomingHighlight[];
+}
+
 export interface SmartMoneyOverviewData {
   healthSummary: {
     overall: "healthy" | "warning" | "error";
@@ -522,6 +618,14 @@ export interface SmartMoneyOverviewData {
     realizedPnl: number | null;
     closedTrades: number | null;
     openTradesCount: number | null;
+  };
+  usEquitySummary?: {
+    available: boolean;
+    count: number;
+    advancing: number;
+    declining: number;
+    anchors: EquityItem[];
+    upcomingMacro: UpcomingHighlight[];
   };
   timeline: IntelEvent[];
 }

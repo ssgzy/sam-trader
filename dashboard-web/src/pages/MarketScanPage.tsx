@@ -4,33 +4,28 @@ import { RefreshCw } from "lucide-react";
 import { useApi } from "../lib/api";
 import { formatPct, formatPrice, formatUsd, scoreTone } from "../lib/format";
 import { EChartBox } from "../components/EChartBox";
-import { EmptyState, MetricItem, PageIntro, Panel, PlannedBanner, ProgressBar, Sparkline, StatusChip } from "../components/Ui";
-import type { OpportunitiesData, SmartMoneyEnvelope } from "../types/api";
+import { EmptyState, MetricItem, PageIntro, Panel, ProgressBar, Sparkline, StatusChip } from "../components/Ui";
+import type { EquitiesData, EquityItem, OpportunitiesData, SmartMoneyEnvelope } from "../types/api";
 
-const US_WATCHLIST_PREVIEW = [
-  { symbol: "SPY", group: "指数 ETF", note: "标普 500 大盘锚点" },
-  { symbol: "QQQ", group: "指数 ETF", note: "纳指 100 科技风险偏好" },
-  { symbol: "NVDA", group: "AI 芯片", note: "AI 算力龙头" },
-  { symbol: "TSLA", group: "科技成长", note: "高 Beta 情绪锚点" },
-  { symbol: "MSTR", group: "加密代理", note: "BTC 杠杆国库概念" },
-  { symbol: "COIN", group: "加密代理", note: "合规交易所风向标" },
-  { symbol: "SOXL", group: "半导体杠杆", note: "半导体波动率放大器" },
-  { symbol: "TLT / GLD", group: "宏观利率/避险", note: "美债与黄金流动性参考" },
-];
+type EqSortKey = "change1dPct" | "change5dPct" | "change20dPct" | "rsi14" | "volatility20dPct" | "volumeRatio20d" | "rsVsSpy20dPct" | "corrBtc30d";
 
 export function MarketScanPage() {
   const [marketTab, setMarketTab] = useState<"crypto" | "us">("crypto");
   const [selectedCoin, setSelectedCoin] = useState<string>("BTC");
 
+  const [eqGroup, setEqGroup] = useState<string>("ALL");
+  const [eqSort, setEqSort] = useState<{ key: EqSortKey; desc: boolean }>({ key: "change1dPct", desc: true });
+  const [selectedEq, setSelectedEq] = useState<string>("NVDA");
+
   const opp = useApi<SmartMoneyEnvelope<OpportunitiesData>>("/api/smart-money/opportunities", 60000);
+  const eqRes = useApi<SmartMoneyEnvelope<EquitiesData>>("/api/smart-money/equities", 60000);
+
   const data = opp.data?.data;
   const coins = data?.coins || [];
-
   const activeCoin = useMemo(
     () => coins.find((c) => c.symbol === selectedCoin) || coins[0] || null,
     [coins, selectedCoin]
   );
-
   const series = activeCoin ? data?.hourlySeries?.[activeCoin.symbol] || [] : [];
 
   const priceOiOption: EChartsOption = useMemo(() => {
@@ -51,19 +46,91 @@ export function MarketScanPage() {
     };
   }, [series]);
 
+  // US Equities computations
+  const eqData = eqRes.data?.data;
+  const eqItems = eqData?.items || [];
+  const eqFiltered = useMemo(() => {
+    const base = eqGroup === "ALL" ? eqItems : eqItems.filter((i) => i.group === eqGroup);
+    return [...base].sort((a, b) => {
+      const av = a[eqSort.key];
+      const bv = b[eqSort.key];
+      if (av === null && bv === null) return 0;
+      if (av === null) return 1;
+      if (bv === null) return -1;
+      return eqSort.desc ? bv - av : av - bv;
+    });
+  }, [eqItems, eqGroup, eqSort]);
+
+  const activeEquity: EquityItem | null = useMemo(
+    () => eqItems.find((i) => i.symbol === selectedEq) || eqFiltered[0] || null,
+    [eqItems, eqFiltered, selectedEq]
+  );
+  const activeEqSeries = activeEquity ? eqData?.seriesBySymbol?.[activeEquity.symbol] : null;
+
+  const eqPriceChartOption: EChartsOption = useMemo(() => {
+    const bars = activeEqSeries?.bars || [];
+    return {
+      tooltip: { trigger: "axis" },
+      legend: { data: ["收盘价", "SMA20", "SMA50", "成交量(M)"], textStyle: { color: "#8a9993", fontSize: 11 } },
+      grid: { left: 54, right: 54, top: 32, bottom: 28 },
+      xAxis: { type: "category", data: bars.map((b) => b.date.slice(5)), axisLabel: { color: "#8a9993", fontSize: 10 } },
+      yAxis: [
+        { type: "value", scale: true, axisLabel: { color: "#8a9993", fontSize: 10 }, splitLine: { lineStyle: { color: "rgba(128,128,128,0.15)" } } },
+        { type: "value", axisLabel: { color: "#8a9993", fontSize: 10 }, splitLine: { show: false } },
+      ],
+      series: [
+        { name: "收盘价", type: "line", showSymbol: false, data: bars.map((b) => b.close), lineStyle: { color: "#4fe0a5", width: 2 } },
+        { name: "SMA20", type: "line", showSymbol: false, data: bars.map((b) => b.sma20), lineStyle: { color: "#e5b95f", width: 1.4, type: "dashed" } },
+        { name: "SMA50", type: "line", showSymbol: false, data: bars.map((b) => b.sma50), lineStyle: { color: "#78a9e8", width: 1.4, type: "dotted" } },
+        { name: "成交量(M)", type: "bar", yAxisIndex: 1, data: bars.map((b) => +(b.volume / 1e6).toFixed(2)), itemStyle: { color: "rgba(120,169,232,0.22)" } },
+      ],
+    };
+  }, [activeEqSeries]);
+
+  const eqCompChartOption: EChartsOption = useMemo(() => {
+    const comp = activeEqSeries?.comparison;
+    const symName = activeEquity?.symbol || "Stock";
+    return {
+      tooltip: { trigger: "axis" },
+      legend: { data: [symName, "SPY", "BTC"], textStyle: { color: "#8a9993", fontSize: 11 } },
+      grid: { left: 48, right: 20, top: 32, bottom: 28 },
+      xAxis: { type: "category", data: (comp?.dates || []).map((d) => d.slice(5)), axisLabel: { color: "#8a9993", fontSize: 10 } },
+      yAxis: {
+        type: "value",
+        axisLabel: { color: "#8a9993", fontSize: 10, formatter: "{value}%" },
+        splitLine: { lineStyle: { color: "rgba(128,128,128,0.15)" } },
+      },
+      series: [
+        { name: symName, type: "line", showSymbol: false, data: comp?.symbolPct || [], lineStyle: { color: "#4fe0a5", width: 2.2 } },
+        { name: "SPY", type: "line", showSymbol: false, data: comp?.spyPct || [], lineStyle: { color: "#78a9e8", width: 1.6 } },
+        { name: "BTC", type: "line", showSymbol: false, data: comp?.btcPct || [], lineStyle: { color: "#e5b95f", width: 1.6, type: "dashed" } },
+      ],
+    };
+  }, [activeEqSeries, activeEquity]);
+
+  const toggleEqSort = (key: EqSortKey) => {
+    setEqSort((prev) => (prev.key === key ? { key, desc: !prev.desc } : { key, desc: true }));
+  };
+  const sortArrow = (key: EqSortKey) => (eqSort.key === key ? (eqSort.desc ? " ↓" : " ↑") : "");
+
   const highScoreCount = coins.filter((c) => (c.score?.total ?? 0) >= 70).length;
   const watchCount = coins.filter((c) => (c.score?.total ?? 0) >= 60 && (c.score?.total ?? 0) < 70).length;
   const topCoin = coins[0];
+
+  const eqAdv = eqItems.filter((i) => (i.change1dPct ?? 0) > 0).length;
+  const eqDec = eqItems.filter((i) => (i.change1dPct ?? 0) < 0).length;
+  const strongestRs = [...eqItems].filter((i) => i.rsVsSpy20dPct !== null).sort((a, b) => (b.rsVsSpy20dPct ?? -999) - (a.rsVsSpy20dPct ?? -999))[0];
+  const highestBtcCorr = [...eqItems].filter((i) => i.corrBtc30d !== null).sort((a, b) => (b.corrBtc30d ?? -1) - (a.corrBtc30d ?? -1))[0];
 
   return (
     <div>
       <PageIntro
         kicker="MARKET & SMART MONEY / MARKET SCAN"
-        title="Dual-Market Opportunity Radar"
-        description="加密 8 币接入 Smart Money 实时 CoinGlass 衍生品与六维校准评分；美股 15–30 核心自选池将在 Phase 2 同步接入。"
+        title="Dual-Market Opportunity Radar · 加密 & 美股自选"
+        description="加密 8 币实时接入 Smart Money CoinGlass 衍生品与六维评分；美股 26 核心标的（含 Anthropic ANT 与 SK 海力士 SKHY）提供趋势、RSI14、量比、相对 SPY 强弱与 BTC 30D 相关性分析。"
         actions={
-          <button className="button" onClick={opp.refresh}>
-            <RefreshCw size={12} /> 刷新扫描
+          <button className="button" onClick={() => { opp.refresh(); eqRes.refresh(); }}>
+            <RefreshCw size={12} /> 刷新双市场
           </button>
         }
       />
@@ -73,7 +140,7 @@ export function MarketScanPage() {
           区块链 · 8 币衍生品与六维评分（LIVE）
         </button>
         <button className={`tab-btn ${marketTab === "us" ? "active" : ""}`} onClick={() => setMarketTab("us")}>
-          美股自选 · 15–30 核心标的（Phase 2 待开发）
+          美股自选 · {eqItems.length || 26} 核心标的（含 ANT / SKHY · LIVE）
         </button>
       </div>
 
@@ -217,38 +284,130 @@ export function MarketScanPage() {
           ) : null}
         </>
       ) : (
-        <div style={{ display: "grid", gap: 16 }}>
-          <PlannedBanner
-            phase="Phase 2"
-            title="美股核心自选池（15–30 标的）日线 + 财报/宏观扫描模块"
-            description="将在 Phase 2 扩展 Phase 4 DuckDB 采集器，按日频拉取核心美股与 ETF 的 OHLCV、20 日波动率、量能异动及下一次财报倒计时，并联动至 Intel Timetable 的美股泳道与 SPY 价格参考线。"
-            tags={["日线 OHLCV", "财报倒计时", "与 BTC 相关性", "严守 2 GiB microSD 预算"]}
-          />
-          <Panel kicker="PLANNED WATCHLIST" title="默认拟纳入的初期美股/宏观锚点样例" flush>
+        <>
+          <section className="metrics-strip">
+            <MetricItem label="WATCHLIST BREADTH" value={`${eqAdv} 涨 / ${eqDec} 跌`} note={`共 ${eqItems.length} 标的 · Yahoo 15m/日频`} tone={eqAdv >= eqDec ? "positive" : "negative"} />
+            <MetricItem
+              label="TOP 20D RS vs SPY"
+              value={strongestRs ? `${strongestRs.symbol} ${formatPct(strongestRs.rsVsSpy20dPct)}` : "—"}
+              note={strongestRs ? `20D 涨跌 ${formatPct(strongestRs.change20dPct)}` : "—"}
+              tone="positive"
+            />
+            <MetricItem
+              label="HIGHEST BTC CORR (30D)"
+              value={highestBtcCorr ? `${highestBtcCorr.symbol} (${highestBtcCorr.corrBtc30d?.toFixed(2)})` : "—"}
+              note="与 BTC 30 日收益 Pearson 相关性"
+              tone="warning-text"
+            />
+            <MetricItem
+              label="UPCOMING EARNINGS"
+              value={eqData?.upcomingEarnings.length ?? 0}
+              note="未来 14 天自选 + ≥$50B 权重股财报"
+            />
+          </section>
+
+          <div className="filter-bar section-gap">
+            <button className={`button ${eqGroup === "ALL" ? "active" : ""}`} onClick={() => setEqGroup("ALL")}>
+              全部 ({eqItems.length})
+            </button>
+            {(eqData?.groups || []).map((g) => (
+              <button
+                key={g.id}
+                className={`button ${eqGroup === g.id ? "active" : ""}`}
+                onClick={() => setEqGroup(g.id)}
+              >
+                {g.label} ({g.advancing}↑/{g.declining}↓ · {formatPct(g.avg1dPct, 1)})
+              </button>
+            ))}
+          </div>
+
+          <Panel
+            kicker="US EQUITIES QUANT SCANNER"
+            title="26 标的趋势、相对强弱与跨市场相关性矩阵（点击列头排序 · 点击行看双图拆解）"
+            edge="accent"
+            flush
+            right={<StatusChip text={eqRes.data?.sourceState || "LOADING"} tone={eqRes.data?.sourceState === "live" ? "good" : "warn"} />}
+          >
             <div className="table-scroll">
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th>代码</th>
-                    <th>分类</th>
-                    <th>研究用途</th>
-                    <th className="right">接入阶段</th>
+                    <th>标的</th>
+                    <th>走势</th>
+                    <th className="right">现价 (USD)</th>
+                    <th className="right th-sort" onClick={() => toggleEqSort("change1dPct")}>1D{sortArrow("change1dPct")}</th>
+                    <th className="right th-sort" onClick={() => toggleEqSort("change5dPct")}>5D{sortArrow("change5dPct")}</th>
+                    <th className="right th-sort" onClick={() => toggleEqSort("change20dPct")}>20D{sortArrow("change20dPct")}</th>
+                    <th className="right th-sort" onClick={() => toggleEqSort("rsi14")}>RSI14{sortArrow("rsi14")}</th>
+                    <th className="right th-sort" onClick={() => toggleEqSort("volatility20dPct")}>20D波动{sortArrow("volatility20dPct")}</th>
+                    <th className="right th-sort" onClick={() => toggleEqSort("volumeRatio20d")}>量比{sortArrow("volumeRatio20d")}</th>
+                    <th className="right th-sort" onClick={() => toggleEqSort("rsVsSpy20dPct")}>RS(SPY){sortArrow("rsVsSpy20dPct")}</th>
+                    <th className="right th-sort" onClick={() => toggleEqSort("corrBtc30d")}>BTC相关{sortArrow("corrBtc30d")}</th>
+                    <th>财报</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {US_WATCHLIST_PREVIEW.map((row) => (
-                    <tr key={row.symbol}>
-                      <td className="mono"><strong>{row.symbol}</strong></td>
-                      <td><span className="tag">{row.group}</span></td>
-                      <td className="muted-text">{row.note}</td>
-                      <td className="right"><StatusChip text="Phase 2" tone="warn" /></td>
+                  {eqFiltered.map((row) => (
+                    <tr
+                      key={row.symbol}
+                      className={`clickable ${activeEquity?.symbol === row.symbol ? "selected" : ""}`}
+                      onClick={() => setSelectedEq(row.symbol)}
+                    >
+                      <td>
+                        <strong>{row.symbol}</strong>
+                        <div className="muted-text" style={{ fontSize: 10.5 }}>{row.name}</div>
+                      </td>
+                      <td><Sparkline values={row.spark} negative={(row.change20dPct ?? row.change5dPct ?? 0) < 0} /></td>
+                      <td className="right mono"><strong>{formatPrice(row.price)}</strong></td>
+                      <td className={`right mono ${(row.change1dPct ?? 0) >= 0 ? "positive" : "negative"}`}>{formatPct(row.change1dPct)}</td>
+                      <td className={`right mono ${(row.change5dPct ?? 0) >= 0 ? "positive" : "negative"}`}>{formatPct(row.change5dPct)}</td>
+                      <td className={`right mono ${(row.change20dPct ?? 0) >= 0 ? "positive" : "negative"}`}>{formatPct(row.change20dPct)}</td>
+                      <td className={`right mono ${(row.rsi14 ?? 50) >= 70 ? "negative" : (row.rsi14 ?? 50) <= 30 ? "positive" : ""}`}>
+                        {row.rsi14 !== null ? row.rsi14.toFixed(1) : "—"}
+                      </td>
+                      <td className="right mono">{row.volatility20dPct !== null ? `${row.volatility20dPct.toFixed(1)}%` : "—"}</td>
+                      <td className={`right mono ${(row.volumeRatio20d ?? 0) >= 1.5 ? "warning-text" : ""}`}>
+                        {row.volumeRatio20d !== null ? `${row.volumeRatio20d.toFixed(2)}x` : "—"}
+                      </td>
+                      <td className={`right mono ${(row.rsVsSpy20dPct ?? 0) >= 0 ? "positive" : "negative"}`}>{formatPct(row.rsVsSpy20dPct)}</td>
+                      <td className={`right mono ${(row.corrBtc30d ?? 0) >= 0.6 ? "warning-text" : ""}`}>
+                        {row.corrBtc30d !== null ? row.corrBtc30d.toFixed(2) : "—"}
+                      </td>
+                      <td>
+                        {row.nextEarnings ? (
+                          <StatusChip text={`${row.nextEarnings.daysAway}d · ${row.nextEarnings.reportDate.slice(5)}`} tone="warn" />
+                        ) : (
+                          <span className="muted-text mono">—</span>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
           </Panel>
-        </div>
+
+          {activeEquity ? (
+            <div className="grid-equal section-gap">
+              <Panel
+                kicker={`DAILY TECHNICALS · ${activeEquity.exchange}`}
+                title={`${activeEquity.symbol} · ${activeEquity.name}（60 日线 + SMA20/50 + 量能）`}
+                description={`${activeEquity.note} · 已有 ${activeEquity.barCount} 根日线（截至 ${activeEquity.asOfDate}）`}
+                edge="accent"
+              >
+                <EChartBox option={eqPriceChartOption} height={260} />
+              </Panel>
+              <Panel
+                kicker="CROSS-MARKET RELATIVE PERFORMANCE"
+                title={`${activeEquity.symbol} vs SPY vs BTC（近 30 交易日归一化 %）`}
+                description={`相对 SPY 20D 超额 ${formatPct(activeEquity.rsVsSpy20dPct)} · 与 BTC 30D 相关性 ${activeEquity.corrBtc30d !== null ? activeEquity.corrBtc30d.toFixed(3) : "样本不足（新股）"}`}
+                edge="info"
+              >
+                <EChartBox option={eqCompChartOption} height={260} />
+              </Panel>
+            </div>
+          ) : null}
+        </>
       )}
     </div>
   );

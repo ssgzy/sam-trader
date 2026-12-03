@@ -1,0 +1,22 @@
+[Unit]
+Description=Collect Sam Trader US equities daily bars, calendars, and emit Phase 4 staging
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/sam-trader/market-intel
+ExecStart=/usr/bin/python3 -I /srv/sam-trader/market-intel/collect_equities.py --mode daily --emit-phase4
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/sam-trader/market-intel/data /srv/sam-trader-data/staging/incoming /srv/sam-trader-data/receipts/incoming
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+TimeoutStartSec=180s
+
+[Install]
+WantedBy=default.target

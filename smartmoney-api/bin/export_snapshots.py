@@ -1127,6 +1127,275 @@ def export_dryrun_portfolio(ft_db_path: Path, ft_config_path: Path) -> dict[str,
     }
 
 
+def export_equities_and_timetable(
+    eq_db_path: Path,
+    watchlist_path: Path,
+    sm_events: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], float | None]:
+    wl = load_json_file(watchlist_path, {})
+    groups_cfg = wl.get("groups") or []
+    group_labels = {str(g["id"]): str(g["label"]) for g in groups_cfg if isinstance(g, dict)}
+    symbols_cfg = wl.get("symbols") or []
+
+    con = open_ro_db(eq_db_path)
+    if con is None:
+        empty_eq = {"available": False, "groups": [], "items": [], "seriesBySymbol": {}, "upcomingEarnings": []}
+        empty_tt = {"available": bool(sm_events), "events": sm_events, "priceOverlay": {}, "upcomingHighlights": []}
+        return empty_eq, empty_tt, {"available": False, "anchors": [], "upcomingMacro": []}, None
+
+    now_i = int(now_ts())
+    today_iso = datetime.fromtimestamp(now_i, tz=UTC).strftime("%Y-%m-%d")
+    latest_eq_ts: float | None = None
+
+    try:
+        meta = {str(r["k"]): str(r["v"]) for r in con.execute("SELECT k, v FROM meta")}
+        intraday_ts = normalize_ts(meta.get("last_intraday_ts"))
+        daily_ts = normalize_ts(meta.get("last_daily_ts"))
+        latest_eq_ts = max((t for t in (intraday_ts, daily_ts) if t is not None), default=None)
+
+        quotes = {str(r["symbol"]): dict(r) for r in con.execute("SELECT * FROM latest_quotes")}
+        metrics_map = {str(r["symbol"]): dict(r) for r in con.execute("SELECT * FROM equity_metrics")}
+
+        # Earnings mapped by symbol (nearest upcoming >= today)
+        earnings_rows = [dict(r) for r in con.execute("SELECT * FROM earnings_calendar ORDER BY report_date ASC")]
+        next_earnings_by_sym: dict[str, dict[str, Any]] = {}
+        upcoming_earnings: list[dict[str, Any]] = []
+        today_dt = datetime.strptime(today_iso, "%Y-%m-%d").date()
+        for er in earnings_rows:
+            rd = str(er["report_date"])
+            days_away = (datetime.strptime(rd, "%Y-%m-%d").date() - today_dt).days
+            item_e = {
+                "symbol": str(er["symbol"]),
+                "reportDate": rd,
+                "session": str(er["session"]),
+                "companyName": str(er["company_name"]),
+                "epsForecast": str(er["eps_forecast"] or ""),
+                "marketCapUsd": safe_float(er["market_cap_usd"]) if er["market_cap_usd"] else None,
+                "isWatchlist": bool(er["is_watchlist"]),
+                "daysAway": days_away,
+            }
+            if days_away >= 0:
+                upcoming_earnings.append(item_e)
+                if item_e["symbol"] not in next_earnings_by_sym:
+                    next_earnings_by_sym[item_e["symbol"]] = item_e
+
+        # Daily bars for last 90 days (for SMA + 60d chart + 30d normalized comparison)
+        raw_bars_by_sym: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+        for r in con.execute("SELECT symbol, bar_date, open, high, low, close, volume FROM bars_1d ORDER BY symbol, bar_date ASC"):
+            raw_bars_by_sym[str(r["symbol"])].append(
+                {
+                    "date": str(r["bar_date"]),
+                    "open": round(safe_float(r["open"]), 4),
+                    "high": round(safe_float(r["high"]), 4),
+                    "low": round(safe_float(r["low"]), 4),
+                    "close": round(safe_float(r["close"]), 4),
+                    "volume": round(safe_float(r["volume"]), 0),
+                }
+            )
+
+        # BTC 1d reference from bars_1h (daily last close) for 30d comparison
+        btc_daily_map: dict[str, float] = {}
+        for r in con.execute("SELECT ts, close FROM bars_1h WHERE symbol='BTC' ORDER BY ts ASC"):
+            d_str = datetime.fromtimestamp(int(r["ts"]), tz=UTC).strftime("%Y-%m-%d")
+            btc_daily_map[d_str] = safe_float(r["close"])
+        spy_daily_map = {b["date"]: b["close"] for b in raw_bars_by_sym.get("SPY", [])}
+
+        items_out: list[dict[str, Any]] = []
+        series_by_symbol: dict[str, dict[str, Any]] = {}
+        group_acc: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+
+        for cfg_item in symbols_cfg:
+            sym = str(cfg_item["symbol"]).upper()
+            q = quotes.get(sym)
+            m = metrics_map.get(sym)
+            bars = raw_bars_by_sym.get(sym, [])
+            if not q and not m:
+                continue
+            price = safe_float(q["price"]) if q else safe_float(m["price"])
+            c1d = q["change_1d_pct"] if (q and q["change_1d_pct"] is not None) else (m["change_1d_pct"] if m else None)
+            grp = str(cfg_item.get("group") or (q["sector_group"] if q else "other"))
+
+            # Build 60-day bar series with rolling SMA20 / SMA50
+            closes_all = [b["close"] for b in bars]
+            enriched_bars = []
+            for idx, b in enumerate(bars):
+                s20 = round(sum(closes_all[idx - 19 : idx + 1]) / 20.0, 4) if idx >= 19 else None
+                s50 = round(sum(closes_all[idx - 49 : idx + 1]) / 50.0, 4) if idx >= 49 else None
+                enriched_bars.append({**b, "sma20": s20, "sma50": s50})
+            chart_bars = enriched_bars[-60:]
+
+            # 30-bar normalized % comparison vs SPY & BTC
+            comp_bars = bars[-30:]
+            comp_dates: list[str] = []
+            sym_pct: list[float | None] = []
+            spy_pct: list[float | None] = []
+            btc_pct: list[float | None] = []
+            if comp_bars:
+                base_sym = comp_bars[0]["close"]
+                base_spy = spy_daily_map.get(comp_bars[0]["date"])
+                base_btc = next((btc_daily_map[b["date"]] for b in comp_bars if b["date"] in btc_daily_map), None)
+                for b in comp_bars:
+                    comp_dates.append(b["date"])
+                    sym_pct.append(round(((b["close"] / base_sym) - 1.0) * 100.0, 2) if base_sym > 0 else None)
+                    sv = spy_daily_map.get(b["date"])
+                    spy_pct.append(round(((sv / base_spy) - 1.0) * 100.0, 2) if sv and base_spy and base_spy > 0 else None)
+                    bv = btc_daily_map.get(b["date"])
+                    btc_pct.append(round(((bv / base_btc) - 1.0) * 100.0, 2) if bv and base_btc and base_btc > 0 else None)
+
+            series_by_symbol[sym] = {
+                "bars": chart_bars,
+                "comparison": {
+                    "dates": comp_dates,
+                    "symbolPct": sym_pct,
+                    "spyPct": spy_pct,
+                    "btcPct": btc_pct,
+                },
+            }
+
+            row_item = {
+                "symbol": sym,
+                "name": str(cfg_item.get("name") or (q["name"] if q else sym)),
+                "group": grp,
+                "groupLabel": group_labels.get(grp, grp),
+                "note": str(cfg_item.get("note") or ""),
+                "exchange": str(q["exchange"] if q else "US"),
+                "currency": str(q["currency"] if q else "USD"),
+                "price": round(price, 4),
+                "change1dPct": round(safe_float(c1d), 2) if c1d is not None else None,
+                "change5dPct": round(safe_float(m["change_5d_pct"]), 2) if (m and m["change_5d_pct"] is not None) else None,
+                "change20dPct": round(safe_float(m["change_20d_pct"]), 2) if (m and m["change_20d_pct"] is not None) else None,
+                "rsi14": round(safe_float(m["rsi_14"]), 2) if (m and m["rsi_14"] is not None) else None,
+                "sma20": round(safe_float(m["sma_20"]), 4) if (m and m["sma_20"] is not None) else None,
+                "sma50": round(safe_float(m["sma_50"]), 4) if (m and m["sma_50"] is not None) else None,
+                "volatility20dPct": round(safe_float(m["volatility_20d_pct"]), 2) if (m and m["volatility_20d_pct"] is not None) else None,
+                "volumeRatio20d": round(safe_float(m["volume_ratio_20d"]), 2) if (m and m["volume_ratio_20d"] is not None) else None,
+                "rsVsSpy20dPct": round(safe_float(m["rs_vs_spy_20d_pct"]), 2) if (m and m["rs_vs_spy_20d_pct"] is not None) else None,
+                "corrBtc30d": round(safe_float(m["corr_btc_30d"]), 3) if (m and m["corr_btc_30d"] is not None) else None,
+                "barCount": int(m["bar_count"]) if m else len(bars),
+                "asOfDate": str(m["as_of_date"]) if m else (bars[-1]["date"] if bars else today_iso),
+                "spark": [b["close"] for b in bars[-24:]],
+                "nextEarnings": next_earnings_by_sym.get(sym),
+            }
+            items_out.append(row_item)
+            group_acc[grp].append(row_item)
+
+        groups_out = []
+        for g in groups_cfg:
+            gid = str(g["id"])
+            gitems = group_acc.get(gid, [])
+            c1s = [i["change1dPct"] for i in gitems if i["change1dPct"] is not None]
+            c20s = [i["change20dPct"] for i in gitems if i["change20dPct"] is not None]
+            best = max(gitems, key=lambda x: x["change1dPct"] if x["change1dPct"] is not None else -999, default=None)
+            groups_out.append(
+                {
+                    "id": gid,
+                    "label": str(g["label"]),
+                    "count": len(gitems),
+                    "advancing": sum(1 for v in c1s if v > 0),
+                    "declining": sum(1 for v in c1s if v < 0),
+                    "avg1dPct": round(sum(c1s) / len(c1s), 2) if c1s else None,
+                    "avg20dPct": round(sum(c20s) / len(c20s), 2) if c20s else None,
+                    "topSymbol": best["symbol"] if best else None,
+                }
+            )
+
+        # Calendar events (past 10d through next 21d)
+        min_cal = now_i - 10 * 86400
+        max_cal = now_i + 21 * 86400
+        cal_events: list[dict[str, Any]] = []
+        for r in con.execute(
+            "SELECT * FROM calendar_events WHERE occurred_ts BETWEEN ? AND ? ORDER BY occurred_ts ASC",
+            (min_cal, max_cal),
+        ):
+            occ_ts = int(r["occurred_ts"])
+            try:
+                syms = json.loads(r["symbols_json"])
+            except ValueError:
+                syms = ["SPY"]
+            cal_events.append(
+                {
+                    "eventId": str(r["event_id"]),
+                    "source": str(r["source"]),
+                    "sourceName": str(r["category"]),
+                    "swimlane": str(r["swimlane"]),
+                    "market": "macro" if str(r["swimlane"]) == "macro" else "us_equity",
+                    "symbols": syms,
+                    "title": str(r["title"]),
+                    "summary": str(r["summary"] or ""),
+                    "occurredAt": str(r["occurred_at"]),
+                    "occurredTs": occ_ts,
+                    "isScheduled": occ_ts > now_i,
+                    "direction": str(r["direction"]),
+                    "severity": str(r["severity"]),
+                    "impactWindow": {
+                        "leadMinutes": int(r["lead_minutes"]),
+                        "decayMinutes": int(r["decay_minutes"]),
+                        "source": "taxonomy_default",
+                    },
+                }
+            )
+
+        # 1h price overlay series (past 14 days)
+        overlay_cutoff = now_i - 14 * 86400
+        price_overlay: dict[str, list[list[float]]] = collections.defaultdict(list)
+        for r in con.execute(
+            "SELECT symbol, ts, close FROM bars_1h WHERE ts >= ? ORDER BY symbol, ts ASC",
+            (overlay_cutoff,),
+        ):
+            price_overlay[str(r["symbol"])].append([int(r["ts"]), round(safe_float(r["close"]), 4)])
+    finally:
+        con.close()
+
+    all_tt_events = cal_events + sm_events
+    all_tt_events.sort(key=lambda e: e.get("occurredTs") or 0, reverse=True)
+
+    upcoming_highlights = [
+        {
+            "eventId": e["eventId"],
+            "title": e["title"],
+            "category": e["sourceName"],
+            "swimlane": e["swimlane"],
+            "severity": e["severity"],
+            "occurredAt": e["occurredAt"],
+            "hoursAway": round(((e["occurredTs"] or now_i) - now_i) / 3600.0, 1),
+            "symbols": e["symbols"],
+            "summary": e.get("summary", ""),
+        }
+        for e in sorted(cal_events, key=lambda x: x["occurredTs"])
+        if (e["occurredTs"] or 0) >= now_i - 3600
+    ][:8]
+
+    anchor_syms = ("SPY", "QQQ", "NVDA", "ANT", "SKHY", "MSTR")
+    items_by_sym = {i["symbol"]: i for i in items_out}
+    anchors = [items_by_sym[s] for s in anchor_syms if s in items_by_sym]
+
+    equities_payload = {
+        "available": bool(items_out),
+        "updatedAt": iso_from_ts(latest_eq_ts),
+        "groups": groups_out,
+        "items": items_out,
+        "seriesBySymbol": series_by_symbol,
+        "upcomingEarnings": upcoming_earnings[:20],
+    }
+    timetable_payload = {
+        "available": bool(all_tt_events),
+        "nowTs": now_i,
+        "nowIso": iso_from_ts(now_i),
+        "events": all_tt_events[:140],
+        "priceOverlay": dict(price_overlay),
+        "upcomingHighlights": upcoming_highlights,
+    }
+    overview_eq_summary = {
+        "available": bool(items_out),
+        "count": len(items_out),
+        "advancing": sum(1 for i in items_out if (i["change1dPct"] or 0) > 0),
+        "declining": sum(1 for i in items_out if (i["change1dPct"] or 0) < 0),
+        "anchors": anchors,
+        "upcomingMacro": upcoming_highlights[:5],
+    }
+    return equities_payload, timetable_payload, overview_eq_summary, latest_eq_ts
+
+
 def export_health(
     sm_root: Path,
     whale_ts: float | None,
@@ -1134,6 +1403,8 @@ def export_health(
     tape_ts: float | None,
     traders_ts: float | None,
     intel_ts: float | None,
+    equities_ts: float | None = None,
+    eq_db_path: Path | None = None,
 ) -> dict[str, Any]:
     now = now_ts()
     checks: list[dict[str, Any]] = []
@@ -1202,6 +1473,8 @@ def export_health(
     check_ts("tape_ws", "WS 逐笔成交流 (tape.db)", tape_ts, 180, 600)
     check_ts("market_db", "CoinGlass 衍生品 (market.db)", market_ts, 4800, 9000)
     check_ts("intel_x", "X 链上情报 (x_posts)", intel_ts, 14400, 28800)
+    if eq_db_path is not None:
+        check_ts("equities_db", "美股与日历热库 (equities.db)", equities_ts, 7200, 86400)
 
     # 8-9. Scheduled logs
     for fname, key, label, max_h in (("hunt.log", "hunt_log", "机会扫描 (hunt.log)", 3.0), ("pool.log", "pool_log", "候选池扫描 (pool.log)", 9.0)):
@@ -1226,6 +1499,10 @@ def export_health(
         sz = p.stat().st_size if p.is_file() else 0
         total_db_bytes += sz
         db_sizes.append({"name": name, "sizeMb": round(sz / 1024 / 1024, 2), "exists": p.is_file()})
+    if eq_db_path is not None:
+        sz = eq_db_path.stat().st_size if eq_db_path.is_file() else 0
+        total_db_bytes += sz
+        db_sizes.append({"name": "equities.db", "sizeMb": round(sz / 1024 / 1024, 2), "exists": eq_db_path.is_file()})
 
     error_count = sum(1 for c in checks if c["status"] == "error")
     warn_count = sum(1 for c in checks if c["status"] == "warning")
@@ -1244,7 +1521,15 @@ def export_health(
     }
 
 
-def run_export(sm_root: Path, tg_db: Path, ft_db: Path, ft_cfg: Path, out_dir: Path) -> dict[str, Any]:
+def run_export(
+    sm_root: Path,
+    tg_db: Path,
+    ft_db: Path,
+    ft_cfg: Path,
+    eq_db: Path,
+    wl_path: Path,
+    out_dir: Path,
+) -> dict[str, Any]:
     started = now_ts()
     cfg = load_json_file(sm_root / "config.json", {})
 
@@ -1254,14 +1539,21 @@ def run_export(sm_root: Path, tg_db: Path, ft_db: Path, ft_cfg: Path, out_dir: P
     traders_data, trader_events, traders_ts = export_traders(sm_root, cfg)
     intel_data, intel_events, intel_ts = export_intel(sm_root, tg_db, cfg)
     portfolio_data = export_dryrun_portfolio(ft_db, ft_cfg)
-    health_data = export_health(sm_root, whale_ts, market_ts, tape_ts, traders_ts, intel_ts)
 
     all_events = whale_events + opp_events + trader_events + intel_events
     all_events.sort(key=lambda e: e.get("occurredTs") or 0, reverse=True)
 
+    equities_data, timetable_data, overview_eq_summary, equities_ts = export_equities_and_timetable(
+        eq_db, wl_path, all_events
+    )
+    health_data = export_health(sm_root, whale_ts, market_ts, tape_ts, traders_ts, intel_ts, equities_ts, eq_db)
+
     generated_ts = now_ts()
     generated_iso = iso_from_ts(generated_ts)
-    latest_data_ts = max((t for t in (whale_ts, market_ts, tape_ts, traders_ts, intel_ts) if t is not None), default=generated_ts)
+    latest_data_ts = max(
+        (t for t in (whale_ts, market_ts, tape_ts, traders_ts, intel_ts, equities_ts) if t is not None),
+        default=generated_ts,
+    )
 
     top_opps = [c for c in opp_data["coins"] if c.get("score")][:4]
     overview_data = {
@@ -1285,6 +1577,7 @@ def run_export(sm_root: Path, tg_db: Path, ft_db: Path, ft_cfg: Path, out_dir: P
             "closedTrades": portfolio_data.get("closedTrades"),
             "openTradesCount": portfolio_data.get("openTradesCount"),
         },
+        "usEquitySummary": overview_eq_summary,
         "timeline": all_events[:40],
     }
 
@@ -1303,6 +1596,8 @@ def run_export(sm_root: Path, tg_db: Path, ft_db: Path, ft_cfg: Path, out_dir: P
         "traders.json": {"meta": meta, "data": traders_data},
         "intel.json": {"meta": meta, "data": intel_data},
         "dryrun_portfolio.json": {"meta": meta, "data": portfolio_data},
+        "equities.json": {"meta": meta, "data": equities_data},
+        "timetable.json": {"meta": meta, "data": timetable_data},
         "overview.json": {"meta": meta, "data": overview_data},
     }
 
@@ -1316,7 +1611,8 @@ def run_export(sm_root: Path, tg_db: Path, ft_db: Path, ft_cfg: Path, out_dir: P
         "files": len(files),
         "durationMs": meta["durationMs"],
         "health": health_data["overall"],
-        "timelineEvents": len(overview_data["timeline"]),
+        "equities": len(equities_data["items"]),
+        "timetableEvents": len(timetable_data["events"]),
     }
 
 
@@ -1327,9 +1623,19 @@ def main() -> None:
     parser.add_argument("--tg-db", type=Path, default=Path("/home/sammier/hermes-work/tg-watch/messages.sqlite"))
     parser.add_argument("--freqtrade-db", type=Path, default=Path("/srv/sam-trader/freqtrade/user_data/tradesv3.dryrun.sqlite"))
     parser.add_argument("--freqtrade-config", type=Path, default=Path("/srv/sam-trader/freqtrade/user_data/config.json"))
+    parser.add_argument("--equities-db", type=Path, default=Path("/srv/sam-trader/market-intel/data/equities.db"))
+    parser.add_argument("--watchlist", type=Path, default=Path("/srv/sam-trader/market-intel/watchlist.json"))
     parser.add_argument("--out-dir", type=Path, default=Path(f"/run/user/{uid}/sam-smartmoney"))
     args = parser.parse_args()
-    summary = run_export(args.smart_money_root, args.tg_db, args.freqtrade_db, args.freqtrade_config, args.out_dir)
+    summary = run_export(
+        args.smart_money_root,
+        args.tg_db,
+        args.freqtrade_db,
+        args.freqtrade_config,
+        args.equities_db,
+        args.watchlist,
+        args.out_dir,
+    )
     print(json.dumps(summary, ensure_ascii=False))
 
 
