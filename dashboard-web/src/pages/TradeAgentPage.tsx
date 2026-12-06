@@ -13,14 +13,20 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { fetchJson, useApi } from "../lib/api";
+import { useApi } from "../lib/api";
+import {
+  hydrateLastAgentSessionOnce,
+  loadAgentHistorySession,
+  sendAgentFollowup,
+  startAgentAnalyze,
+  updateAgentForm,
+  useAgentStore,
+} from "../lib/agentStore";
 import { formatLocalTime, formatPct, formatPrice, formatSignedUsd, formatUsd } from "../lib/format";
 import { PageIntro, Panel, StatusChip } from "../components/Ui";
 import type {
   AgentEnvelope,
   AgentHistoryItem,
-  AgentQuantGate,
-  AgentSessionDetail,
   AgentStatusData,
   MyRiskData,
   SmartMoneyEnvelope,
@@ -120,78 +126,84 @@ function CopyablePrice({ value, tone = "" }: { value: number; tone?: string }) {
 
 export function TradeAgentPage() {
   const [searchParams] = useSearchParams();
-  const [mode, setMode] = useState<"new_trade" | "position_rescue">(() =>
-    searchParams.get("mode") === "position_rescue" ? "position_rescue" : "new_trade"
-  );
-  const [symbol, setSymbol] = useState<string>(() => (searchParams.get("symbol") || "BTC").toUpperCase());
-  const [side, setSide] = useState<"long" | "short" | "auto">(() => {
-    const s = searchParams.get("side");
-    return s === "long" || s === "short" ? s : "long";
-  });
-  const [capitalUsd, setCapitalUsd] = useState<string>(() => window.localStorage.getItem("sam-agent-cap") || "1000");
-  const [capAutoSynced, setCapAutoSynced] = useState<boolean>(false);
-  const [maxRiskPct, setMaxRiskPct] = useState<number>(() => Number(window.localStorage.getItem("sam-agent-risk") || "2.0"));
-  const [model, setModel] = useState<"deepseek-v4-pro" | "deepseek-flash">("deepseek-v4-pro");
+  const store = useAgentStore();
+  const {
+    mode,
+    symbol,
+    side,
+    capitalUsd,
+    capAutoSynced,
+    maxRiskPct,
+    model,
+    posEntryPrice,
+    posSide,
+    posSliderPct,
+    question,
+    sessionId,
+    quant,
+    messages,
+    reasoningText,
+    showReasoning,
+    streaming,
+    errorMsg,
+    completedRevision,
+  } = store;
 
-  // Position rescue inputs
-  const [posEntryPrice, setPosEntryPrice] = useState<string>(() => searchParams.get("entry") || "");
-  const [posSide, setPosSide] = useState<"long" | "short">(() =>
-    searchParams.get("posSide") === "short" ? "short" : "long"
-  );
-  const [posSliderPct, setPosSliderPct] = useState<string>(() => searchParams.get("slider") || "5");
-
-  const [question, setQuestion] = useState<string>("");
   const [followupInput, setFollowupInput] = useState<string>("");
-
-  // Active Session State
-  const [sessionId, setSessionId] = useState<string | null>(null);
-  const [quant, setQuant] = useState<AgentQuantGate | null>(null);
-  const [messages, setMessages] = useState<Array<{ role: "user" | "assistant"; content: string }>>([]);
-  const [reasoningText, setReasoningText] = useState<string>("");
-  const [showReasoning, setShowReasoning] = useState<boolean>(true);
-  const [streaming, setStreaming] = useState<boolean>(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const statusRes = useApi<AgentEnvelope<AgentStatusData>>("/api/agent/status", 30000);
   const historyRes = useApi<AgentEnvelope<{ items: AgentHistoryItem[] }>>("/api/agent/history", 60000);
   const myriskRes = useApi<SmartMoneyEnvelope<MyRiskData>>("/api/smart-money/myrisk", 30000);
   const okxData = myriskRes.data?.data;
 
-  const abortRef = useRef<AbortController | null>(null);
   const chatBodyRef = useRef<HTMLDivElement | null>(null);
   const reasoningPreRef = useRef<HTMLPreElement | null>(null);
   const chatPinnedRef = useRef<boolean>(true);
   const reasoningPinnedRef = useRef<boolean>(true);
+  const prevRevRef = useRef<number>(completedRevision);
 
   useEffect(() => {
     const qSym = searchParams.get("symbol");
     const qMode = searchParams.get("mode");
+    const qSide = searchParams.get("side");
     const qEntry = searchParams.get("entry");
     const qSlider = searchParams.get("slider");
     const qPosSide = searchParams.get("posSide");
-    if (qSym) setSymbol(qSym.toUpperCase());
-    if (qMode === "position_rescue") setMode("position_rescue");
-    if (qEntry) setPosEntryPrice(qEntry);
-    if (qSlider) setPosSliderPct(qSlider);
-    if (qPosSide === "long" || qPosSide === "short") setPosSide(qPosSide);
+    const hasExplicitParams = Boolean(qSym || qMode || qSide || qEntry || qSlider || qPosSide);
+
+    const patch: Parameters<typeof updateAgentForm>[0] = {};
+    if (qSym) patch.symbol = qSym.toUpperCase();
+    if (qMode === "position_rescue" || qMode === "new_trade") patch.mode = qMode;
+    if (qSide === "long" || qSide === "short" || qSide === "auto") patch.side = qSide;
+    if (qEntry) patch.posEntryPrice = qEntry;
+    if (qSlider) patch.posSliderPct = qSlider;
+    if (qPosSide === "long" || qPosSide === "short") patch.posSide = qPosSide;
+    if (Object.keys(patch).length > 0) {
+      updateAgentForm(patch);
+    }
+
+    hydrateLastAgentSessionOnce({ syncForm: !hasExplicitParams });
   }, [searchParams]);
+
+  // Refresh history & status whenever an in-flight background stream finishes
+  useEffect(() => {
+    if (completedRevision !== prevRevRef.current) {
+      prevRevRef.current = completedRevision;
+      historyRes.refresh();
+      statusRes.refresh();
+    }
+  }, [completedRevision]);
 
   // Auto-sync live OKX total equity on load so sizing reflects real balance
   useEffect(() => {
     const eq = okxData?.account?.totalEquityUsd;
     if (!capAutoSynced && eq && eq >= 50) {
-      setCapitalUsd(String(Math.round(eq * 100) / 100));
-      setCapAutoSynced(true);
+      updateAgentForm({
+        capitalUsd: String(Math.round(eq * 100) / 100),
+        capAutoSynced: true,
+      });
     }
   }, [okxData, capAutoSynced]);
-
-  useEffect(() => {
-    if (Number(capitalUsd) >= 50) window.localStorage.setItem("sam-agent-cap", capitalUsd);
-  }, [capitalUsd]);
-
-  useEffect(() => {
-    window.localStorage.setItem("sam-agent-risk", String(maxRiskPct));
-  }, [maxRiskPct]);
 
   // Scroll ONLY the inner reasoning <pre> (never window!) when user hasn't scrolled up inside it
   useEffect(() => {
@@ -209,201 +221,21 @@ export function TradeAgentPage() {
     }
   }, [messages]);
 
-  const consumeSseStream = async (resp: Response, isFollowup: boolean) => {
-    if (!resp.body) throw new Error("Empty response stream");
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buffer = "";
-    let pendingReasoning = "";
-    let pendingContent = "";
-    let rafId = 0;
-
-    const flushPending = () => {
-      rafId = 0;
-      if (pendingReasoning) {
-        const rChunk = pendingReasoning;
-        pendingReasoning = "";
-        setReasoningText((prev) => prev + rChunk);
-      }
-      if (pendingContent) {
-        const cChunk = pendingContent;
-        pendingContent = "";
-        setMessages((prev) => {
-          if (!prev.length) return [{ role: "assistant", content: cChunk }];
-          const copy = [...prev];
-          const last = copy[copy.length - 1];
-          if (last.role === "assistant") {
-            copy[copy.length - 1] = { ...last, content: last.content + cChunk };
-          } else {
-            copy.push({ role: "assistant", content: cChunk });
-          }
-          return copy;
-        });
-      }
-    };
-
-    const scheduleFlush = () => {
-      if (!rafId) {
-        rafId = requestAnimationFrame(flushPending);
-      }
-    };
-
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const parts = buffer.split("\n\n");
-        buffer = parts.pop() || "";
-
-        for (const block of parts) {
-          const line = block.trim();
-          if (!line.startsWith("data:")) continue;
-          const jsonStr = line.slice(5).trim();
-          if (!jsonStr) continue;
-          let evt: Record<string, unknown>;
-          try {
-            evt = JSON.parse(jsonStr);
-          } catch {
-            continue;
-          }
-          const kind = evt.type;
-          if (kind === "quant") {
-            chatPinnedRef.current = true;
-            reasoningPinnedRef.current = true;
-            setSessionId(String(evt.sessionId));
-            setQuant(evt.quant as AgentQuantGate);
-            setReasoningText("");
-            setMessages([
-              { role: "user", content: String(evt.userMessage || "") },
-              { role: "assistant", content: "" },
-            ]);
-          } else if (kind === "reasoning") {
-            if (!isFollowup) {
-              pendingReasoning += String(evt.delta || "");
-              scheduleFlush();
-            }
-          } else if (kind === "content") {
-            pendingContent += String(evt.delta || "");
-            scheduleFlush();
-          } else if (kind === "error") {
-            setErrorMsg(String(evt.delta || "请求异常"));
-          } else if (kind === "done") {
-            if (rafId) cancelAnimationFrame(rafId);
-            flushPending();
-            historyRes.refresh();
-            statusRes.refresh();
-          }
-        }
-      }
-    } finally {
-      if (rafId) cancelAnimationFrame(rafId);
-      flushPending();
-    }
-  };
-
   const handleAnalyze = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (streaming) {
-      abortRef.current?.abort();
-    }
-    setErrorMsg(null);
-
-    if (mode === "position_rescue" && (!posEntryPrice || Number(posEntryPrice) <= 0)) {
-      setErrorMsg("已持仓急救模式下，请填入你当前的开仓均价。");
-      return;
-    }
-
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-    setStreaming(true);
-
-    try {
-      const resp = await fetch("/api/agent/analyze", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: ctrl.signal,
-        body: JSON.stringify({
-          symbol: symbol.trim().toUpperCase(),
-          side,
-          mode,
-          capitalUsd: Math.max(50, Number(capitalUsd) || 1000),
-          maxRiskPct,
-          habitSliderPct: 5.0,
-          positionEntryPrice: mode === "position_rescue" ? Number(posEntryPrice) : null,
-          positionSide: posSide,
-          positionSliderPct: Math.max(0.2, Number(posSliderPct) || 5.0),
-          question,
-          model,
-        }),
-      });
-      if (!resp.ok) {
-        const errDoc = await resp.json().catch(() => ({}));
-        throw new Error(errDoc.detail || `HTTP ${resp.status}`);
-      }
-      await consumeSseStream(resp, false);
-    } catch (err) {
-      if ((err as Error).name !== "AbortError") {
-        setErrorMsg(err instanceof Error ? err.message : "分析请求失败");
-      }
-    } finally {
-      setStreaming(false);
-    }
+    chatPinnedRef.current = true;
+    reasoningPinnedRef.current = true;
+    await startAgentAnalyze();
   };
 
   const handleSendFollowup = async (e: React.FormEvent) => {
     e.preventDefault();
     const msg = followupInput.trim();
     if (!msg || !sessionId || streaming) return;
-
     setFollowupInput("");
-    setErrorMsg(null);
     chatPinnedRef.current = true;
-    setMessages((prev) => [...prev, { role: "user", content: msg }, { role: "assistant", content: "" }]);
-
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-    setStreaming(true);
-
-    try {
-      const resp = await fetch("/api/agent/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: ctrl.signal,
-        body: JSON.stringify({
-          sessionId,
-          message: msg,
-          model,
-        }),
-      });
-      if (!resp.ok) {
-        const errDoc = await resp.json().catch(() => ({}));
-        throw new Error(errDoc.detail || `HTTP ${resp.status}`);
-      }
-      await consumeSseStream(resp, true);
-    } catch (err) {
-      if ((err as Error).name !== "AbortError") {
-        setErrorMsg(err instanceof Error ? err.message : "追问失败");
-      }
-    } finally {
-      setStreaming(false);
-    }
-  };
-
-  const loadHistorySession = async (id: string) => {
-    try {
-      setErrorMsg(null);
-      const doc = await fetchJson<AgentEnvelope<AgentSessionDetail>>(`/api/agent/history/${id}`);
-      const d = doc.data;
-      setSessionId(d.sessionId);
-      setQuant(d.quant);
-      setMessages(d.messages);
-      setReasoningText(d.reasoningText || "");
-      setSymbol(d.quant.symbol);
-      setMode(d.quant.mode);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "加载历史记录失败");
-    }
+    reasoningPinnedRef.current = true;
+    await sendAgentFollowup(msg);
   };
 
   const deepseekConnected = Boolean(statusRes.data?.data?.deepseekConfigured);
@@ -434,32 +266,6 @@ export function TradeAgentPage() {
       {/* Top Control Form */}
       <Panel className="agent-form-panel">
         <form onSubmit={handleAnalyze} className="agent-form">
-          {mode === "position_rescue" && okxData?.available ? (
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", padding: "6px 10px", border: "1px solid var(--line)", borderRadius: 6, background: "var(--surface-3)" }}>
-              <span className="eyebrow">OKX 实时持仓一键带入：</span>
-              {okxData.positions.length === 0 ? (
-                <span className="mono positive" style={{ fontSize: 12 }}>当前 OKX 空仓（0 笔合约持仓）</span>
-              ) : (
-                okxData.positions.map((p) => (
-                  <button
-                    key={p.instId + p.side}
-                    type="button"
-                    className="button"
-                    style={{ minHeight: 26, padding: "0 9px", fontSize: 11.5 }}
-                    onClick={() => {
-                      setSymbol(p.symbol);
-                      setPosSide(p.side);
-                      setPosEntryPrice(String(p.entryPrice));
-                      setPosSliderPct(String(p.equivSlider100xPct));
-                    }}
-                  >
-                    {p.symbol} {p.side.toUpperCase()} · 开仓 ${p.entryPrice} · 等效滑块 {p.equivSlider100xPct}%
-                  </button>
-                ))
-              )}
-            </div>
-          ) : null}
-
           <div className="agent-form__row">
             {/* Mode Switch */}
             <div className="agent-field">
@@ -468,14 +274,14 @@ export function TradeAgentPage() {
                 <button
                   type="button"
                   className={`button ${mode === "new_trade" ? "amber-active" : ""}`}
-                  onClick={() => setMode("new_trade")}
+                  onClick={() => updateAgentForm({ mode: "new_trade" })}
                 >
                   <ShieldCheck size={13} /> 新开仓把关
                 </button>
                 <button
                   type="button"
                   className={`button ${mode === "position_rescue" ? "amber-active" : ""}`}
-                  onClick={() => setMode("position_rescue")}
+                  onClick={() => updateAgentForm({ mode: "position_rescue" })}
                 >
                   <ShieldAlert size={13} /> 已持仓急救（防死撑）
                 </button>
@@ -490,7 +296,7 @@ export function TradeAgentPage() {
                   className="input-field mono"
                   style={{ width: 112, minWidth: 96, fontWeight: 500 }}
                   value={symbol}
-                  onChange={(e) => setSymbol(e.target.value.toUpperCase())}
+                  onChange={(e) => updateAgentForm({ symbol: e.target.value.toUpperCase() })}
                   placeholder="如 BTC"
                 />
                 {QUICK_SYMBOLS.map((s) => (
@@ -499,7 +305,7 @@ export function TradeAgentPage() {
                     type="button"
                     className={`button ${symbol === s ? "active" : ""}`}
                     style={{ minHeight: 30, padding: "0 9px", fontSize: 11.5 }}
-                    onClick={() => setSymbol(s)}
+                    onClick={() => updateAgentForm({ symbol: s })}
                   >
                     {s}
                   </button>
@@ -513,7 +319,7 @@ export function TradeAgentPage() {
               <select
                 className="select-field"
                 value={model}
-                onChange={(e) => setModel(e.target.value as "deepseek-v4-pro" | "deepseek-flash")}
+                onChange={(e) => updateAgentForm({ model: e.target.value as "deepseek-v4-pro" | "deepseek-flash" })}
               >
                 <option value="deepseek-v4-pro">DeepSeek-V4-Pro（旗舰深度把关 · 默认）</option>
                 <option value="deepseek-flash">DeepSeek-V4.1-Flash（极速响应）</option>
@@ -533,12 +339,14 @@ export function TradeAgentPage() {
                     type="button"
                     className="button"
                     style={{ minHeight: 26, padding: "0 9px", fontSize: 11.5 }}
-                    onClick={() => {
-                      setSymbol(p.symbol);
-                      setPosSide(p.side);
-                      setPosEntryPrice(String(p.entryPrice));
-                      setPosSliderPct(String(p.equivSlider100xPct));
-                    }}
+                    onClick={() =>
+                      updateAgentForm({
+                        symbol: p.symbol,
+                        posSide: p.side,
+                        posEntryPrice: String(p.entryPrice),
+                        posSliderPct: String(p.equivSlider100xPct),
+                      })
+                    }
                   >
                     {p.symbol} {p.side.toUpperCase()} · 开仓 ${p.entryPrice} · 等效滑块 {p.equivSlider100xPct}%
                   </button>
@@ -555,21 +363,21 @@ export function TradeAgentPage() {
                   <button
                     type="button"
                     className={`button ${side === "long" ? "active" : ""}`}
-                    onClick={() => setSide("long")}
+                    onClick={() => updateAgentForm({ side: "long" })}
                   >
                     我想做多 LONG
                   </button>
                   <button
                     type="button"
                     className={`button ${side === "short" ? "active" : ""}`}
-                    onClick={() => setSide("short")}
+                    onClick={() => updateAgentForm({ side: "short" })}
                   >
                     我想做空 SHORT
                   </button>
                   <button
                     type="button"
                     className={`button ${side === "auto" ? "active" : ""}`}
-                    onClick={() => setSide("auto")}
+                    onClick={() => updateAgentForm({ side: "auto" })}
                   >
                     客观判断方向
                   </button>
@@ -583,14 +391,14 @@ export function TradeAgentPage() {
                     <button
                       type="button"
                       className={`button ${posSide === "long" ? "active" : ""}`}
-                      onClick={() => setPosSide("long")}
+                      onClick={() => updateAgentForm({ posSide: "long" })}
                     >
                       持有多单 LONG
                     </button>
                     <button
                       type="button"
                       className={`button ${posSide === "short" ? "active" : ""}`}
-                      onClick={() => setPosSide("short")}
+                      onClick={() => updateAgentForm({ posSide: "short" })}
                     >
                       持有空单 SHORT
                     </button>
@@ -604,7 +412,7 @@ export function TradeAgentPage() {
                     className="input-field mono"
                     style={{ width: 140, minWidth: 120 }}
                     value={posEntryPrice}
-                    onChange={(e) => setPosEntryPrice(e.target.value)}
+                    onChange={(e) => updateAgentForm({ posEntryPrice: e.target.value })}
                     placeholder="必填开仓价"
                   />
                 </div>
@@ -616,7 +424,7 @@ export function TradeAgentPage() {
                     className="input-field mono"
                     style={{ width: 120, minWidth: 100 }}
                     value={posSliderPct}
-                    onChange={(e) => setPosSliderPct(e.target.value)}
+                    onChange={(e) => updateAgentForm({ posSliderPct: e.target.value })}
                   />
                 </div>
               </>
@@ -629,7 +437,7 @@ export function TradeAgentPage() {
                   <button
                     type="button"
                     style={{ marginLeft: 6, border: 0, background: "none", color: "var(--blue)", cursor: "pointer", padding: 0, fontSize: 10.5 }}
-                    onClick={() => setCapitalUsd(String(okxData.account!.totalEquityUsd))}
+                    onClick={() => updateAgentForm({ capitalUsd: String(okxData.account!.totalEquityUsd) })}
                     title="同步你的 OKX 实时账户权益"
                   >
                     [同步OKX]
@@ -642,7 +450,7 @@ export function TradeAgentPage() {
                 className="input-field mono"
                 style={{ width: 126, minWidth: 110 }}
                 value={capitalUsd}
-                onChange={(e) => setCapitalUsd(e.target.value)}
+                onChange={(e) => updateAgentForm({ capitalUsd: e.target.value })}
               />
             </div>
 
@@ -651,7 +459,7 @@ export function TradeAgentPage() {
               <select
                 className="select-field mono"
                 value={maxRiskPct}
-                onChange={(e) => setMaxRiskPct(Number(e.target.value))}
+                onChange={(e) => updateAgentForm({ maxRiskPct: Number(e.target.value) })}
               >
                 <option value={1.5}>全账户 1.5%（极稳）</option>
                 <option value={2.0}>全账户 2.0%（标准推荐）</option>
@@ -666,7 +474,7 @@ export function TradeAgentPage() {
                   className="input-field"
                   style={{ flex: 1, minWidth: 140 }}
                   value={question}
-                  onChange={(e) => setQuestion(e.target.value)}
+                  onChange={(e) => updateAgentForm({ question: e.target.value })}
                   placeholder={
                     mode === "position_rescue"
                       ? "例如：已经扛了 4 小时了，等反弹再砍还是现在直接砍？"
@@ -903,7 +711,7 @@ export function TradeAgentPage() {
                     key={item.sessionId}
                     type="button"
                     className={`agent-history-item ${sessionId === item.sessionId ? "active" : ""}`}
-                    onClick={() => loadHistorySession(item.sessionId)}
+                    onClick={() => void loadAgentHistorySession(item.sessionId)}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                       <History size={12} className="muted-text" />
@@ -954,7 +762,7 @@ export function TradeAgentPage() {
                   <button
                     type="button"
                     className="agent-reasoning__toggle"
-                    onClick={() => setShowReasoning((v) => !v)}
+                    onClick={() => updateAgentForm({ showReasoning: !showReasoning })}
                   >
                     {showReasoning ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                     <span>DeepSeek V4 深度思考链（Chain of Thought）</span>

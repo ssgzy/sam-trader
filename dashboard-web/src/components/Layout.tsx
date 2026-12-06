@@ -3,6 +3,7 @@ import { NavLink, useLocation } from "react-router-dom";
 import { Menu, Moon, RefreshCw, Search, Sun, X } from "lucide-react";
 import { ALL_NAV_ITEMS, NAV_GROUPS } from "../navigation";
 import { useApi } from "../lib/api";
+import { useAgentStore } from "../lib/agentStore";
 import type { ConsoleTheme } from "../lib/theme";
 import type { SmartMoneyEnvelope, SmartMoneyHealthData, SystemStatusPayload } from "../types/api";
 
@@ -19,6 +20,7 @@ export function Layout({
 }) {
   const location = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const agentState = useAgentStore();
 
   const sys = useApi<SystemStatusPayload>("/api/system/status", 30000);
   const smHealth = useApi<SmartMoneyEnvelope<SmartMoneyHealthData>>("/api/smart-money/health", 30000);
@@ -76,7 +78,9 @@ export function Layout({
                   >
                     <span className="nav-icon">{item.code}</span>
                     <span>{item.label}</span>
-                    {item.badge ? (
+                    {item.id === "agent" && agentState.streaming ? (
+                      <span className="nav-badge planned">思考中…</span>
+                    ) : item.badge ? (
                       <span className={`nav-badge ${item.badge.tone}`}>{item.badge.text}</span>
                     ) : null}
                   </NavLink>

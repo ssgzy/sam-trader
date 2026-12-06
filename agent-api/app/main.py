@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 import uuid
 from pathlib import Path
 from types import MappingProxyType
@@ -84,6 +85,7 @@ def create_app(
     application.state.runtime_dir = resolved_runtime
     application.state.secret_file = resolved_secret
     application.state.store = AgentHistoryStore(resolved_data / "agent_history.db")
+    application.state.active_streams = set()
     application.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
 
     @application.middleware("http")
@@ -163,6 +165,7 @@ def create_app(
         rec = store.get_session(session_id)
         if not rec:
             raise HTTPException(status_code=404, detail="Session not found")
+        rec["isStreaming"] = session_id in application.state.active_streams
         return {
             "schemaVersion": SCHEMA_VERSION,
             "generatedAt": iso_now(),
@@ -208,6 +211,36 @@ def create_app(
         store.create_session(session_id, quant, req.model, ui_messages)
 
         api_key, base_url = load_deepseek_config(application.state.secret_file)
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        application.state.active_streams.add(session_id)
+
+        async def _producer() -> None:
+            reasoning_acc: list[str] = []
+            content_acc: list[str] = []
+            last_ckpt = time.monotonic()
+            try:
+                async for chunk in stream_deepseek_completion(api_key, base_url, req.model, llm_messages, quant):
+                    await queue.put(chunk)
+                    if chunk["type"] == "reasoning":
+                        reasoning_acc.append(chunk["delta"])
+                    elif chunk["type"] == "content":
+                        content_acc.append(chunk["delta"])
+                    elif chunk["type"] == "error":
+                        content_acc.append(f"\n\n> ⚠️ {chunk['delta']}")
+                    now_m = time.monotonic()
+                    if now_m - last_ckpt >= 1.2:
+                        last_ckpt = now_m
+                        partial_ui = [*ui_messages, {"role": "assistant", "content": "".join(content_acc).strip()}]
+                        store.update_session_turn(session_id, partial_ui, "".join(reasoning_acc).strip())
+            finally:
+                full_reply = "".join(content_acc).strip()
+                full_reasoning = "".join(reasoning_acc).strip()
+                updated_ui = [*ui_messages, {"role": "assistant", "content": full_reply}]
+                store.update_session_turn(session_id, updated_ui, full_reasoning)
+                application.state.active_streams.discard(session_id)
+                await queue.put(None)
+
+        asyncio.create_task(_producer())
 
         async def event_stream():
             yield sse_pack(
@@ -220,21 +253,11 @@ def create_app(
                     "userMessage": display_user_msg,
                 }
             )
-            reasoning_acc: list[str] = []
-            content_acc: list[str] = []
-            async for chunk in stream_deepseek_completion(api_key, base_url, req.model, llm_messages, quant):
-                yield sse_pack(chunk)
-                if chunk["type"] == "reasoning":
-                    reasoning_acc.append(chunk["delta"])
-                elif chunk["type"] == "content":
-                    content_acc.append(chunk["delta"])
-                elif chunk["type"] == "error":
-                    content_acc.append(f"\n\n> ⚠️ {chunk['delta']}")
-
-            full_reply = "".join(content_acc).strip()
-            full_reasoning = "".join(reasoning_acc).strip()
-            updated_ui = [*ui_messages, {"role": "assistant", "content": full_reply}]
-            store.update_session_turn(session_id, updated_ui, full_reasoning)
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield sse_pack(item)
             yield sse_pack({"type": "done", "sessionId": session_id})
 
         return StreamingResponse(
@@ -252,7 +275,6 @@ def create_app(
 
         quant = rec["quant"]
         prior_ui: list[dict[str, str]] = rec["messages"]
-        # Reconstruct LLM context: anchor first message with full quantitative JSON, followed by prior turns + new question
         llm_messages: list[dict[str, str]] = [
             {"role": "user", "content": build_initial_user_prompt(quant, prior_ui[0]["content"] if prior_ui else "")}
         ]
@@ -264,18 +286,60 @@ def create_app(
         updated_ui = [*prior_ui, {"role": "user", "content": req.message.strip()}]
         store.update_session_turn(req.sessionId, updated_ui)
 
+        prior_reasoning: str = rec.get("reasoningText") or ""
         api_key, base_url = load_deepseek_config(application.state.secret_file)
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        application.state.active_streams.add(req.sessionId)
+
+        async def _producer_chat() -> None:
+            reasoning_acc: list[str] = []
+            content_acc: list[str] = []
+            last_ckpt = time.monotonic()
+            try:
+                async for chunk in stream_deepseek_completion(api_key, base_url, req.model, llm_messages, None):
+                    await queue.put(chunk)
+                    if chunk["type"] == "reasoning":
+                        reasoning_acc.append(chunk["delta"])
+                    elif chunk["type"] == "content":
+                        content_acc.append(chunk["delta"])
+                    elif chunk["type"] == "error":
+                        content_acc.append(f"\n\n> ⚠️ {chunk['delta']}")
+                    now_m = time.monotonic()
+                    if now_m - last_ckpt >= 1.2:
+                        last_ckpt = now_m
+                        merged_r = (
+                            f"{prior_reasoning}\n\n--- [追问深度思考] ---\n{''.join(reasoning_acc).strip()}"
+                            if reasoning_acc and prior_reasoning
+                            else ("".join(reasoning_acc).strip() or prior_reasoning)
+                        )
+                        store.update_session_turn(
+                            req.sessionId,
+                            [*updated_ui, {"role": "assistant", "content": "".join(content_acc).strip()}],
+                            merged_r,
+                        )
+            finally:
+                full_reply = "".join(content_acc).strip()
+                merged_r = (
+                    f"{prior_reasoning}\n\n--- [追问深度思考] ---\n{''.join(reasoning_acc).strip()}"
+                    if reasoning_acc and prior_reasoning
+                    else ("".join(reasoning_acc).strip() or prior_reasoning)
+                )
+                store.update_session_turn(
+                    req.sessionId,
+                    [*updated_ui, {"role": "assistant", "content": full_reply}],
+                    merged_r,
+                )
+                application.state.active_streams.discard(req.sessionId)
+                await queue.put(None)
+
+        asyncio.create_task(_producer_chat())
 
         async def event_stream():
-            content_acc: list[str] = []
-            async for chunk in stream_deepseek_completion(api_key, base_url, req.model, llm_messages, None):
-                yield sse_pack(chunk)
-                if chunk["type"] == "content":
-                    content_acc.append(chunk["delta"])
-                elif chunk["type"] == "error":
-                    content_acc.append(f"\n\n> ⚠️ {chunk['delta']}")
-            full_reply = "".join(content_acc).strip()
-            store.update_session_turn(req.sessionId, [*updated_ui, {"role": "assistant", "content": full_reply}])
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield sse_pack(item)
             yield sse_pack({"type": "done", "sessionId": req.sessionId})
 
         return StreamingResponse(
