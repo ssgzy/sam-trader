@@ -43,17 +43,44 @@ export function CommandPalette({
   }, [open]);
 
   const allItems = useMemo<PaletteItem[]>(() => {
-    const navItems: PaletteItem[] = ALL_NAV_ITEMS.map((item) => ({
-      id: `nav:${item.id}`,
-      group: "模块导航",
-      code: item.shortcut,
-      codeTone: "amber",
-      title: `${item.code} · ${item.label}`,
-      subtitle: item.description,
-      rightText: item.path,
-      keywords: `${item.code} ${item.shortcut} ${item.label} ${item.group} ${item.description} ${item.path}`.toLowerCase(),
-      to: item.path,
-    }));
+    const extraRoutes: PaletteItem[] = [
+      {
+        id: "nav:home",
+        group: "模块导航",
+        code: "HM",
+        codeTone: "amber",
+        title: "Project Home · 项目主页",
+        subtitle: "流动代码场与项目概览主页",
+        rightText: "/",
+        keywords: "home 主页 landing hm /",
+        to: "/",
+      },
+      {
+        id: "nav:console",
+        group: "模块导航",
+        code: "DK",
+        codeTone: "amber",
+        title: "Command Deck · 后台主控台",
+        subtitle: "双市场行情带、交互主图与自选列表",
+        rightText: "/console",
+        keywords: "console deck 后台 主控台 dk /console",
+        to: "/console",
+      },
+    ];
+    const navItems: PaletteItem[] = [
+      ...extraRoutes,
+      ...ALL_NAV_ITEMS.map((item) => ({
+        id: `nav:${item.id}`,
+        group: "模块导航" as const,
+        code: item.shortcut,
+        codeTone: "amber" as const,
+        title: `${item.code} · ${item.label}`,
+        subtitle: item.description,
+        rightText: item.path,
+        keywords: `${item.code} ${item.shortcut} ${item.label} ${item.group} ${item.description} ${item.path}`.toLowerCase(),
+        to: item.path,
+      })),
+    ];
 
     const equityItems: PaletteItem[] = (eqRes.data?.data?.items || []).map((eq) => ({
       id: `eq:${eq.symbol}`,

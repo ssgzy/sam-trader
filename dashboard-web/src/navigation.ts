@@ -18,24 +18,6 @@ export const NAV_GROUPS: NavGroup[] = [
     label: "WORKSPACE",
     items: [
       {
-        id: "home",
-        path: "/",
-        code: "00",
-        shortcut: "HM",
-        label: "Project Home",
-        description: "项目介绍主页：流动 ASCII 代码场、实景情报流预览与四大引擎概览",
-        badge: { text: "HOME", tone: "live" },
-      },
-      {
-        id: "console",
-        path: "/console",
-        code: "C0",
-        shortcut: "DK",
-        label: "Command Deck",
-        description: "全屏后台主控台：双市场行情带、TradingView 主图、自选轨与模块目录",
-        badge: { text: "DECK", tone: "live" },
-      },
-      {
         id: "overview",
         path: "/overview",
         code: "01",

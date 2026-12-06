@@ -29,7 +29,7 @@ export function Layout({
   }, [location.pathname]);
 
   const currentNav =
-    ALL_NAV_ITEMS.find((item) => location.pathname === item.path) || ALL_NAV_ITEMS[1];
+    ALL_NAV_ITEMS.find((item) => location.pathname === item.path) || ALL_NAV_ITEMS[0];
 
   const piOnline = Boolean(sys.data && sys.data.node.status === "online");
   const smHealthy = smHealth.data?.data?.overall === "healthy" && !smHealth.data.stale;
