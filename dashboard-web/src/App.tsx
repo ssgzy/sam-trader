@@ -7,6 +7,7 @@ import { LandingPage } from "./pages/LandingPage";
 import { HomePage } from "./pages/HomePage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { TimetablePage } from "./pages/TimetablePage";
+import { TradeAgentPage } from "./pages/TradeAgentPage";
 import { MarketScanPage } from "./pages/MarketScanPage";
 import { WhaleWatchPage } from "./pages/WhaleWatchPage";
 import { TapePoolPage } from "./pages/TapePoolPage";
@@ -72,6 +73,7 @@ function AppRoutes() {
         />
         <Route path="/overview" element={wrapWorkspace(<OverviewPage />)} />
         <Route path="/timetable" element={wrapWorkspace(<TimetablePage />)} />
+        <Route path="/agent" element={wrapWorkspace(<TradeAgentPage />)} />
         <Route path="/market-scan" element={wrapWorkspace(<MarketScanPage />)} />
         <Route path="/whales" element={wrapWorkspace(<WhaleWatchPage />)} />
         <Route path="/tape-pool" element={wrapWorkspace(<TapePoolPage />)} />

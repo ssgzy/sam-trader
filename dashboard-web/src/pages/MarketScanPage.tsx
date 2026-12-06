@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import type { EChartsOption } from "echarts";
 import { RefreshCw } from "lucide-react";
 import { useApi } from "../lib/api";
@@ -149,9 +149,17 @@ export function MarketScanPage() {
         title="Dual-Market Opportunity Radar · 加密 & 美股自选"
         description="加密 8 币实时接入 Smart Money CoinGlass 衍生品与六维评分；美股 26 核心标的（含 Anthropic ANT 与 SK 海力士 SKHY）提供趋势、RSI14、量比、相对 SPY 强弱与 BTC 30D 相关性分析。"
         actions={
-          <button className="button" onClick={() => { opp.refresh(); eqRes.refresh(); }}>
-            <RefreshCw size={12} /> 刷新双市场
-          </button>
+          <>
+            <Link
+              className="button primary"
+              to={`/agent?symbol=${encodeURIComponent(marketTab === "us" ? (activeEquity?.symbol || "NVDA") : (activeCoin?.symbol || "BTC"))}`}
+            >
+              AI 开仓把关 ({marketTab === "us" ? (activeEquity?.symbol || "NVDA") : (activeCoin?.symbol || "BTC")}) →
+            </Link>
+            <button className="button" onClick={() => { opp.refresh(); eqRes.refresh(); }}>
+              <RefreshCw size={12} /> 刷新双市场
+            </button>
+          </>
         }
       />
 

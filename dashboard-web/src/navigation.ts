@@ -35,6 +35,15 @@ export const NAV_GROUPS: NavGroup[] = [
         description: "可缩放滚动历史/未来多泳道时域与双标的同轴价格叠加",
         badge: { text: "LIVE", tone: "live" },
       },
+      {
+        id: "agent",
+        path: "/agent",
+        code: "AG",
+        shortcut: "AG",
+        label: "AI 开仓把关",
+        description: "DeepSeek 多维因子风控裁决、买卖点测算与 100x 全仓防爆仓把关",
+        badge: { text: "AI", tone: "live" },
+      },
     ],
   },
   {

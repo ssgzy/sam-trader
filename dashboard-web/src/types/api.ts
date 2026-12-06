@@ -640,3 +640,129 @@ export interface SmartMoneyOverviewData {
   };
   timeline: IntelEvent[];
 }
+
+export interface AgentEnvelope<T> {
+  schemaVersion: "agent.v1";
+  generatedAt: string;
+  actionable: false;
+  safety: SafetyEnvelope;
+  data: T;
+}
+
+export interface AgentStatusData {
+  deepseekConfigured: boolean;
+  deepseekBaseUrl: string;
+  supportedModels: Array<"deepseek-reasoner" | "deepseek-chat">;
+  defaultModel: "deepseek-reasoner" | "deepseek-chat";
+  historyCount: number;
+}
+
+export interface AgentQuantGate {
+  asOf: string;
+  symbol: string;
+  marketType: "crypto" | "us_equity";
+  dataSource: string;
+  mode: "new_trade" | "position_rescue";
+  requestedSide: "long" | "short" | "auto";
+  evaluatedSide: "long" | "short";
+  price: number;
+  change24hPct: number | null;
+  alignmentScore: number;
+  verdict: string;
+  verdictLabel: string;
+  verdictTone: "good" | "warn" | "bad";
+  canMarketEnter: boolean;
+  vetoReasons: string[];
+  levels: {
+    currentPrice: number;
+    recommendedEntry: number;
+    limitEntryZone: [number, number];
+    hardStopLoss: number;
+    stopDistancePct: number;
+    tp1: number;
+    tp2: number;
+    rrAtMarket: number;
+    rrAtLimit: number;
+    activeRr: number;
+    s1: number;
+    s2: number;
+    r1: number;
+    r2: number;
+  };
+  sizing100xCross: {
+    capitalUsd: number;
+    maxRiskBudgetPct: number;
+    safeSliderPct: number;
+    safeEffectiveLeverage: number;
+    safeNotionalUsd: number;
+    safeStopAccountLossPct: number;
+    safeStopAccountLossUsd: number;
+    safeCrossLiqPrice: number;
+    habitSliderPct: number;
+    habitNotionalUsd: number;
+    habitStopAccountLossPct: number;
+    habitStopAccountLossUsd: number;
+    habitCrossLiqPrice: number;
+  };
+  positionRescue: {
+    side: "long" | "short";
+    entryPrice: number;
+    slider100xPct: number;
+    effectiveLeverage: number;
+    priceMovePct: number;
+    accountPnlPct: number;
+    accountPnlUsd: number;
+    crossLiqPrice: number;
+    distanceToLiqPct: number;
+  } | null;
+  technicals: {
+    atr1h: number;
+    atr1hPct: number;
+    atr4h: number;
+    ema20_1h: number;
+    sma50_1h: number;
+    ema20_4h: number;
+    sma20_1d: number;
+    sma50_1d: number;
+    rsi15m: number | null;
+    rsi1h: number | null;
+    rsi4h: number | null;
+    rsi1d: number | null;
+    techBias: "bullish" | "bearish" | "mixed";
+  };
+  factors: Array<{
+    key: string;
+    label: string;
+    status: "green" | "amber" | "red";
+    detail: string;
+  }>;
+}
+
+export interface AgentHistoryItem {
+  sessionId: string;
+  createdAt: string;
+  symbol: string;
+  marketType: string;
+  mode: string;
+  evaluatedSide: string;
+  verdict: string;
+  verdictLabel: string;
+  verdictTone: "good" | "warn" | "bad";
+  price: number;
+  recommendedEntry: number;
+  hardStopLoss: number;
+  tp1: number;
+  tp2: number;
+  safeSliderPct: number;
+  alignmentScore: number;
+  model: string;
+}
+
+export interface AgentSessionDetail {
+  sessionId: string;
+  createdAt: string;
+  model: "deepseek-reasoner" | "deepseek-chat";
+  quant: AgentQuantGate;
+  messages: Array<{ role: "user" | "assistant"; content: string }>;
+  reasoningText: string;
+}

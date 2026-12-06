@@ -1,0 +1,69 @@
+name: sam-agent
+
+services:
+  sam-agent-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sam-agent-api:1.0.0
+    container_name: sam-agent-api
+    restart: unless-stopped
+    user: "1000:1000"
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    pids_limit: 64
+    mem_limit: 192m
+    cpus: 0.50
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      SAM_AGENT_RUNTIME_DIR: /runtime
+      SAM_AGENT_DATA_DIR: /data
+      SAM_AGENT_SECRET_FILE: /secrets/deepseek.env
+    volumes:
+      - type: bind
+        source: /run/user/1000/sam-smartmoney
+        target: /runtime
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/sam-trader/market-intel/data
+        target: /data
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/sam-trader/secrets/agent
+        target: /secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      agent_egress:
+        gw_priority: 1
+      dashboard_internal: {}
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8005/healthz', timeout=2).read()"]
+      interval: 20s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+networks:
+  agent_egress:
+    driver: bridge
+  dashboard_internal:
+    external: true
+    name: sam-dashboard_dashboard_internal

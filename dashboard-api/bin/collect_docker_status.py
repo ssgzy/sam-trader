@@ -16,6 +16,7 @@ CONTAINERS = (
     "sam-freqtrade-read-proxy",
     "sam-research-api",
     "sam-smartmoney-api",
+    "sam-agent-api",
 )
 OUTPUT = Path("/srv/sam-trader/dashboard-api/runtime/docker-status.json")
 INSPECT_FORMAT = "{{json .State}}\t{{json .Config.Image}}"
