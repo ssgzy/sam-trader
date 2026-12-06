@@ -22,6 +22,8 @@ import type {
   AgentQuantGate,
   AgentSessionDetail,
   AgentStatusData,
+  MyRiskData,
+  SmartMoneyEnvelope,
 } from "../types/api";
 
 const QUICK_SYMBOLS = ["BTC", "ETH", "SOL", "HYPE", "DOGE", "NVDA", "SPY", "ANT", "SKHY"] as const;
@@ -118,20 +120,25 @@ function CopyablePrice({ value, tone = "" }: { value: number; tone?: string }) {
 
 export function TradeAgentPage() {
   const [searchParams] = useSearchParams();
-  const [mode, setMode] = useState<"new_trade" | "position_rescue">("new_trade");
+  const [mode, setMode] = useState<"new_trade" | "position_rescue">(() =>
+    searchParams.get("mode") === "position_rescue" ? "position_rescue" : "new_trade"
+  );
   const [symbol, setSymbol] = useState<string>(() => (searchParams.get("symbol") || "BTC").toUpperCase());
   const [side, setSide] = useState<"long" | "short" | "auto">(() => {
     const s = searchParams.get("side");
     return s === "long" || s === "short" ? s : "long";
   });
   const [capitalUsd, setCapitalUsd] = useState<string>(() => window.localStorage.getItem("sam-agent-cap") || "1000");
+  const [capAutoSynced, setCapAutoSynced] = useState<boolean>(false);
   const [maxRiskPct, setMaxRiskPct] = useState<number>(() => Number(window.localStorage.getItem("sam-agent-risk") || "2.0"));
-  const [model, setModel] = useState<"deepseek-reasoner" | "deepseek-chat">("deepseek-reasoner");
+  const [model, setModel] = useState<"deepseek-v4-pro" | "deepseek-flash">("deepseek-v4-pro");
 
   // Position rescue inputs
-  const [posEntryPrice, setPosEntryPrice] = useState<string>("");
-  const [posSide, setPosSide] = useState<"long" | "short">("long");
-  const [posSliderPct, setPosSliderPct] = useState<string>("5");
+  const [posEntryPrice, setPosEntryPrice] = useState<string>(() => searchParams.get("entry") || "");
+  const [posSide, setPosSide] = useState<"long" | "short">(() =>
+    searchParams.get("posSide") === "short" ? "short" : "long"
+  );
+  const [posSliderPct, setPosSliderPct] = useState<string>(() => searchParams.get("slider") || "5");
 
   const [question, setQuestion] = useState<string>("");
   const [followupInput, setFollowupInput] = useState<string>("");
@@ -147,14 +154,33 @@ export function TradeAgentPage() {
 
   const statusRes = useApi<AgentEnvelope<AgentStatusData>>("/api/agent/status", 30000);
   const historyRes = useApi<AgentEnvelope<{ items: AgentHistoryItem[] }>>("/api/agent/history", 60000);
+  const myriskRes = useApi<SmartMoneyEnvelope<MyRiskData>>("/api/smart-money/myrisk", 30000);
+  const okxData = myriskRes.data?.data;
 
   const abortRef = useRef<AbortController | null>(null);
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const qSym = searchParams.get("symbol");
+    const qMode = searchParams.get("mode");
+    const qEntry = searchParams.get("entry");
+    const qSlider = searchParams.get("slider");
+    const qPosSide = searchParams.get("posSide");
     if (qSym) setSymbol(qSym.toUpperCase());
+    if (qMode === "position_rescue") setMode("position_rescue");
+    if (qEntry) setPosEntryPrice(qEntry);
+    if (qSlider) setPosSliderPct(qSlider);
+    if (qPosSide === "long" || qPosSide === "short") setPosSide(qPosSide);
   }, [searchParams]);
+
+  // Auto-sync live OKX total equity on load so sizing reflects real balance
+  useEffect(() => {
+    const eq = okxData?.account?.totalEquityUsd;
+    if (!capAutoSynced && eq && eq >= 50) {
+      setCapitalUsd(String(Math.round(eq * 100) / 100));
+      setCapAutoSynced(true);
+    }
+  }, [okxData, capAutoSynced]);
 
   useEffect(() => {
     if (Number(capitalUsd) >= 50) window.localStorage.setItem("sam-agent-cap", capitalUsd);
@@ -340,18 +366,52 @@ export function TradeAgentPage() {
       <PageIntro
         kicker="WORKSPACE / AI TRADE GATE & ANTI-LIQUIDATION AGENT"
         title="AI 开仓把关 & 100x 全仓防爆仓裁决台"
-        description="先由 Python 实时拉取多周期 K 线与全站链上/衍生品/宏观快照完成硬风控一票否决和 100x 全仓安全滑块测算，再由 DeepSeek-R1/V3 进行魔鬼代言人式交叉推演，杜绝半山腰追单与浮亏死撑。"
+        description="先由 Python 实时拉取多周期 K 线与全站链上/衍生品/宏观快照完成硬风控一票否决和 100x 全仓安全滑块测算，再由 DeepSeek V4 Pro / Flash 进行魔鬼代言人式交叉推演，杜绝半山腰追单与浮亏死撑。"
         actions={
-          <StatusChip
-            text={deepseekConnected ? "DEEPSEEK API CONNECTED" : "PYTHON 定量引擎在线 · 待填 DEEPSEEK KEY"}
-            tone={deepseekConnected ? "good" : "warn"}
-          />
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {okxData?.available && okxData.account ? (
+              <StatusChip
+                text={`OKX 实盘只读: $${okxData.account.totalEquityUsd.toFixed(2)} (${okxData.positions.length} 持仓)`}
+                tone="info"
+              />
+            ) : null}
+            <StatusChip
+              text={deepseekConnected ? "DEEPSEEK V4 CONNECTED" : "PYTHON 定量引擎在线 · 待填 DEEPSEEK KEY"}
+              tone={deepseekConnected ? "good" : "warn"}
+            />
+          </div>
         }
       />
 
       {/* Top Control Form */}
       <Panel className="agent-form-panel">
         <form onSubmit={handleAnalyze} className="agent-form">
+          {mode === "position_rescue" && okxData?.available ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", padding: "6px 10px", border: "1px solid var(--line)", borderRadius: 6, background: "var(--surface-3)" }}>
+              <span className="eyebrow">OKX 实时持仓一键带入：</span>
+              {okxData.positions.length === 0 ? (
+                <span className="mono positive" style={{ fontSize: 12 }}>当前 OKX 空仓（0 笔合约持仓）</span>
+              ) : (
+                okxData.positions.map((p) => (
+                  <button
+                    key={p.instId + p.side}
+                    type="button"
+                    className="button"
+                    style={{ minHeight: 26, padding: "0 9px", fontSize: 11.5 }}
+                    onClick={() => {
+                      setSymbol(p.symbol);
+                      setPosSide(p.side);
+                      setPosEntryPrice(String(p.entryPrice));
+                      setPosSliderPct(String(p.equivSlider100xPct));
+                    }}
+                  >
+                    {p.symbol} {p.side.toUpperCase()} · 开仓 ${p.entryPrice} · 等效滑块 {p.equivSlider100xPct}%
+                  </button>
+                ))
+              )}
+            </div>
+          ) : null}
+
           <div className="agent-form__row">
             {/* Mode Switch */}
             <div className="agent-field">
@@ -401,17 +461,43 @@ export function TradeAgentPage() {
 
             {/* Model Switch */}
             <div className="agent-field">
-              <span className="eyebrow">推理模型</span>
+              <span className="eyebrow">推理模型（最新 V4 双档）</span>
               <select
                 className="select-field"
                 value={model}
-                onChange={(e) => setModel(e.target.value as "deepseek-reasoner" | "deepseek-chat")}
+                onChange={(e) => setModel(e.target.value as "deepseek-v4-pro" | "deepseek-flash")}
               >
-                <option value="deepseek-reasoner">DeepSeek-R1（深度推理把关 · 推荐）</option>
-                <option value="deepseek-chat">DeepSeek-V3（秒级快速问答）</option>
+                <option value="deepseek-v4-pro">DeepSeek-V4-Pro（旗舰深度把关 · 默认）</option>
+                <option value="deepseek-flash">DeepSeek-V4.1-Flash（极速响应）</option>
               </select>
             </div>
           </div>
+
+          {mode === "position_rescue" && okxData?.available ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", padding: "6px 10px", border: "1px solid var(--line)", borderRadius: 6, background: "var(--surface-3)" }}>
+              <span className="eyebrow">OKX 实时持仓一键带入：</span>
+              {okxData.positions.length === 0 ? (
+                <span className="mono positive" style={{ fontSize: 12 }}>当前 OKX 空仓（0 笔合约持仓）</span>
+              ) : (
+                okxData.positions.map((p) => (
+                  <button
+                    key={p.instId + p.side}
+                    type="button"
+                    className="button"
+                    style={{ minHeight: 26, padding: "0 9px", fontSize: 11.5 }}
+                    onClick={() => {
+                      setSymbol(p.symbol);
+                      setPosSide(p.side);
+                      setPosEntryPrice(String(p.entryPrice));
+                      setPosSliderPct(String(p.equivSlider100xPct));
+                    }}
+                  >
+                    {p.symbol} {p.side.toUpperCase()} · 开仓 ${p.entryPrice} · 等效滑块 {p.equivSlider100xPct}%
+                  </button>
+                ))
+              )}
+            </div>
+          ) : null}
 
           <div className="agent-form__row">
             {mode === "new_trade" ? (
@@ -489,10 +575,22 @@ export function TradeAgentPage() {
             )}
 
             <div className="agent-field">
-              <span className="eyebrow">全仓总资金 (USDT)</span>
+              <span className="eyebrow">
+                全仓总资金 (USDT)
+                {okxData?.account?.totalEquityUsd ? (
+                  <button
+                    type="button"
+                    style={{ marginLeft: 6, border: 0, background: "none", color: "var(--blue)", cursor: "pointer", padding: 0, fontSize: 10.5 }}
+                    onClick={() => setCapitalUsd(String(okxData.account!.totalEquityUsd))}
+                    title="同步你的 OKX 实时账户权益"
+                  >
+                    [同步OKX]
+                  </button>
+                ) : null}
+              </span>
               <input
                 type="number"
-                step="50"
+                step="10"
                 className="input-field mono"
                 style={{ width: 126, minWidth: 110 }}
                 value={capitalUsd}
@@ -804,7 +902,7 @@ export function TradeAgentPage() {
                     onClick={() => setShowReasoning((v) => !v)}
                   >
                     {showReasoning ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                    <span>DeepSeek-R1 深度思考链（Chain of Thought）</span>
+                    <span>DeepSeek V4 深度思考链（Chain of Thought）</span>
                   </button>
                   {showReasoning ? <pre className="agent-reasoning__text">{reasoningText}</pre> : null}
                 </div>

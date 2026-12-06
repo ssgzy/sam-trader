@@ -361,6 +361,7 @@ def build_quant_context_and_gate(
     traders_snap = read_snapshot(runtime_dir, "traders.json")
     intel_snap = read_snapshot(runtime_dir, "intel.json")
     tt_snap = read_snapshot(runtime_dir, "timetable.json")
+    myrisk_snap = read_snapshot(runtime_dir, "myrisk.json")
 
     eq_items = {str(i.get("symbol", "")).upper(): i for i in (eq_snap.get("items") or [])}
     is_us_equity = sym in eq_items
@@ -866,6 +867,14 @@ def build_quant_context_and_gate(
 
     # Determine Verdict & Active Entry/Stop Plan
     veto_reasons: list[str] = []
+    okx_summary = myrisk_snap.get("summary") if isinstance(myrisk_snap, dict) else None
+    if mode == "new_trade" and isinstance(okx_summary, dict):
+        cur_eff_lev = safe_float(okx_summary.get("effectiveAccountLeverage"), 0.0) or 0.0
+        naked_cnt = int(okx_summary.get("nakedWithoutStopCount") or 0)
+        if naked_cnt > 0:
+            veto_reasons.append(f"你的 OKX 实盘当前有 {naked_cnt} 笔持仓未挂止损委托单（裸奔状态），必须先为现有持仓补挂止损才能评估新单！")
+        if cur_eff_lev >= 3.0:
+            veto_reasons.append(f"你的 OKX 实盘当前全仓杠杆已达 {cur_eff_lev}x（已触及 3.0x 总敞口上限），严禁继续叠加新仓位！")
     if imminent_landmine:
         veto_reasons.append(f"距离高危事件「{imminent_landmine.get('title')}」仅 {imminent_landmine.get('hoursAway')} 小时（<4h 禁开新仓红线）")
     if alignment_score < 42:
@@ -1058,5 +1067,7 @@ def build_quant_context_and_gate(
                 for i in recent_intel[:4]
             ],
             "upcomingCatalysts": upcoming_catalysts[:4],
+            "okxLiveAccount": myrisk_snap.get("account") if isinstance(myrisk_snap, dict) else None,
+            "okxLivePositions": (myrisk_snap.get("positions") or [])[:6] if isinstance(myrisk_snap, dict) else [],
         },
     }

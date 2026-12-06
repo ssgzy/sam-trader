@@ -53,6 +53,8 @@ def test_agent_endpoints_and_hard_veto(tmp_path: Path):
     assert st.status_code == 200
     assert st.json()["safety"]["orderEndpointsExposed"] is False
     assert st.json()["data"]["deepseekConfigured"] is False
+    assert st.json()["data"]["supportedModels"] == ["deepseek-v4-pro", "deepseek-flash"]
+    assert st.json()["data"]["defaultModel"] == "deepseek-v4-pro"
 
     # PUT/DELETE must be rejected 405
     assert client.delete("/api/agent/history").status_code == 405

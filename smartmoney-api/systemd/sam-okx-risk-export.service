@@ -1,0 +1,19 @@
+[Unit]
+Description=Export read-only OKX personal risk & position snapshot to tmpfs
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/sam-trader/smartmoney-api
+ExecStart=/usr/bin/python3 -I /srv/sam-trader/smartmoney-api/bin/export_okx_myrisk.py
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/run/user/1000
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+TimeoutStartSec=20s
+
+[Install]
+WantedBy=default.target

@@ -652,8 +652,8 @@ export interface AgentEnvelope<T> {
 export interface AgentStatusData {
   deepseekConfigured: boolean;
   deepseekBaseUrl: string;
-  supportedModels: Array<"deepseek-reasoner" | "deepseek-chat">;
-  defaultModel: "deepseek-reasoner" | "deepseek-chat";
+  supportedModels: Array<"deepseek-v4-pro" | "deepseek-flash">;
+  defaultModel: "deepseek-v4-pro" | "deepseek-flash";
   historyCount: number;
 }
 
@@ -761,8 +761,62 @@ export interface AgentHistoryItem {
 export interface AgentSessionDetail {
   sessionId: string;
   createdAt: string;
-  model: "deepseek-reasoner" | "deepseek-chat";
+  model: "deepseek-v4-pro" | "deepseek-flash";
   quant: AgentQuantGate;
   messages: Array<{ role: "user" | "assistant"; content: string }>;
   reasoningText: string;
+}
+
+export interface MyRiskPosition {
+  instId: string;
+  symbol: string;
+  side: "long" | "short";
+  marginMode: string;
+  leverage: number;
+  qty: number;
+  notionalUsd: number;
+  marginUsd: number;
+  equivSlider100xPct: number;
+  entryPrice: number;
+  markPrice: number;
+  liqPrice: number | null;
+  distToLiqPct: number | null;
+  unrealizedPnlUsd: number;
+  accountPnlPct: number;
+  hasStopLossOrder: boolean;
+  stopLossPrices: number[];
+  takeProfitPrices: number[];
+}
+
+export interface MyRiskData {
+  available: boolean;
+  configured: boolean;
+  error: string | null;
+  account: {
+    uidMasked: string;
+    permission: string;
+    readOnlyVerified: boolean;
+    posMode: string;
+    totalEquityUsd: number;
+    usdtAvail: number;
+    fundingUsdt: number;
+    unrealizedPnlUsd: number;
+    marginRatioPct: number | null;
+    assets: Array<{
+      ccy: string;
+      equity: number;
+      equityUsd: number;
+      availBal: number;
+      frozenBal: number;
+    }>;
+  } | null;
+  summary: {
+    openPositionCount: number;
+    totalNotionalUsd: number;
+    effectiveAccountLeverage: number;
+    nakedWithoutStopCount: number;
+    dangerLiqCount: number;
+    riskState: "danger" | "caution" | "flat_safe";
+  } | null;
+  positions: MyRiskPosition[];
 }

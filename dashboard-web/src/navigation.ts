@@ -151,8 +151,8 @@ export const NAV_GROUPS: NavGroup[] = [
         code: "12",
         shortcut: "RK",
         label: "Risk Center",
-        description: "个人实盘仓位与强平距离监控（Phase 5 最后开发，当前零实盘权限）",
-        badge: { text: "P5", tone: "planned" },
+        description: "OKX 实盘只读账户与仓位雷达、强平距离预警、未挂止损裸奔检测与系统安全边界",
+        badge: { text: "LIVE", tone: "live" },
       },
       {
         id: "system",

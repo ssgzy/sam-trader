@@ -44,13 +44,13 @@ class AnalyzeRequest(BaseModel):
     positionSide: Literal["long", "short"] = "long"
     positionSliderPct: float = Field(default=5.0, ge=0.2, le=100.0)
     question: str = Field(default="", max_length=1200)
-    model: Literal["deepseek-reasoner", "deepseek-chat"] = "deepseek-reasoner"
+    model: Literal["deepseek-v4-pro", "deepseek-flash"] = "deepseek-v4-pro"
 
 
 class ChatFollowupRequest(BaseModel):
     sessionId: str = Field(..., min_length=8, max_length=64)
     message: str = Field(..., min_length=1, max_length=1500)
-    model: Literal["deepseek-reasoner", "deepseek-chat"] = "deepseek-reasoner"
+    model: Literal["deepseek-v4-pro", "deepseek-flash"] = "deepseek-v4-pro"
 
 
 def sse_pack(payload: dict[str, Any]) -> str:
@@ -141,7 +141,7 @@ def create_app(
                 "deepseekConfigured": bool(key),
                 "deepseekBaseUrl": base_url,
                 "supportedModels": list(ALLOWED_MODELS),
-                "defaultModel": "deepseek-reasoner",
+                "defaultModel": "deepseek-v4-pro",
                 "historyCount": store.count(),
             },
         }

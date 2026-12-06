@@ -198,6 +198,18 @@ def create_app(runtime_dir: Path | None = None, max_stale_seconds: int | None = 
         raw = load_snapshot("dryrun_portfolio.json")
         return wrap(raw, raw["data"])
 
+    @application.get("/api/smart-money/myrisk")
+    def get_myrisk() -> dict[str, Any]:
+        base = application.state.runtime_dir.resolve()
+        candidate = (base / "myrisk.json").resolve()
+        if not candidate.is_file():
+            return wrap(
+                {"meta": {"generatedAt": iso_now(), "generatedTs": time.time(), "asOf": None}},
+                {"available": False, "configured": False, "error": "OKX 快照尚未生成", "account": None, "positions": [], "summary": None},
+            )
+        raw = load_snapshot("myrisk.json")
+        return wrap(raw, raw["data"])
+
     @application.get("/api/smart-money/equities")
     def get_equities(
         group: str | None = Query(default=None, max_length=32),

@@ -11,7 +11,7 @@ import httpx
 
 
 DEEPSEEK_DEFAULT_BASE_URL = "https://api.deepseek.com"
-ALLOWED_MODELS = ("deepseek-reasoner", "deepseek-chat")
+ALLOWED_MODELS = ("deepseek-v4-pro", "deepseek-flash")
 
 
 def load_deepseek_config(secret_file: Path) -> tuple[str | None, str]:
@@ -117,13 +117,13 @@ async def stream_deepseek_completion(
     quant_for_fallback: dict[str, Any] | None = None,
 ) -> AsyncIterator[dict[str, str]]:
     """Yield {'type': 'reasoning'|'content'|'error', 'delta': '...'} events."""
-    chosen_model = model if model in ALLOWED_MODELS else "deepseek-reasoner"
+    chosen_model = model if model in ALLOWED_MODELS else "deepseek-v4-pro"
 
     if not api_key:
         fallback_text = (
             build_offline_fallback_markdown(quant_for_fallback)
             if quant_for_fallback
-            else "尚未配置 `DEEPSEEK_API_KEY`。请在宿主机写入 `/srv/sam-trader/secrets/deepseek.env` 后重试（无需重启容器，保存即生效）。"
+            else "尚未配置 `DEEPSEEK_API_KEY`。请在宿主机写入 `/srv/sam-trader/secrets/agent/deepseek.env` 后重试（无需重启容器，保存即生效）。"
         )
         yield {"type": "content", "delta": fallback_text}
         return
@@ -133,8 +133,6 @@ async def stream_deepseek_completion(
         "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *messages],
         "stream": True,
     }
-    if chosen_model == "deepseek-chat":
-        payload["temperature"] = 0.2
 
     headers = {
         "Authorization": f"Bearer {api_key}",

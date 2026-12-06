@@ -1,0 +1,12 @@
+[Unit]
+Description=Run read-only OKX position & risk exporter every 30 seconds
+
+[Timer]
+OnBootSec=12s
+OnActiveSec=3s
+OnUnitInactiveSec=30s
+AccuracySec=3s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
