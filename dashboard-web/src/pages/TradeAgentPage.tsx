@@ -158,7 +158,10 @@ export function TradeAgentPage() {
   const okxData = myriskRes.data?.data;
 
   const abortRef = useRef<AbortController | null>(null);
-  const chatBottomRef = useRef<HTMLDivElement | null>(null);
+  const chatBodyRef = useRef<HTMLDivElement | null>(null);
+  const reasoningPreRef = useRef<HTMLPreElement | null>(null);
+  const chatPinnedRef = useRef<boolean>(true);
+  const reasoningPinnedRef = useRef<boolean>(true);
 
   useEffect(() => {
     const qSym = searchParams.get("symbol");
@@ -190,68 +193,112 @@ export function TradeAgentPage() {
     window.localStorage.setItem("sam-agent-risk", String(maxRiskPct));
   }, [maxRiskPct]);
 
+  // Scroll ONLY the inner reasoning <pre> (never window!) when user hasn't scrolled up inside it
   useEffect(() => {
-    chatBottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages, reasoningText]);
+    const el = reasoningPreRef.current;
+    if (el && reasoningPinnedRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [reasoningText]);
+
+  // Scroll ONLY the inner chat body (never window!) when user hasn't scrolled up inside it
+  useEffect(() => {
+    const el = chatBodyRef.current;
+    if (el && chatPinnedRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages]);
 
   const consumeSseStream = async (resp: Response, isFollowup: boolean) => {
     if (!resp.body) throw new Error("Empty response stream");
     const reader = resp.body.getReader();
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
+    let pendingReasoning = "";
+    let pendingContent = "";
+    let rafId = 0;
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split("\n\n");
-      buffer = parts.pop() || "";
-
-      for (const block of parts) {
-        const line = block.trim();
-        if (!line.startsWith("data:")) continue;
-        const jsonStr = line.slice(5).trim();
-        if (!jsonStr) continue;
-        let evt: Record<string, unknown>;
-        try {
-          evt = JSON.parse(jsonStr);
-        } catch {
-          continue;
-        }
-        const kind = evt.type;
-        if (kind === "quant") {
-          setSessionId(String(evt.sessionId));
-          setQuant(evt.quant as AgentQuantGate);
-          setReasoningText("");
-          setMessages([
-            { role: "user", content: String(evt.userMessage || "") },
-            { role: "assistant", content: "" },
-          ]);
-        } else if (kind === "reasoning") {
-          const piece = String(evt.delta || "");
-          if (!isFollowup) {
-            setReasoningText((prev) => prev + piece);
+    const flushPending = () => {
+      rafId = 0;
+      if (pendingReasoning) {
+        const rChunk = pendingReasoning;
+        pendingReasoning = "";
+        setReasoningText((prev) => prev + rChunk);
+      }
+      if (pendingContent) {
+        const cChunk = pendingContent;
+        pendingContent = "";
+        setMessages((prev) => {
+          if (!prev.length) return [{ role: "assistant", content: cChunk }];
+          const copy = [...prev];
+          const last = copy[copy.length - 1];
+          if (last.role === "assistant") {
+            copy[copy.length - 1] = { ...last, content: last.content + cChunk };
+          } else {
+            copy.push({ role: "assistant", content: cChunk });
           }
-        } else if (kind === "content") {
-          const piece = String(evt.delta || "");
-          setMessages((prev) => {
-            if (!prev.length) return [{ role: "assistant", content: piece }];
-            const copy = [...prev];
-            const last = copy[copy.length - 1];
-            if (last.role === "assistant") {
-              copy[copy.length - 1] = { ...last, content: last.content + piece };
-            } else {
-              copy.push({ role: "assistant", content: piece });
+          return copy;
+        });
+      }
+    };
+
+    const scheduleFlush = () => {
+      if (!rafId) {
+        rafId = requestAnimationFrame(flushPending);
+      }
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split("\n\n");
+        buffer = parts.pop() || "";
+
+        for (const block of parts) {
+          const line = block.trim();
+          if (!line.startsWith("data:")) continue;
+          const jsonStr = line.slice(5).trim();
+          if (!jsonStr) continue;
+          let evt: Record<string, unknown>;
+          try {
+            evt = JSON.parse(jsonStr);
+          } catch {
+            continue;
+          }
+          const kind = evt.type;
+          if (kind === "quant") {
+            chatPinnedRef.current = true;
+            reasoningPinnedRef.current = true;
+            setSessionId(String(evt.sessionId));
+            setQuant(evt.quant as AgentQuantGate);
+            setReasoningText("");
+            setMessages([
+              { role: "user", content: String(evt.userMessage || "") },
+              { role: "assistant", content: "" },
+            ]);
+          } else if (kind === "reasoning") {
+            if (!isFollowup) {
+              pendingReasoning += String(evt.delta || "");
+              scheduleFlush();
             }
-            return copy;
-          });
-        } else if (kind === "error") {
-          setErrorMsg(String(evt.delta || "请求异常"));
-        } else if (kind === "done") {
-          historyRes.refresh();
-          statusRes.refresh();
+          } else if (kind === "content") {
+            pendingContent += String(evt.delta || "");
+            scheduleFlush();
+          } else if (kind === "error") {
+            setErrorMsg(String(evt.delta || "请求异常"));
+          } else if (kind === "done") {
+            if (rafId) cancelAnimationFrame(rafId);
+            flushPending();
+            historyRes.refresh();
+            statusRes.refresh();
+          }
         }
       }
+    } finally {
+      if (rafId) cancelAnimationFrame(rafId);
+      flushPending();
     }
   };
 
@@ -311,6 +358,7 @@ export function TradeAgentPage() {
 
     setFollowupInput("");
     setErrorMsg(null);
+    chatPinnedRef.current = true;
     setMessages((prev) => [...prev, { role: "user", content: msg }, { role: "assistant", content: "" }]);
 
     const ctrl = new AbortController();
@@ -893,7 +941,14 @@ export function TradeAgentPage() {
               </div>
             ) : null}
 
-            <div className="agent-chat__body">
+            <div
+              ref={chatBodyRef}
+              className="agent-chat__body"
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                chatPinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+              }}
+            >
               {reasoningText ? (
                 <div className="agent-reasoning">
                   <button
@@ -904,7 +959,18 @@ export function TradeAgentPage() {
                     {showReasoning ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                     <span>DeepSeek V4 深度思考链（Chain of Thought）</span>
                   </button>
-                  {showReasoning ? <pre className="agent-reasoning__text">{reasoningText}</pre> : null}
+                  {showReasoning ? (
+                    <pre
+                      ref={reasoningPreRef}
+                      className="agent-reasoning__text"
+                      onScroll={(e) => {
+                        const el = e.currentTarget;
+                        reasoningPinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+                      }}
+                    >
+                      {reasoningText}
+                    </pre>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -935,7 +1001,6 @@ export function TradeAgentPage() {
                   </div>
                 ))
               )}
-              <div ref={chatBottomRef} />
             </div>
 
             <form className="agent-chat__foot" onSubmit={handleSendFollowup}>

@@ -1916,6 +1916,7 @@ footer.app-footer {
 .agent-chat__body {
   flex: 1;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 16px;
   display: flex;
   flex-direction: column;
@@ -1957,6 +1958,7 @@ footer.app-footer {
   word-break: break-word;
   max-height: 220px;
   overflow-y: auto;
+  overflow-anchor: none;
 }
 
 .agent-msg {
