@@ -16,10 +16,13 @@ def write_snap(root: Path, name: str, data: dict) -> None:
 
 def test_cross_100x_liq_math():
     # At 5% slider on 100x Cross (= 5x effective account leverage), ~19.4% drop wipes out Long
-    liq_5pct = compute_cross_100x_liq_price(100000.0, "long", 5.0)
+    liq_5pct = compute_cross_100x_liq_price(100000.0, "long", 5.0, 100.0)
     assert 80000.0 <= liq_5pct <= 81200.0
+    # At 5% slider on 50x Cross (= 2.5x effective account leverage), ~39.4% drop wipes out Long
+    liq_5pct_50x = compute_cross_100x_liq_price(100000.0, "long", 5.0, 50.0)
+    assert 60000.0 <= liq_5pct_50x <= 61200.0
     # At 1% slider on 100x Cross (= 1x effective account leverage), ~99.4% drop required
-    liq_1pct = compute_cross_100x_liq_price(100000.0, "long", 1.0)
+    liq_1pct = compute_cross_100x_liq_price(100000.0, "long", 1.0, 100.0)
     assert liq_1pct < 1000.0
 
 
@@ -73,7 +76,9 @@ def test_agent_endpoints_and_hard_veto(tmp_path: Path):
         events = [json.loads(ln[5:].strip()) for ln in resp.text.splitlines() if ln.startswith("data:")]
         quant_ev = next(e for e in events if e["type"] == "quant")
         assert quant_ev["quant"]["verdict"] == "NO_TRADE"
-        assert quant_ev["quant"]["sizing100xCross"]["safeSliderPct"] == 0.0
+        # Even when NO_TRADE, theoretical safeSliderPct must still be calculated (> 0) rather than zeroed!
+        assert quant_ev["quant"]["sizing100xCross"]["safeSliderPct"] > 0.0
+        assert quant_ev["quant"]["sizing100xCross"]["tradeAllowed"] is False
         assert any("FOMC" in r for r in quant_ev["quant"]["vetoReasons"])
 
     hist = client.get("/api/agent/history").json()["data"]["items"]

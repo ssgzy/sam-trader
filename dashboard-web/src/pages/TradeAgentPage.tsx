@@ -143,6 +143,7 @@ export function TradeAgentPage() {
     symbol,
     side,
     capitalUsd,
+    contractLeverage,
     capAutoSynced,
     maxRiskPct,
     model,
@@ -208,16 +209,18 @@ export function TradeAgentPage() {
     }
   }, [completedRevision]);
 
-  // Auto-sync live OKX total equity on load ONLY when snapshot is verified fresh
+  // Auto-sync live OKX total equity & matched symbol leverage on load ONLY when snapshot is verified fresh
   useEffect(() => {
     const eq = okxData?.account?.totalEquityUsd;
     if (!capAutoSynced && okxView.isFreshLive && eq && eq >= 50) {
+      const matched = (okxData?.positions || []).find((p) => p.symbol === symbol);
       updateAgentForm({
         capitalUsd: String(Math.round(eq * 100) / 100),
+        ...(matched && matched.leverage >= 1 ? { contractLeverage: Math.round(matched.leverage) } : {}),
         capAutoSynced: true,
       });
     }
-  }, [okxData, okxView.isFreshLive, capAutoSynced]);
+  }, [okxData, okxView.isFreshLive, capAutoSynced, symbol]);
 
   // Scroll ONLY the inner reasoning <pre> (never window!) when user hasn't scrolled up inside it
   useEffect(() => {
@@ -373,12 +376,16 @@ export function TradeAgentPage() {
                       updateAgentForm({
                         symbol: p.symbol,
                         posSide: p.side,
+                        contractLeverage: Math.round(p.leverage || 100),
                         posEntryPrice: String(p.entryPrice),
-                        posSliderPct: String(p.equivSlider100xPct),
+                        posSliderPct: String(
+                          Math.round(((p.marginUsd / Math.max(1, okxData?.account?.totalEquityUsd || Number(capitalUsd) || 1000)) * 100) * 100) / 100 ||
+                            p.equivSlider100xPct
+                        ),
                       })
                     }
                   >
-                    {p.symbol} {p.side.toUpperCase()} · 开仓 ${p.entryPrice} · 等效滑块 {p.equivSlider100xPct}%
+                    {p.symbol} {p.side.toUpperCase()} · {p.leverage}x · 开仓 ${p.entryPrice} · 全仓敞口 {p.equivSlider100xPct}x
                   </button>
                 ))
               )}
@@ -485,6 +492,22 @@ export function TradeAgentPage() {
             </div>
 
             <div className="agent-field">
+              <span className="eyebrow">合约杠杆倍数</span>
+              <select
+                className="select-field mono"
+                value={contractLeverage}
+                onChange={(e) => updateAgentForm({ contractLeverage: Number(e.target.value) })}
+              >
+                <option value={10}>10x 全仓</option>
+                <option value={20}>20x 全仓</option>
+                <option value={50}>50x 全仓</option>
+                <option value={75}>75x 全仓</option>
+                <option value={100}>100x 全仓（默认）</option>
+                <option value={125}>125x 全仓</option>
+              </select>
+            </div>
+
+            <div className="agent-field">
               <span className="eyebrow">单笔最大亏损红线</span>
               <select
                 className="select-field mono"
@@ -560,7 +583,61 @@ export function TradeAgentPage() {
                     多周期趋势、盈亏比（{quant.levels.activeRr}）与外部雷区检查通过，但开仓瞬间必须同步勾选交易所硬止损触发价。
                   </p>
                 )}
+
+                {quant.accountWarnings && quant.accountWarnings.length > 0 ? (
+                  <div
+                    style={{
+                      marginTop: 10,
+                      padding: "8px 10px",
+                      borderRadius: 6,
+                      border: "1px solid var(--line)",
+                      background: "var(--surface-2)",
+                      fontSize: 12,
+                      lineHeight: 1.55,
+                    }}
+                  >
+                    {quant.accountWarnings.map((w, idx) => (
+                      <div key={idx}>{w}</div>
+                    ))}
+                  </div>
+                ) : null}
               </div>
+
+              {/* 1.5 Live OKX Position Card (whenever user currently holds this symbol on OKX) */}
+              {quant.matchedOkxPosition ? (
+                <Panel
+                  kicker="OKX LIVE POSITION · 你的实盘当前持仓与杠杆透视"
+                  title={`${quant.matchedOkxPosition.instId} · ${quant.matchedOkxPosition.side.toUpperCase()} · 合约设置 ${quant.matchedOkxPosition.leverage}x (${quant.matchedOkxPosition.marginMode.toUpperCase()})`}
+                  edge="info"
+                >
+                  <div className="grid-equal">
+                    <div className="kv-row">
+                      <span>占用保证金 / 折合本金敞口</span>
+                      <strong className="mono">
+                        ${quant.matchedOkxPosition.marginUsd.toFixed(2)}（名义 {formatUsd(quant.matchedOkxPosition.notionalUsd)} = {quant.matchedOkxPosition.equivSlider100xPct}x 本金）
+                      </strong>
+                    </div>
+                    <div className="kv-row">
+                      <span>开仓均价 / 实时浮盈亏</span>
+                      <strong className={`mono ${quant.matchedOkxPosition.unrealizedPnlUsd >= 0 ? "positive" : "negative"}`}>
+                        {formatPrice(quant.matchedOkxPosition.entryPrice)} · {formatSignedUsd(quant.matchedOkxPosition.unrealizedPnlUsd)} ({formatPct(quant.matchedOkxPosition.accountPnlPct)})
+                      </strong>
+                    </div>
+                    <div className="kv-row">
+                      <span>实盘已挂止损 / 止盈</span>
+                      <strong className={`mono ${quant.matchedOkxPosition.hasStopLossOrder ? "positive" : "negative"}`}>
+                        SL {quant.matchedOkxPosition.stopLossPrices.map((p) => formatPrice(p)).join("/") || "未挂"} · TP {quant.matchedOkxPosition.takeProfitPrices.map((p) => formatPrice(p)).join("/") || "未挂"}
+                      </strong>
+                    </div>
+                    <div className="kv-row">
+                      <span>全仓强平价 / 强平距离</span>
+                      <strong className="mono warning-text">
+                        {quant.matchedOkxPosition.liqPrice ? `${formatPrice(quant.matchedOkxPosition.liqPrice)} (距 ${quant.matchedOkxPosition.distToLiqPct}%)` : "—"}
+                      </strong>
+                    </div>
+                  </div>
+                </Panel>
+              ) : null}
 
               {/* 2. Position Rescue Live Status (if in rescue mode) */}
               {quant.positionRescue ? (
@@ -586,19 +663,23 @@ export function TradeAgentPage() {
                 </Panel>
               ) : null}
 
-              {/* 3. 100x Cross-Margin Anti-Liquidation Slider Comparison */}
+              {/* 3. Cross-Margin Anti-Liquidation Slider Comparison */}
               <Panel
-                kicker="100x CROSS-MARGIN GUARD · 穿透「5% 滑块」错觉"
-                title="100x 全仓安全滑块上限 vs 习惯 5% 滑块对比"
+                kicker={`${quant.sizing100xCross.contractLeverage ?? 100}x CROSS-MARGIN GUARD · 穿透滑块与真实敞口换算`}
+                title={`${quant.sizing100xCross.contractLeverage ?? 100}x 全仓以损定仓安全滑块推算 vs 习惯 ${quant.sizing100xCross.habitSliderPct}% 滑块对比`}
                 edge="info"
               >
                 <div className="sizing-compare">
                   <div className="sizing-box safe">
-                    <span className="eyebrow">本单允许滑块上限（以损定仓）</span>
+                    <span className="eyebrow">
+                      {quant.sizing100xCross.contractLeverage ?? 100}x 下以损定仓建议滑块
+                      {quant.verdict === "NO_TRADE" ? "（理论推算值 · 当前盘面禁开）" : ""}
+                    </span>
                     <strong className="mono positive" style={{ fontSize: 26 }}>
-                      {quant.sizing100xCross.safeSliderPct > 0 ? `≤ ${quant.sizing100xCross.safeSliderPct}%` : "0% (禁开)"}
+                      ≤ {quant.sizing100xCross.safeSliderPct}%
                     </strong>
                     <div className="mono muted-text" style={{ fontSize: 11.5 }}>
+                      {quant.sizing100xCross.safeMarginUsd ? `约需保证金 $${quant.sizing100xCross.safeMarginUsd} · ` : ""}
                       名义仓位 {formatUsd(quant.sizing100xCross.safeNotionalUsd)}（{quant.sizing100xCross.safeEffectiveLeverage}x 本金）
                     </div>
                     <div className="mono" style={{ fontSize: 12, marginTop: 4 }}>
@@ -607,12 +688,14 @@ export function TradeAgentPage() {
                   </div>
 
                   <div className="sizing-box danger">
-                    <span className="eyebrow">若按以往习惯拉 {quant.sizing100xCross.habitSliderPct}% 滑块</span>
+                    <span className="eyebrow">
+                      若在 {quant.sizing100xCross.contractLeverage ?? 100}x 下拉 {quant.sizing100xCross.habitSliderPct}% 滑块
+                    </span>
                     <strong className="mono negative" style={{ fontSize: 20 }}>
                       打止损立亏 -{quant.sizing100xCross.habitStopAccountLossPct}% (-${quant.sizing100xCross.habitStopAccountLossUsd})
                     </strong>
                     <div className="mono muted-text" style={{ fontSize: 11.5 }}>
-                      名义仓位高达 {formatUsd(quant.sizing100xCross.habitNotionalUsd)}（5 倍全仓满仓）
+                      名义仓位高达 {formatUsd(quant.sizing100xCross.habitNotionalUsd)}（{quant.sizing100xCross.habitEffectiveLeverage ?? 5} 倍本金敞口）
                     </div>
                     <div className="mono negative" style={{ fontSize: 12, marginTop: 4 }}>
                       死撑不设止损 → <strong>{formatPrice(quant.sizing100xCross.habitCrossLiqPrice)} 全账户 100% 归零！</strong>

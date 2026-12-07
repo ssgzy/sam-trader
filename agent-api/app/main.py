@@ -57,6 +57,7 @@ class AnalyzeRequest(BaseModel):
     side: Literal["long", "short", "auto"] = "auto"
     mode: Literal["new_trade", "position_rescue"] = "new_trade"
     capitalUsd: float = Field(default=1000.0, ge=50.0, le=100_000_000.0)
+    contractLeverage: float = Field(default=100.0, ge=1.0, le=125.0)
     maxRiskPct: float = Field(default=2.0, ge=0.5, le=3.5)
     habitSliderPct: float = Field(default=5.0, ge=0.5, le=50.0)
     positionEntryPrice: float | None = Field(default=None, ge=0.0)
@@ -209,6 +210,7 @@ def create_app(
                 req.positionEntryPrice,
                 req.positionSide,
                 req.positionSliderPct,
+                req.contractLeverage,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -318,6 +320,7 @@ def create_app(
         )
         sz_cfg = prev_quant.get("sizing100xCross") or {}
         cap_usd = float(sz_cfg.get("capitalUsd") or 1000.0)
+        contract_lev = float(sz_cfg.get("contractLeverage") or 100.0)
         max_risk = float(sz_cfg.get("maxRiskBudgetPct") or 2.0)
         habit_sl = float(sz_cfg.get("habitSliderPct") or 5.0)
         rescue_cfg = prev_quant.get("positionRescue") or {}
@@ -340,6 +343,7 @@ def create_app(
                 pos_entry,
                 pos_side_val,
                 pos_slider,
+                contract_lev,
             )
         except Exception:
             fresh_quant = None

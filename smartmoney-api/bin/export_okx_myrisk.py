@@ -365,6 +365,8 @@ def collect_myrisk(env_file: Path) -> dict[str, Any]:
             avail = safe_float(det.get("availBal")) or safe_float(det.get("availEq"))
             if ccy == "USDT":
                 usdt_avail = avail
+                if mgn_ratio <= 0:
+                    mgn_ratio = safe_float(det.get("mgnRatio"), -1.0)
             if eq_usd >= 0.5:
                 asset_details.append(
                     {

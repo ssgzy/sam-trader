@@ -355,16 +355,22 @@ def round_px(val: float | None) -> float:
     return round(val, 6)
 
 
-def compute_cross_100x_liq_price(entry_price: float, side: str, slider_pct: float) -> float:
-    """测算 OKX「100x 全仓 (Cross Margin)」下整个账户 100% 归零的大致强平价。
+def compute_cross_100x_liq_price(
+    entry_price: float,
+    side: str,
+    slider_pct: float,
+    contract_leverage: float = 100.0,
+) -> float:
+    """测算 OKX「全仓 (Cross Margin)」下整个账户 100% 归零的大致强平价。
 
     核心数学关系（穿透「只开了 5%」的视觉错觉）：
-    - 在 100x 全仓下，拉动 `slider_pct%` 滑块，开出的名义仓位 = `总本金 × (slider_pct% × 100) = 总本金 × slider_pct`。
-      也就是说：**1% 滑块 = 1 倍全账户真实杠杆；5% 滑块 = 5 倍全账户满仓杠杆！**
-    - 全仓模式下，你账户里剩余的 95% 闲置 USDT 全都会被拿去扛浮亏，直到总权益跌破维持保证金 (~0.5%) 才会强平。
-    - 因此反向涨跌约 `(1 / 真实杠杆倍数) - 0.5%` 时（例如拉 5% 滑块反向走 ~19.4%），整个账户将彻底归零！
+    - 在 `contract_leverage` 倍全仓下，拉动 `slider_pct%` 保证金滑块，
+      开出的名义仓位 = `总本金 × (slider_pct / 100) × contract_leverage`。
+      例如 100x 全仓下：**1% 滑块 = 1 倍全账户真实敞口；5% 滑块 = 5 倍全账户满仓杠杆！**
+      50x 全仓下：**2% 滑块 = 1 倍全账户真实敞口；5% 滑块 = 2.5 倍全账户真实敞口。**
+    - 全仓模式下，账户内剩余闲置 USDT 会全部参与扛单，直到总权益跌破维持保证金 (~0.5%) 强平。
     """
-    eff_lev = max(0.1, float(slider_pct))  # 100x 全仓下：滑块百分比数值 = 全账户真实杠杆倍数
+    eff_lev = max(0.1, float(slider_pct) * (max(1.0, float(contract_leverage)) / 100.0))
     wipeout_move_frac = max(0.004, (1.0 / eff_lev) - (CROSS_MAINT_MARGIN_PCT / 100.0) - 0.001)
     if side == "long":
         return round_px(max(0.0, entry_price * (1.0 - wipeout_move_frac)))
@@ -382,6 +388,7 @@ def build_quant_context_and_gate(
     position_entry_price: float | None = None,
     position_side: str = "long",
     position_slider_pct: float = 5.0,
+    contract_leverage: float = 100.0,
 ) -> dict[str, Any]:
     sym = normalize_symbol(symbol_raw)
     max_risk_pct = max(0.5, min(3.5, float(max_risk_pct)))
@@ -910,20 +917,49 @@ def build_quant_context_and_gate(
         rr_limit = round((0.5 * reward1_lim + 0.5 * reward2_lim) / risk_lim, 2)
 
     # =========================================================================
-    # 第四部分：硬风控一票否决（DeepSeek 无权推翻此处 Python 给出的硬性裁决 verdict）
-    #   - NO_TRADE     ：触碰任一红线，严禁开仓
+    # 第四部分：硬风控一票否决（仅针对标的本身的盘面、盈亏比与宏观雷区，不因已有持仓而屏蔽盘面推算！）
+    #   - NO_TRADE     ：盘面触碰硬红线（4h雷区 / 严重逆势 / 盈亏比过低），严禁开新仓
     #   - LIMIT_ONLY   ：大方向可做，但当前短线过热或现价盈亏比不足，严禁现价追单，仅限挂单等待
     #   - ALLOW_MARKET ：趋势、盈亏比与外部雷区全部通过，允许按安全滑块上限入场并同步挂硬止损
     # =========================================================================
     veto_reasons: list[str] = []
+    account_warnings: list[str] = []
     okx_summary = myrisk_snap.get("summary") if isinstance(myrisk_snap, dict) else None
-    if mode == "new_trade" and isinstance(okx_summary, dict):
-        cur_eff_lev = safe_float(okx_summary.get("effectiveAccountLeverage"), 0.0) or 0.0
-        naked_cnt = int(okx_summary.get("nakedWithoutStopCount") or 0)
-        if naked_cnt > 0:
-            veto_reasons.append(f"你的 OKX 实盘当前有 {naked_cnt} 笔持仓未挂止损委托单（裸奔状态），必须先为现有持仓补挂止损才能评估新单！")
-        if cur_eff_lev >= 3.0:
-            veto_reasons.append(f"你的 OKX 实盘当前全仓杠杆已达 {cur_eff_lev}x（已触及 3.0x 总敞口上限），严禁继续叠加新仓位！")
+    okx_positions_all = (myrisk_snap.get("positions") or []) if isinstance(myrisk_snap, dict) else []
+    matched_okx_pos = next(
+        (p for p in okx_positions_all if str(p.get("symbol", "")).upper() == sym),
+        None,
+    )
+    cur_eff_lev = (
+        safe_float(okx_summary.get("effectiveAccountLeverage"), 0.0) or 0.0
+        if isinstance(okx_summary, dict)
+        else 0.0
+    )
+    naked_cnt = int(okx_summary.get("nakedWithoutStopCount") or 0) if isinstance(okx_summary, dict) else 0
+
+    if matched_okx_pos:
+        mp_lev = safe_float(matched_okx_pos.get("leverage"), contract_leverage) or contract_leverage
+        mp_mgn = safe_float(matched_okx_pos.get("marginUsd"), 0.0) or 0.0
+        mp_eq = safe_float((myrisk_snap.get("account") or {}).get("totalEquityUsd"), capital_usd) or capital_usd
+        mp_slider_pct = round((mp_mgn / max(1.0, mp_eq)) * 100.0, 2) if mp_mgn > 0 else (safe_float(matched_okx_pos.get("equivSlider100xPct"), 0.0) or 0.0)
+        sl_txt = (
+            f"已全额挂止损 {'/'.join(str(x) for x in (matched_okx_pos.get('stopLossPrices') or []))}"
+            if matched_okx_pos.get("hasStopLossOrder")
+            else f"⚠️ 止损未全覆盖 ({matched_okx_pos.get('stopLossState', 'none')})"
+        )
+        account_warnings.append(
+            f"OKX 实盘当前已持有 {sym} {'多单 LONG' if matched_okx_pos.get('side') == 'long' else '空单 SHORT'}："
+            f"合约设置 {mp_lev:g}x {str(matched_okx_pos.get('marginMode', 'cross')).upper()} · "
+            f"保证金 ${mp_mgn:.2f}（约 {mp_slider_pct}% 保证金滑块，名义仓位 ${matched_okx_pos.get('notionalUsd')} = {matched_okx_pos.get('equivSlider100xPct')}x 全账户本金）· "
+            f"开仓均价 ${matched_okx_pos.get('entryPrice')} · {sl_txt}"
+        )
+    if naked_cnt > 0:
+        account_warnings.append(f"⚠️ 你的 OKX 实盘当前有 {naked_cnt} 笔持仓未全额挂平仓止损，请优先补齐止损。")
+    if cur_eff_lev >= 3.0:
+        account_warnings.append(
+            f"⚠️ 你的 OKX 实盘总名义敞口已达本金的 {cur_eff_lev}x（建议安全上限 ≤3.0x）：可正常参考下方盘面结论管理现有持仓，但严禁继续加仓叠码。"
+        )
+
     if imminent_landmine:
         veto_reasons.append(f"距离高危事件「{imminent_landmine.get('title')}」仅 {imminent_landmine.get('hoursAway')} 小时（<4h 禁开新仓红线）")
     if alignment_score < 42:
@@ -970,10 +1006,12 @@ def build_quant_context_and_gate(
         eval_side = p_side
         p_entry = float(position_entry_price) if position_entry_price and position_entry_price > 0 else price
         p_slider = max(0.2, float(position_slider_pct))
+        c_lev_rescue = 1.0 if market_type == "us_equity" else max(1.0, min(125.0, float(contract_leverage)))
+        p_eff_lev = round(p_slider * (c_lev_rescue / 100.0), 2)
         price_move_pct = ((price - p_entry) / p_entry) * 100.0 * (1.0 if p_side == "long" else -1.0)
-        account_pnl_pct = round(price_move_pct * p_slider, 2)  # 1% slider at 100x = 1x account notional!
+        account_pnl_pct = round(price_move_pct * p_eff_lev, 2)
         account_pnl_usd = round(capital_usd * (account_pnl_pct / 100.0), 2)
-        liq_px = compute_cross_100x_liq_price(p_entry, p_side, p_slider)
+        liq_px = compute_cross_100x_liq_price(p_entry, p_side, p_slider, c_lev_rescue)
         dist_to_liq_pct = round(abs(price - liq_px) / price * 100.0, 2)
 
         structure_broken = (p_side == "long" and price < s1 - 0.15 * atr_1h) or (p_side == "short" and price > r1 + 0.15 * atr_1h)
@@ -994,51 +1032,67 @@ def build_quant_context_and_gate(
                 veto_reasons.append(f"当前浮亏已伤及全账户 {account_pnl_pct:+.2f}% (${account_pnl_usd:+.2f})，超过单笔红线，严禁继续扛单")
             if dist_to_liq_pct <= 6.0:
                 veto_reasons.append(f"距离全账户归零强平价 ${liq_px} 仅剩 {dist_to_liq_pct}%，处于极度高危爆仓边缘！")
-        elif account_pnl_pct < 0 or p_slider > 3.0:
+        elif account_pnl_pct < 0 or p_eff_lev > 3.0:
             verdict = "RESCUE_REDUCE"
             verdict_label = "趁反抽减仓降险 + 立刻补挂硬止损"
             verdict_tone = "warn"
-            veto_reasons.append(f"当前 100x 全仓使用了 {p_slider}% 滑块（等效 {p_slider:.1f}x 全账户杠杆），必须将仓位压回安全上限并补挂硬止损 ${active_sl}")
+            veto_reasons.append(f"当前 {c_lev_rescue:g}x 全仓拉了 {p_slider}% 滑块（实质 {p_eff_lev:.2f}x 全账户杠杆），建议压回 ≤3.0x 安全敞口并守住硬止损 ${active_sl}")
         else:
             verdict = "RESCUE_HOLD_WITH_SL"
             verdict_label = "浮盈/结构完好 · 立刻上移保本止损持有"
             verdict_tone = "good"
 
     # =========================================================================
-    # 第五部分：100x 全仓「以损定仓」安全滑块测算 vs 习惯 5% 滑块风险对比
-    # 核心公式：安全滑块% = 单笔最大允许亏全账户% (如 2%) ÷ (止损幅度% + 0.12%双边摩擦)
-    # 例子：总本金 $1000，最多愿亏 2% ($20)，若本单止损距离为 1.88%，加上 0.12% 摩擦 = 2.0%，
-    #      则安全滑块上限 = 2.0% ÷ 2.0% = 1.0%（即名义仓位 $1000，打止损刚好只亏 $20，绝不伤筋动骨）。
+    # 第五部分：全仓「以损定仓」安全滑块测算 vs 习惯 5% 滑块风险对比
+    # 关键改进：即使盘面 verdict == NO_TRADE 或实盘已有持仓，也照常推算理论安全滑块与真实杠杆，绝不归零隐藏！
     # =========================================================================
+    # 若实盘正持有该标的且用户未手动改过杠杆，自动对齐实盘合约倍数（如 100x / 50x）
+    effective_contract_lev = (
+        1.0
+        if market_type == "us_equity"
+        else max(
+            1.0,
+            min(
+                125.0,
+                float(matched_okx_pos.get("leverage") or contract_leverage)
+                if (matched_okx_pos and float(contract_leverage) == 100.0)
+                else float(contract_leverage),
+            ),
+        )
+    )
     stop_dist_pct = round(abs(active_entry - active_sl) / max(1e-9, active_entry) * 100.0, 2)
     effective_loss_per_1x_pct = stop_dist_pct + ROUND_TRIP_FEE_PCT
-    raw_safe_slider = max_risk_pct / max(0.25, effective_loss_per_1x_pct)
-    # 即使止损极窄，也硬性封顶：加密合约最高不超过 3.0% 滑块（3倍全账户杠杆），美股不超过 1.0%（1倍本金）
-    hard_cap_slider = 1.0 if market_type == "us_equity" else 3.0
-    safe_slider_100x_pct = 0.0 if verdict == "NO_TRADE" else round(max(0.2, min(hard_cap_slider, raw_safe_slider)), 2)
+    raw_safe_eff_lev = max_risk_pct / max(0.25, effective_loss_per_1x_pct)
+    hard_cap_eff_lev = 1.0 if market_type == "us_equity" else 3.0
+    safe_eff_lev = round(max(0.1, min(hard_cap_eff_lev, raw_safe_eff_lev)), 2)
+    safe_slider_pct = round(min(100.0, safe_eff_lev * (100.0 / effective_contract_lev)), 2)
 
-    safe_notional_usd = round(capital_usd * safe_slider_100x_pct, 2)
-    safe_stop_loss_account_pct = round(safe_slider_100x_pct * effective_loss_per_1x_pct, 2)
+    safe_notional_usd = round(capital_usd * safe_eff_lev, 2)
+    safe_margin_usd = round(safe_notional_usd / effective_contract_lev, 2)
+    safe_stop_loss_account_pct = round(safe_eff_lev * effective_loss_per_1x_pct, 2)
     safe_stop_loss_usd = round(capital_usd * (safe_stop_loss_account_pct / 100.0), 2)
-    safe_liq_price = compute_cross_100x_liq_price(active_entry, eval_side, max(0.2, safe_slider_100x_pct or 1.0))
+    safe_liq_price = compute_cross_100x_liq_price(active_entry, eval_side, safe_slider_pct, effective_contract_lev)
 
-    # 对照组：假如仍按以前习惯直接拉 5% 滑块（5 倍全仓满仓），打止损会亏多少、死撑不设止损在哪个价位全账户归零
-    habit_notional_usd = round(capital_usd * habit_slider_pct, 2)
-    habit_stop_loss_account_pct = round(habit_slider_pct * effective_loss_per_1x_pct, 2)
+    # 对照组：假如仍按以前习惯直接拉 habit_slider_pct% (5%) 滑块，在该合约倍数下的真实敞口、止损亏损与全仓归零强平价
+    habit_eff_lev = round(habit_slider_pct * (effective_contract_lev / 100.0), 2)
+    habit_notional_usd = round(capital_usd * habit_eff_lev, 2)
+    habit_stop_loss_account_pct = round(habit_eff_lev * effective_loss_per_1x_pct, 2)
     habit_stop_loss_usd = round(capital_usd * (habit_stop_loss_account_pct / 100.0), 2)
-    habit_liq_price = compute_cross_100x_liq_price(active_entry, eval_side, habit_slider_pct)
+    habit_liq_price = compute_cross_100x_liq_price(active_entry, eval_side, habit_slider_pct, effective_contract_lev)
 
     position_rescue_info = None
     if mode == "position_rescue":
         p_entry_val = float(position_entry_price) if position_entry_price and position_entry_price > 0 else price
+        p_eff = round(position_slider_pct * (effective_contract_lev / 100.0), 2)
         p_move = ((price - p_entry_val) / p_entry_val) * 100.0 * (1.0 if eval_side == "long" else -1.0)
-        acct_pnl_pct = round(p_move * position_slider_pct, 2)
-        liq_now = compute_cross_100x_liq_price(p_entry_val, eval_side, position_slider_pct)
+        acct_pnl_pct = round(p_move * p_eff, 2)
+        liq_now = compute_cross_100x_liq_price(p_entry_val, eval_side, position_slider_pct, effective_contract_lev)
         position_rescue_info = {
             "side": eval_side,
+            "contractLeverage": effective_contract_lev,
             "entryPrice": round_px(p_entry_val),
             "slider100xPct": position_slider_pct,
-            "effectiveLeverage": round(position_slider_pct, 2),
+            "effectiveLeverage": p_eff,
             "priceMovePct": round(p_move, 2),
             "accountPnlPct": acct_pnl_pct,
             "accountPnlUsd": round(capital_usd * (acct_pnl_pct / 100.0), 2),
@@ -1062,6 +1116,8 @@ def build_quant_context_and_gate(
         "verdictTone": verdict_tone,
         "canMarketEnter": can_market_enter,
         "vetoReasons": veto_reasons,
+        "accountWarnings": account_warnings,
+        "matchedOkxPosition": matched_okx_pos,
         "levels": {
             "currentPrice": round_px(price),
             "recommendedEntry": active_entry,
@@ -1079,15 +1135,19 @@ def build_quant_context_and_gate(
             "r2": r2,
         },
         "sizing100xCross": {
+            "contractLeverage": effective_contract_lev,
+            "tradeAllowed": verdict != "NO_TRADE",
             "capitalUsd": capital_usd,
             "maxRiskBudgetPct": max_risk_pct,
-            "safeSliderPct": safe_slider_100x_pct,
-            "safeEffectiveLeverage": safe_slider_100x_pct,
+            "safeSliderPct": safe_slider_pct,
+            "safeMarginUsd": safe_margin_usd,
+            "safeEffectiveLeverage": safe_eff_lev,
             "safeNotionalUsd": safe_notional_usd,
             "safeStopAccountLossPct": safe_stop_loss_account_pct,
             "safeStopAccountLossUsd": safe_stop_loss_usd,
             "safeCrossLiqPrice": safe_liq_price,
             "habitSliderPct": habit_slider_pct,
+            "habitEffectiveLeverage": habit_eff_lev,
             "habitNotionalUsd": habit_notional_usd,
             "habitStopAccountLossPct": habit_stop_loss_account_pct,
             "habitStopAccountLossUsd": habit_stop_loss_usd,

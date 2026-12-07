@@ -16,6 +16,7 @@ export interface AgentStoreState {
   symbol: string;
   side: "long" | "short" | "auto";
   capitalUsd: string;
+  contractLeverage: number;
   capAutoSynced: boolean;
   maxRiskPct: number;
   model: "deepseek-v4-pro" | "deepseek-flash";
@@ -41,6 +42,7 @@ let state: AgentStoreState = {
   symbol: "BTC",
   side: "long",
   capitalUsd: typeof window !== "undefined" ? window.localStorage.getItem("sam-agent-cap") || "1000" : "1000",
+  contractLeverage: typeof window !== "undefined" ? Number(window.localStorage.getItem("sam-agent-lev") || "100") : 100,
   capAutoSynced: false,
   maxRiskPct: typeof window !== "undefined" ? Number(window.localStorage.getItem("sam-agent-risk") || "2.0") : 2.0,
   model: "deepseek-v4-pro",
@@ -75,6 +77,9 @@ export function updateAgentForm(patch: Partial<AgentStoreState>) {
   }
   if (patch.maxRiskPct !== undefined) {
     window.localStorage.setItem("sam-agent-risk", String(patch.maxRiskPct));
+  }
+  if (patch.contractLeverage !== undefined) {
+    window.localStorage.setItem("sam-agent-lev", String(patch.contractLeverage));
   }
   emit();
 }
@@ -233,6 +238,7 @@ export async function startAgentAnalyze(): Promise<void> {
         side: state.side,
         mode: state.mode,
         capitalUsd: Math.max(50, Number(state.capitalUsd) || 1000),
+        contractLeverage: Math.max(1, Math.min(125, Number(state.contractLeverage) || 100)),
         maxRiskPct: state.maxRiskPct,
         habitSliderPct: 5.0,
         positionEntryPrice: state.mode === "position_rescue" ? Number(state.posEntryPrice) : null,

@@ -673,6 +673,8 @@ export interface AgentQuantGate {
   verdictTone: "good" | "warn" | "bad";
   canMarketEnter: boolean;
   vetoReasons: string[];
+  accountWarnings?: string[];
+  matchedOkxPosition?: MyRiskPosition | null;
   levels: {
     currentPrice: number;
     recommendedEntry: number;
@@ -690,15 +692,19 @@ export interface AgentQuantGate {
     r2: number;
   };
   sizing100xCross: {
+    contractLeverage?: number;
+    tradeAllowed?: boolean;
     capitalUsd: number;
     maxRiskBudgetPct: number;
     safeSliderPct: number;
+    safeMarginUsd?: number;
     safeEffectiveLeverage: number;
     safeNotionalUsd: number;
     safeStopAccountLossPct: number;
     safeStopAccountLossUsd: number;
     safeCrossLiqPrice: number;
     habitSliderPct: number;
+    habitEffectiveLeverage?: number;
     habitNotionalUsd: number;
     habitStopAccountLossPct: number;
     habitStopAccountLossUsd: number;
