@@ -61,13 +61,23 @@ def http_post_json(url: str, payload: dict[str, Any], timeout: float = 6.5) -> A
         return json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
 
 
-def read_snapshot(runtime_dir: Path, filename: str) -> dict[str, Any]:
+def read_snapshot(runtime_dir: Path, filename: str, max_age_sec: float | None = None) -> dict[str, Any]:
     path = runtime_dir / filename
     if not path.is_file() or path.is_symlink():
         return {}
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
-        return doc.get("data") if isinstance(doc, dict) and isinstance(doc.get("data"), dict) else {}
+        if not isinstance(doc, dict) or not isinstance(doc.get("data"), dict):
+            return {}
+        if max_age_sec is not None:
+            meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
+            gen_ts = meta.get("generatedTs")
+            if not isinstance(gen_ts, (int, float)) or (time.time() - float(gen_ts)) > max_age_sec:
+                return {}
+        data = doc["data"]
+        if data.get("available") is False:
+            return {}
+        return data
     except (OSError, ValueError):
         return {}
 
@@ -361,7 +371,7 @@ def build_quant_context_and_gate(
     traders_snap = read_snapshot(runtime_dir, "traders.json")
     intel_snap = read_snapshot(runtime_dir, "intel.json")
     tt_snap = read_snapshot(runtime_dir, "timetable.json")
-    myrisk_snap = read_snapshot(runtime_dir, "myrisk.json")
+    myrisk_snap = read_snapshot(runtime_dir, "myrisk.json", max_age_sec=90.0)
 
     eq_items = {str(i.get("symbol", "")).upper(): i for i in (eq_snap.get("items") or [])}
     is_us_equity = sym in eq_items

@@ -1,9 +1,36 @@
 import { Link } from "react-router-dom";
-import { AlertTriangle, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Clock, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
 import { useApi } from "../lib/api";
+import { deriveMyRiskViewState } from "../lib/myriskState";
 import { formatLocalTime, formatPct, formatPrice, formatSignedUsd, formatUsd } from "../lib/format";
 import { MetricItem, PageIntro, Panel, StatusChip } from "../components/Ui";
-import type { MyRiskData, SmartMoneyEnvelope, SmartMoneyHealthData, SystemStatusPayload } from "../types/api";
+import type {
+  MyRiskData,
+  MyRiskPosition,
+  SmartMoneyEnvelope,
+  SmartMoneyHealthData,
+  SystemStatusPayload,
+} from "../types/api";
+
+function renderStopLossChip(p: MyRiskPosition) {
+  const slState = p.stopLossState ?? (p.hasStopLossOrder ? "full" : "none");
+  const pxText = p.stopLossPrices.map((px) => formatPrice(px)).join("/");
+  if (slState === "full" && p.hasStopLossOrder) {
+    return <StatusChip text={`全额止损 (100%): ${pxText}`} tone="good" />;
+  }
+  if (slState === "partial") {
+    return (
+      <StatusChip
+        text={`部分止损 ${p.stopLossCoveragePct ?? 0}% (${pxText}) · 敞口未全覆盖！`}
+        tone="bad"
+      />
+    );
+  }
+  if (slState === "unverified") {
+    return <StatusChip text="止损委托未核实 · 请看 OKX 原生端" tone="bad" />;
+  }
+  return <StatusChip text="裸奔 · 未挂平仓止损！" tone="bad" />;
+}
 
 export function RiskCenterPage() {
   const sys = useApi<SystemStatusPayload>("/api/system/status", 60000);
@@ -12,17 +39,34 @@ export function RiskCenterPage() {
 
   const sysSafe = sys.data?.safety;
   const smSafe = sm.data?.safety;
+  const riskView = deriveMyRiskViewState(myrisk);
   const riskData = myrisk.data?.data;
   const acct = riskData?.account;
   const summary = riskData?.summary;
   const positions = riskData?.positions || [];
+
+  const headerChip = (() => {
+    if (riskView.kind === "loading") {
+      return <StatusChip text="SYNCING OKX…" tone="info" />;
+    }
+    if (riskView.kind === "error") {
+      return <StatusChip text="SNAPSHOT ERROR" tone="bad" />;
+    }
+    if (riskView.kind === "stale") {
+      return <StatusChip text="STALE · 快照已过期" tone="bad" />;
+    }
+    if (acct?.readOnlyVerified) {
+      return <StatusChip text="OKX KEY: READ_ONLY · FRESH" tone="good" />;
+    }
+    return <StatusChip text={`PERM: ${acct?.permission || "CHECK"}`} tone="warn" />;
+  })();
 
   return (
     <div>
       <PageIntro
         kicker="CONTROL & OPS / RISK CENTER"
         title="实盘只读风控雷达 & 安全边界中心"
-        description="宿主机每 30 秒以只读权限同步 OKX 账户权益、合约持仓、强平距离与随单止损委托状态（容器零接触 okx.env，全站无任何下单接口）。"
+        description="宿主机每 30 秒以只读权限同步 OKX 账户权益、合约持仓、强平距离与平仓止损覆盖率（容器零接触 okx.env，有效窗口 90 秒，全站无任何下单接口）。"
         actions={
           <>
             <Link className="button primary" to="/agent">
@@ -46,35 +90,79 @@ export function RiskCenterPage() {
       <section className="metrics-strip">
         <MetricItem
           label="OKX 交易账户总权益"
-          value={acct ? formatUsd(acct.totalEquityUsd) : "—"}
-          note={
-            acct
-              ? `可用 ${acct.usdtAvail.toFixed(2)} USDT · UID ${acct.uidMasked} (${acct.permission})`
-              : riskData?.error || "读取中…"
+          value={
+            riskView.isFreshLive && acct
+              ? formatUsd(acct.totalEquityUsd)
+              : riskView.kind === "stale" && acct
+              ? `${formatUsd(acct.totalEquityUsd)} (旧)`
+              : "—"
           }
-          tone="positive"
+          note={
+            riskView.kind === "loading"
+              ? "正在同步 OKX 只读快照…"
+              : riskView.kind === "error"
+              ? riskView.errorMessage || "快照读取失败"
+              : riskView.kind === "stale"
+              ? `⚠️ ${riskView.staleReason}`
+              : acct
+              ? `可用 ${acct.usdtAvail.toFixed(2)} USDT · UID ${acct.uidMasked} (${acct.permission})`
+              : "—"
+          }
+          tone={riskView.isFreshLive ? "positive" : riskView.isDegradedOrStale ? "negative" : ""}
         />
         <MetricItem
           label="当前总名义敞口 / 实际杠杆"
-          value={summary ? `${formatUsd(summary.totalNotionalUsd)} (${summary.effectiveAccountLeverage}x)` : "—"}
-          note={summary ? `活跃合约持仓 ${summary.openPositionCount} 笔 · 安全红线 ≤3.0x` : "—"}
-          tone={summary && summary.effectiveAccountLeverage > 3.0 ? "negative" : ""}
+          value={
+            summary && (riskView.isFreshLive || riskView.kind === "stale")
+              ? `${formatUsd(summary.totalNotionalUsd)} (${summary.effectiveAccountLeverage}x)`
+              : "—"
+          }
+          note={
+            !summary
+              ? riskView.kind === "loading"
+                ? "等待快照返回…"
+                : "快照不可用 · 请看 OKX 原生端"
+              : `活跃合约持仓 ${summary.openPositionCount} 笔 · 安全红线 ≤3.0x`
+          }
+          tone={
+            riskView.isDegradedOrStale || (summary && summary.effectiveAccountLeverage > 3.0)
+              ? "negative"
+              : ""
+          }
         />
         <MetricItem
-          label="未挂止损裸奔持仓"
-          value={summary ? `${summary.nakedWithoutStopCount} 笔` : "—"}
+          label="未全额止损高危持仓"
+          value={summary && (riskView.isFreshLive || riskView.kind === "stale") ? `${summary.nakedWithoutStopCount} 笔` : "—"}
           note={
-            summary && summary.nakedWithoutStopCount > 0
-              ? "🚨 高危：存在未挂随单止损的全仓头寸！"
-              : "全部持仓已带止损或当前空仓"
+            !riskView.isFreshLive || !summary
+              ? "快照未就绪或已过期 · 请以 OKX 原生端为准"
+              : summary.nakedWithoutStopCount > 0
+              ? (summary.partialStopCount ?? 0) > 0
+                ? "🚨 高危：存在仅部分止损或裸奔头寸！"
+                : "🚨 高危：存在未挂平仓止损的全仓头寸！"
+              : "已核实：全部持仓 100% 覆盖平仓止损或当前空仓"
           }
-          tone={summary && summary.nakedWithoutStopCount > 0 ? "negative" : "positive"}
+          tone={
+            !riskView.isFreshLive || !summary
+              ? riskView.isDegradedOrStale
+                ? "negative"
+                : ""
+              : summary.nakedWithoutStopCount > 0
+              ? "negative"
+              : "positive"
+          }
         />
         <MetricItem
           label="强平预警 (距强平 ≤10%)"
-          value={summary ? `${summary.dangerLiqCount} 笔` : "—"}
-          note={myrisk.data?.asOf ? `快照时间 ${formatLocalTime(myrisk.data.asOf)}` : "每 30 秒自动巡检"}
-          tone={summary && summary.dangerLiqCount > 0 ? "negative" : ""}
+          value={summary && (riskView.isFreshLive || riskView.kind === "stale") ? `${summary.dangerLiqCount} 笔` : "—"}
+          note={
+            myrisk.data?.asOf
+              ? `快照 ${formatLocalTime(myrisk.data.asOf)}${
+                  riskView.ageSeconds !== null ? ` (${Math.round(riskView.ageSeconds)}s 前)` : ""
+                }${riskView.kind === "stale" ? " · 已过期" : ""}`
+              : "每 30 秒自动巡检"
+          }
+          tone={(summary && summary.dangerLiqCount > 0) || riskView.isDegradedOrStale ? "negative" : ""}
         />
       </section>
 
@@ -82,34 +170,91 @@ export function RiskCenterPage() {
       <Panel
         className="section-gap"
         kicker="LIVE READ-ONLY OKX POSITION MONITOR"
-        title="OKX 实盘合约持仓、强平距离与随单止损审计"
-        description="任何未检测到条件止损单（SL）或等效全仓杠杆过高的仓位均会触发红色裸奔告警；可一键送入 AI 急救诊断。"
-        edge={summary?.riskState === "danger" ? "warn" : "accent"}
+        title="OKX 实盘合约持仓、强平距离与平仓止损覆盖率审计"
+        description="严格按平仓方向（平多 sell / 平空 buy）、持仓模式与覆盖张数（100% 全覆盖才标绿）核验止损委托；仅在成功拿到 ≤90s 新鲜快照且无持仓时才显示空仓。"
+        edge={riskView.isDegradedOrStale || summary?.riskState === "danger" ? "warn" : "accent"}
         flush
-        right={
-          <StatusChip
-            text={
-              acct?.readOnlyVerified
-                ? "OKX KEY: READ_ONLY VERIFIED"
-                : riskData?.available
-                ? `PERM: ${acct?.permission || "CHECK"}`
-                : "UNAVAILABLE"
-            }
-            tone={acct?.readOnlyVerified ? "good" : "warn"}
-          />
-        }
+        right={headerChip}
       >
-        {riskData?.error ? (
-          <div style={{ padding: 20, display: "flex", alignItems: "center", gap: 10 }} className="negative">
+        {riskView.kind === "stale" ? (
+          <div
+            style={{
+              padding: "12px 20px",
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              borderBottom: "1px solid var(--line)",
+              background: "color-mix(in srgb, var(--red) 10%, var(--surface-2))",
+            }}
+            className="negative"
+          >
             <AlertTriangle size={16} />
-            <span>OKX 只读快照异常：{riskData.error}</span>
+            <span>
+              <strong>快照已过期或刷新失败：</strong>
+              {riskView.staleReason}。以下并非实时状态，严禁据此假定空仓或已带止损，请立即以 OKX 原生客户端为准！
+            </span>
           </div>
-        ) : positions.length === 0 ? (
-          <div style={{ padding: "28px 20px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
+        ) : null}
+
+        {riskData?.algoWarning ? (
+          <div
+            style={{
+              padding: "12px 20px",
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              borderBottom: "1px solid var(--line)",
+              background: "color-mix(in srgb, var(--amber) 12%, var(--surface-2))",
+            }}
+            className="negative"
+          >
+            <AlertTriangle size={16} />
+            <span>
+              <strong>止损策略委托查询告警：</strong>
+              {riskData.algoWarning}（未证实 100% 覆盖的仓位已按高危处理，请核对 OKX 原生端）。
+            </span>
+          </div>
+        ) : null}
+
+        {riskView.kind === "loading" ? (
+          <div style={{ padding: "26px 20px", display: "flex", alignItems: "center", gap: 12 }} className="muted-text">
+            <Clock size={18} />
+            <span>正在拉取并核验 OKX 实盘只读快照…（未确认新鲜快照前不显示空仓结论）</span>
+          </div>
+        ) : riskView.kind === "error" ? (
+          <div style={{ padding: "24px 20px", display: "flex", alignItems: "center", gap: 10 }} className="negative">
+            <AlertTriangle size={18} />
+            <span>
+              <strong>无法确认 OKX 当前持仓状态：</strong>
+              {riskView.errorMessage}。请以 OKX 原生页面的持仓和止损委托为准！
+            </span>
+          </div>
+        ) : riskView.kind === "stale" && positions.length === 0 ? (
+          <div style={{ padding: "24px 20px", display: "flex", alignItems: "center", gap: 10 }} className="warning-text">
+            <AlertTriangle size={18} />
+            <span>
+              <strong>快照已过期，无法确认当前是否空仓：</strong>
+              上次缓存记录为 0 笔持仓，但快照已超出 90 秒有效窗口或最新刷新失败，请打开 OKX 原生页面核实实时持仓。
+            </span>
+          </div>
+        ) : riskView.canShowConfirmedFlat ? (
+          <div
+            style={{
+              padding: "28px 20px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 16,
+              flexWrap: "wrap",
+            }}
+          >
             <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
               <ShieldCheck size={22} className="positive" />
               <div>
-                <strong style={{ fontSize: 14.5 }}>当前 OKX 空仓待命（0 笔合约持仓 · 零强平风险）</strong>
+                <strong style={{ fontSize: 14.5 }}>
+                  当前 OKX 空仓待命（0 笔合约持仓 · 新鲜快照已核验
+                  {riskView.ageSeconds !== null ? ` · ${Math.round(riskView.ageSeconds)}s 前` : ""}）
+                </strong>
                 <div className="muted-text" style={{ fontSize: 12.5, marginTop: 2 }}>
                   账户可用资金 <strong>{acct ? `${acct.usdtAvail.toFixed(2)} USDT` : "—"}</strong>
                   {acct && acct.fundingUsdt > 0 ? `（另有资金账户 ${acct.fundingUsdt.toFixed(2)} USDT）` : ""}。准备开新单前，请先通过 AI 开仓把关核算安全滑块上限与硬止损位。
@@ -130,7 +275,7 @@ export function RiskCenterPage() {
                   <th className="right">名义仓位 (等效100x滑块)</th>
                   <th className="right">开仓均价 / 标记价</th>
                   <th className="right">强平价 / 距强平</th>
-                  <th>随单止损委托</th>
+                  <th>平仓止损覆盖审计</th>
                   <th className="right">浮盈亏 (占全账户)</th>
                   <th className="right">操作</th>
                 </tr>
@@ -139,10 +284,12 @@ export function RiskCenterPage() {
                 {positions.map((p) => {
                   const liqWarn = p.distToLiqPct !== null && p.distToLiqPct <= 10;
                   return (
-                    <tr key={p.instId + p.side}>
+                    <tr key={p.instId + p.side + p.marginMode}>
                       <td>
                         <strong>{p.instId}</strong>
-                        <div className="muted-text mono" style={{ fontSize: 11 }}>{p.marginMode.toUpperCase()}</div>
+                        <div className="muted-text mono" style={{ fontSize: 11 }}>
+                          {p.marginMode.toUpperCase()} · {p.qty} 张
+                        </div>
                       </td>
                       <td>
                         <StatusChip
@@ -168,13 +315,7 @@ export function RiskCenterPage() {
                           {p.distToLiqPct !== null ? `距强平 ${p.distToLiqPct}%` : "—"}
                         </small>
                       </td>
-                      <td>
-                        {p.hasStopLossOrder ? (
-                          <StatusChip text={`已挂 SL: ${p.stopLossPrices.map((px) => formatPrice(px)).join("/")}`} tone="good" />
-                        ) : (
-                          <StatusChip text="裸奔 · 未挂止损！" tone="bad" />
-                        )}
-                      </td>
+                      <td>{renderStopLossChip(p)}</td>
                       <td className={`right mono ${p.unrealizedPnlUsd >= 0 ? "positive" : "negative"}`}>
                         <div>{formatSignedUsd(p.unrealizedPnlUsd)}</div>
                         <small>{formatPct(p.accountPnlPct)}</small>
@@ -234,7 +375,7 @@ export function RiskCenterPage() {
           <div className="kv-list">
             <div className="kv-row"><span>单笔最大止损红线</span><strong className="mono positive">全账户 ≤ 2.0%（以损定仓反推滑块%）</strong></div>
             <div className="kv-row"><span>100x 全仓滑块硬上限</span><strong className="mono warning-text">≤ 3.0%（等效 ≤3x 全账户杠杆）</strong></div>
-            <div className="kv-row"><span>现价市价追单闸门</span><strong className="mono">R:R &lt; 2.0 或 RSI 过热严禁现价进</strong></div>
+            <div className="kv-row"><span>平仓止损覆盖标准</span><strong className="mono">同向平仓且张数 100% 覆盖才算有效止损</strong></div>
             <div className="kv-row"><span>重磅宏观 / 财报避险窗</span><strong className="mono">FOMC / CPI / NFP 前 4 小时禁开新仓</strong></div>
           </div>
         </Panel>

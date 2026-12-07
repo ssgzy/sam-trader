@@ -31,9 +31,18 @@ def iso_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def create_app(runtime_dir: Path | None = None, max_stale_seconds: int | None = None) -> FastAPI:
+def create_app(
+    runtime_dir: Path | None = None,
+    max_stale_seconds: int | None = None,
+    myrisk_max_stale_seconds: int | None = None,
+) -> FastAPI:
     resolved_dir = runtime_dir or Path(os.getenv("SAM_SMARTMONEY_RUNTIME_DIR", "/runtime"))
     resolved_max_stale = max_stale_seconds if max_stale_seconds is not None else int(os.getenv("SAM_SMARTMONEY_MAX_STALE_SECONDS", "300"))
+    resolved_myrisk_stale = (
+        myrisk_max_stale_seconds
+        if myrisk_max_stale_seconds is not None
+        else int(os.getenv("SAM_MYRISK_MAX_STALE_SECONDS", "90"))
+    )
     allowed_hosts = [
         h.strip()
         for h in os.getenv(
@@ -52,6 +61,7 @@ def create_app(runtime_dir: Path | None = None, max_stale_seconds: int | None = 
     )
     application.state.runtime_dir = resolved_dir
     application.state.max_stale_seconds = resolved_max_stale
+    application.state.myrisk_max_stale_seconds = resolved_myrisk_stale
     application.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
 
     @application.middleware("http")
@@ -93,11 +103,12 @@ def create_app(runtime_dir: Path | None = None, max_stale_seconds: int | None = 
             raise HTTPException(status_code=503, detail="Malformed snapshot envelope")
         return raw
 
-    def wrap(raw: dict[str, Any], data: Any) -> dict[str, Any]:
+    def wrap(raw: dict[str, Any], data: Any, max_stale_override: int | None = None) -> dict[str, Any]:
+        max_stale = max_stale_override if max_stale_override is not None else application.state.max_stale_seconds
         meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
         gen_ts = meta.get("generatedTs")
-        age = max(0.0, time.time() - float(gen_ts)) if isinstance(gen_ts, (int, float)) else float(application.state.max_stale_seconds + 1)
-        stale = age > application.state.max_stale_seconds
+        age = max(0.0, time.time() - float(gen_ts)) if isinstance(gen_ts, (int, float)) else float(max_stale + 1)
+        stale = age > max_stale
         avail = True
         if isinstance(data, dict) and data.get("available") is False:
             avail = False
@@ -110,7 +121,7 @@ def create_app(runtime_dir: Path | None = None, max_stale_seconds: int | None = 
             "stale": stale,
             "freshness": {
                 "ageSeconds": round(age, 1),
-                "maxAgeSeconds": application.state.max_stale_seconds,
+                "maxAgeSeconds": max_stale,
                 "state": "stale" if stale else "fresh",
             },
             "actionable": False,
@@ -206,9 +217,10 @@ def create_app(runtime_dir: Path | None = None, max_stale_seconds: int | None = 
             return wrap(
                 {"meta": {"generatedAt": iso_now(), "generatedTs": time.time(), "asOf": None}},
                 {"available": False, "configured": False, "error": "OKX 快照尚未生成", "account": None, "positions": [], "summary": None},
+                max_stale_override=application.state.myrisk_max_stale_seconds,
             )
         raw = load_snapshot("myrisk.json")
-        return wrap(raw, raw["data"])
+        return wrap(raw, raw["data"], max_stale_override=application.state.myrisk_max_stale_seconds)
 
     @application.get("/api/smart-money/equities")
     def get_equities(

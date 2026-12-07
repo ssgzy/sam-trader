@@ -784,6 +784,9 @@ export interface MyRiskPosition {
   unrealizedPnlUsd: number;
   accountPnlPct: number;
   hasStopLossOrder: boolean;
+  stopLossState?: "full" | "partial" | "none" | "unverified";
+  stopLossCoveredQty?: number;
+  stopLossCoveragePct?: number;
   stopLossPrices: number[];
   takeProfitPrices: number[];
 }
@@ -792,6 +795,7 @@ export interface MyRiskData {
   available: boolean;
   configured: boolean;
   error: string | null;
+  algoWarning?: string | null;
   account: {
     uidMasked: string;
     permission: string;
@@ -815,7 +819,9 @@ export interface MyRiskData {
     totalNotionalUsd: number;
     effectiveAccountLeverage: number;
     nakedWithoutStopCount: number;
+    partialStopCount?: number;
     dangerLiqCount: number;
+    algoOrdersVerified?: boolean;
     riskState: "danger" | "caution" | "flat_safe";
   } | null;
   positions: MyRiskPosition[];

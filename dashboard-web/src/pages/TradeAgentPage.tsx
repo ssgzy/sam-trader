@@ -14,6 +14,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { useApi } from "../lib/api";
+import { deriveMyRiskViewState } from "../lib/myriskState";
 import {
   hydrateLastAgentSessionOnce,
   loadAgentHistorySession,
@@ -154,6 +155,7 @@ export function TradeAgentPage() {
   const statusRes = useApi<AgentEnvelope<AgentStatusData>>("/api/agent/status", 30000);
   const historyRes = useApi<AgentEnvelope<{ items: AgentHistoryItem[] }>>("/api/agent/history", 60000);
   const myriskRes = useApi<SmartMoneyEnvelope<MyRiskData>>("/api/smart-money/myrisk", 30000);
+  const okxView = deriveMyRiskViewState(myriskRes);
   const okxData = myriskRes.data?.data;
 
   const chatBodyRef = useRef<HTMLDivElement | null>(null);
@@ -194,16 +196,16 @@ export function TradeAgentPage() {
     }
   }, [completedRevision]);
 
-  // Auto-sync live OKX total equity on load so sizing reflects real balance
+  // Auto-sync live OKX total equity on load ONLY when snapshot is verified fresh
   useEffect(() => {
     const eq = okxData?.account?.totalEquityUsd;
-    if (!capAutoSynced && eq && eq >= 50) {
+    if (!capAutoSynced && okxView.isFreshLive && eq && eq >= 50) {
       updateAgentForm({
         capitalUsd: String(Math.round(eq * 100) / 100),
         capAutoSynced: true,
       });
     }
-  }, [okxData, capAutoSynced]);
+  }, [okxData, okxView.isFreshLive, capAutoSynced]);
 
   // Scroll ONLY the inner reasoning <pre> (never window!) when user hasn't scrolled up inside it
   useEffect(() => {
@@ -249,11 +251,15 @@ export function TradeAgentPage() {
         description="先由 Python 实时拉取多周期 K 线与全站链上/衍生品/宏观快照完成硬风控一票否决和 100x 全仓安全滑块测算，再由 DeepSeek V4 Pro / Flash 进行魔鬼代言人式交叉推演，杜绝半山腰追单与浮亏死撑。"
         actions={
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            {okxData?.available && okxData.account ? (
+            {okxView.isFreshLive && okxData?.account ? (
               <StatusChip
                 text={`OKX 实盘只读: $${okxData.account.totalEquityUsd.toFixed(2)} (${okxData.positions.length} 持仓)`}
                 tone="info"
               />
+            ) : okxView.kind === "stale" ? (
+              <StatusChip text="OKX 快照已过期 · 请看原生端" tone="bad" />
+            ) : okxView.kind === "error" && okxData?.configured !== false ? (
+              <StatusChip text="OKX 快照异常" tone="bad" />
             ) : null}
             <StatusChip
               text={deepseekConnected ? "DEEPSEEK V4 CONNECTED" : "PYTHON 定量引擎在线 · 待填 DEEPSEEK KEY"}
@@ -327,15 +333,27 @@ export function TradeAgentPage() {
             </div>
           </div>
 
-          {mode === "position_rescue" && okxData?.available ? (
+          {mode === "position_rescue" ? (
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", padding: "6px 10px", border: "1px solid var(--line)", borderRadius: 6, background: "var(--surface-3)" }}>
               <span className="eyebrow">OKX 实时持仓一键带入：</span>
-              {okxData.positions.length === 0 ? (
-                <span className="mono positive" style={{ fontSize: 12 }}>当前 OKX 空仓（0 笔合约持仓）</span>
+              {okxView.kind === "loading" ? (
+                <span className="muted-text" style={{ fontSize: 12 }}>正在同步 OKX 只读持仓快照…</span>
+              ) : okxView.kind === "error" ? (
+                <span className="negative" style={{ fontSize: 12 }}>
+                  快照异常（{okxView.errorMessage}），请对照 OKX 原生客户端手动填入开仓价与滑块
+                </span>
+              ) : okxView.kind === "stale" ? (
+                <span className="warning-text" style={{ fontSize: 12 }}>
+                  ⚠️ 快照已过期（{okxView.staleReason}），不自动判定空仓，请以 OKX 原生客户端为准
+                </span>
+              ) : okxView.canShowConfirmedFlat ? (
+                <span className="mono positive" style={{ fontSize: 12 }}>
+                  当前 OKX 空仓（0 笔合约持仓 · 新鲜快照已核验）
+                </span>
               ) : (
-                okxData.positions.map((p) => (
+                (okxData?.positions || []).map((p) => (
                   <button
-                    key={p.instId + p.side}
+                    key={p.instId + p.side + p.marginMode}
                     type="button"
                     className="button"
                     style={{ minHeight: 26, padding: "0 9px", fontSize: 11.5 }}
