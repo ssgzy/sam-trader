@@ -124,10 +124,69 @@ class AgentHistoryStore:
         session_id: str,
         messages: list[dict[str, str]],
         reasoning_text: str | None = None,
+        quant: dict[str, Any] | None = None,
     ) -> None:
         con = self._connect()
         try:
-            if reasoning_text is not None:
+            if quant is not None:
+                levels = quant["levels"]
+                sizing = quant["sizing100xCross"]
+                if reasoning_text is not None:
+                    con.execute(
+                        """
+                        UPDATE agent_sessions
+                        SET evaluated_side = ?, verdict = ?, verdict_label = ?, verdict_tone = ?,
+                            price = ?, recommended_entry = ?, hard_stop_loss = ?, tp1 = ?, tp2 = ?,
+                            safe_slider_pct = ?, alignment_score = ?, quant_json = ?,
+                            messages_json = ?, reasoning_text = ?
+                        WHERE session_id = ?
+                        """,
+                        (
+                            quant["evaluatedSide"],
+                            quant["verdict"],
+                            quant["verdictLabel"],
+                            quant["verdictTone"],
+                            float(quant["price"]),
+                            float(levels["recommendedEntry"]),
+                            float(levels["hardStopLoss"]),
+                            float(levels["tp1"]),
+                            float(levels["tp2"]),
+                            float(sizing["safeSliderPct"]),
+                            int(quant["alignmentScore"]),
+                            json.dumps(quant, ensure_ascii=False),
+                            json.dumps(messages, ensure_ascii=False),
+                            reasoning_text,
+                            session_id,
+                        ),
+                    )
+                else:
+                    con.execute(
+                        """
+                        UPDATE agent_sessions
+                        SET evaluated_side = ?, verdict = ?, verdict_label = ?, verdict_tone = ?,
+                            price = ?, recommended_entry = ?, hard_stop_loss = ?, tp1 = ?, tp2 = ?,
+                            safe_slider_pct = ?, alignment_score = ?, quant_json = ?,
+                            messages_json = ?
+                        WHERE session_id = ?
+                        """,
+                        (
+                            quant["evaluatedSide"],
+                            quant["verdict"],
+                            quant["verdictLabel"],
+                            quant["verdictTone"],
+                            float(quant["price"]),
+                            float(levels["recommendedEntry"]),
+                            float(levels["hardStopLoss"]),
+                            float(levels["tp1"]),
+                            float(levels["tp2"]),
+                            float(sizing["safeSliderPct"]),
+                            int(quant["alignmentScore"]),
+                            json.dumps(quant, ensure_ascii=False),
+                            json.dumps(messages, ensure_ascii=False),
+                            session_id,
+                        ),
+                    )
+            elif reasoning_text is not None:
                 con.execute(
                     "UPDATE agent_sessions SET messages_json = ?, reasoning_text = ? WHERE session_id = ?",
                     (json.dumps(messages, ensure_ascii=False), reasoning_text, session_id),

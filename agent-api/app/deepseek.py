@@ -1,4 +1,12 @@
-"""DeepSeek R1/V3 Streaming Risk Gatekeeper Client."""
+"""DeepSeek V4 Pro / Flash 流式首席风控官客户端 (deepseek.py)
+
+职责说明：
+1. 动态热读取宿主机密钥文件 `/srv/sam-trader/secrets/agent/deepseek.env`（修改 Key 后保存即生效，无需重启容器）。
+2. 通过 `SYSTEM_PROMPT` 注入「首席风控官 / 魔鬼代言人」铁律，强制 DeepSeek 服从 `quant.py` 算出的硬裁决与点位，禁止编造价格。
+3. 建立异步 HTTP 流式连接 (`/chat/completions`, `stream=True`)，实时拆分推送：
+   - `reasoning` 事件：DeepSeek V4 的内部深度思考链 (`delta.reasoning_content`)
+   - `content` 事件：最终展示给你的 Markdown 风控建议 (`delta.content`)
+"""
 from __future__ import annotations
 
 import json
@@ -15,7 +23,7 @@ ALLOWED_MODELS = ("deepseek-v4-pro", "deepseek-flash")
 
 
 def load_deepseek_config(secret_file: Path) -> tuple[str | None, str]:
-    """Read DEEPSEEK_API_KEY dynamically from /secrets/deepseek.env (no container restart needed)."""
+    """每次请求时动态读取 `/secrets/deepseek.env` 中的 API Key 与 Base URL（支持热更新，无需重启容器）。"""
     api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
     base_url = os.getenv("DEEPSEEK_BASE_URL", DEEPSEEK_DEFAULT_BASE_URL).strip() or DEEPSEEK_DEFAULT_BASE_URL
 
@@ -52,6 +60,7 @@ SYSTEM_PROMPT = """你是 Sam Trader 的「首席量化风控官与开仓把关 
    - 若 `verdict == "ALLOW_MARKET"`：允许入场，但必须强制绑定 `safeSliderPct`（100x 全仓滑块上限）和同单硬止损 `hardStopLoss`。
    - 若处于 `position_rescue`（已持仓急救诊断）：冷酷无情地按结构破位与账户浮亏红线给出「立即市价砍仓 / 反抽减仓 / 补挂保本止损」指令，严禁任何“再扛一扛等回本”的侥幸建议。
 2. **禁止编造任何未在定量 JSON 中出现的价格、指标或巨鲸数据**。
+3. **多轮追问实时快照优先**：在后续追问轮次中，系统会在用户追问消息内自动附带**刚刚实时重采的最新定量 JSON 快照**；你必须直接以最新一轮的实时 JSON 为当前盘面依据，结合与上一轮快照的变化对比（如 K 线收线、是否触及原止损位、RSI/CVD/巨鲸与用户 OKX 实盘持仓变化），直接给出最新明确裁决，不要再要求用户手动重跑定量引擎。
 
 ### 输出结构（简洁锋利、层次分明，使用 Markdown）
 1. **【风控裁决】**：一句话亮明态度（能否做、能否现价进、或者持仓该砍还是留）。
@@ -62,24 +71,50 @@ SYSTEM_PROMPT = """你是 Sam Trader 的「首席量化风控官与开仓把关 
 
 
 def build_initial_user_prompt(quant: dict[str, Any], user_note: str) -> str:
-    mode_desc = "已持仓急救诊断（防死撑）" if quant["mode"] == "position_rescue" else "新开仓前风控把关"
-    side_cn = "做多 (LONG)" if quant["evaluatedSide"] == "long" else "做空 (SHORT)"
+    """将用户的提问与 `quant.py` 刚算好的完整定量因子 JSON 拼装成首轮 Prompt 发给 DeepSeek。"""
+    clean_quant = {k: v for k, v in quant.items() if not k.startswith("_")}
+    mode_desc = "已持仓急救诊断（防死撑）" if clean_quant["mode"] == "position_rescue" else "新开仓前风控把关"
+    side_cn = "做多 (LONG)" if clean_quant["evaluatedSide"] == "long" else "做空 (SHORT)"
     req_cn = (
         "客观判断多空方向"
-        if quant["requestedSide"] == "auto"
+        if clean_quant["requestedSide"] == "auto"
         else f"用户倾向 {side_cn}"
     )
     extra = f"\n用户补充问题/背景：{user_note.strip()}" if user_note.strip() else ""
     return (
         f"审查模式：{mode_desc}\n"
-        f"标的：{quant['symbol']} ({quant['marketType']}) · {req_cn}\n"
+        f"标的：{clean_quant['symbol']} ({clean_quant['marketType']}) · {req_cn}\n"
         f"{extra}\n\n"
         f"以下是系统刚刚实时采集并由 Python 定量引擎计算完毕的因子与硬风控数据（请严格以此为准进行分析）：\n"
-        f"```json\n{json.dumps(quant, ensure_ascii=False, indent=2)}\n```"
+        f"```json\n{json.dumps(clean_quant, ensure_ascii=False, indent=2)}\n```"
+    )
+
+
+def build_followup_user_prompt(
+    followup_question: str,
+    prev_quant: dict[str, Any],
+    fresh_quant: dict[str, Any] | None,
+) -> str:
+    if not fresh_quant:
+        return (
+            f"用户追问：{followup_question.strip()}\n\n"
+            f"（注：本次追问时实时行情源暂不可达，当前仅有上一轮 {prev_quant.get('asOf')} 的快照，请明确提示数据时间。）"
+        )
+
+    prev_lv = prev_quant.get("levels") or {}
+    clean_fresh = {k: v for k, v in fresh_quant.items() if not k.startswith("_")}
+    return (
+        f"用户追问：{followup_question.strip()}\n\n"
+        f"【重要：系统刚刚在本次追问瞬间重新拉取了最新实时 K 线、聪明钱、衍生品、巨鲸与 OKX 实盘持仓，并重算了 Python 定量风控！】\n"
+        f"- 上一轮快照时间：{prev_quant.get('asOf')} · 当时价格：{prev_quant.get('price')} · 当时裁决：{prev_quant.get('verdict')} · 原硬止损：{prev_lv.get('hardStopLoss')}\n"
+        f"- 最新实时快照时间：{clean_fresh.get('asOf')} · 当前最新价：{clean_fresh.get('price')} · 最新定量裁决：{clean_fresh.get('verdict')} ({clean_fresh.get('verdictLabel')})\n\n"
+        f"请直接基于下方**最新实时定量 JSON**（结合与上一轮的变化对比，例如是否已触及/突破原硬止损、最新 15m/1H/4H 收线与 RSI/CVD/巨鲸变化、以及 rawEvidence.okxLivePositions 中的用户最新实盘持仓）给出明确的最新裁决与执行指令：\n"
+        f"```json\n{json.dumps(clean_fresh, ensure_ascii=False, indent=2)}\n```"
     )
 
 
 def build_offline_fallback_markdown(quant: dict[str, Any]) -> str:
+    """当未填写 DeepSeek API Key 时的本地离线兜底报告：直接将 Python 定量引擎结果格式化为可读 Markdown。"""
     lv = quant["levels"]
     sz = quant["sizing100xCross"]
     side_cn = "做多 (LONG)" if quant["evaluatedSide"] == "long" else "做空 (SHORT)"
@@ -128,6 +163,7 @@ async def stream_deepseek_completion(
         yield {"type": "content", "delta": fallback_text}
         return
 
+    # 注意：调用 DeepSeek V4 推理模型时不传 temperature 参数，保持原生深度思考链 (reasoning_content) 输出稳定
     payload: dict[str, Any] = {
         "model": chosen_model,
         "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *messages],
@@ -167,6 +203,7 @@ async def stream_deepseek_completion(
                     if not choices:
                         continue
                     delta = choices[0].get("delta") or {}
+                    # DeepSeek V4 先流式吐出思考过程 (reasoning_content)，思考完毕后再吐出正式正文 (content)
                     r_piece = delta.get("reasoning_content")
                     if r_piece:
                         yield {"type": "reasoning", "delta": str(r_piece)}

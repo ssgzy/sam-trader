@@ -163,6 +163,12 @@ async function consumeStream(resp: Response, isFollowup: boolean) {
             ],
           };
           emit();
+        } else if (kind === "quant_update") {
+          state = {
+            ...state,
+            quant: evt.quant as AgentQuantGate,
+          };
+          emit();
         } else if (kind === "reasoning") {
           if (isFollowup && !followupReasoningStarted) {
             followupReasoningStarted = true;

@@ -17,7 +17,13 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
-from .deepseek import ALLOWED_MODELS, build_initial_user_prompt, load_deepseek_config, stream_deepseek_completion
+from .deepseek import (
+    ALLOWED_MODELS,
+    build_followup_user_prompt,
+    build_initial_user_prompt,
+    load_deepseek_config,
+    stream_deepseek_completion,
+)
 from .quant import build_quant_context_and_gate, iso_now
 from .store import AgentHistoryStore
 
@@ -165,6 +171,8 @@ def create_app(
         rec = store.get_session(session_id)
         if not rec:
             raise HTTPException(status_code=404, detail="Session not found")
+        if isinstance(rec.get("quant"), dict):
+            rec["quant"] = {k: v for k, v in rec["quant"].items() if not k.startswith("_")}
         rec["isStreaming"] = session_id in application.state.active_streams
         return {
             "schemaVersion": SCHEMA_VERSION,
@@ -273,18 +281,67 @@ def create_app(
         if not rec:
             raise HTTPException(status_code=404, detail="未找到该审查会话，请先点击「开始风控把关」发起新一轮分析。")
 
-        quant = rec["quant"]
+        prev_quant: dict[str, Any] = rec["quant"]
+        initial_quant: dict[str, Any] = prev_quant.get("_initialQuant") or {
+            k: v for k, v in prev_quant.items() if not k.startswith("_")
+        }
+        msg_text = req.message.strip()
+
+        # Re-collect live multi-timeframe klines, Smart Money, whales & OKX positions on every follow-up!
+        sym = str(prev_quant.get("symbol") or "BTC")
+        if "做多" in msg_text and "做空" not in msg_text:
+            target_side: Literal["long", "short", "auto"] = "long"
+        elif "做空" in msg_text and "做多" not in msg_text:
+            target_side = "short"
+        else:
+            raw_side = str(prev_quant.get("requestedSide") or prev_quant.get("evaluatedSide") or "auto")
+            target_side = raw_side if raw_side in ("long", "short", "auto") else "auto"  # type: ignore[assignment]
+
+        mode_raw = str(prev_quant.get("mode") or "new_trade")
+        mode_val: Literal["new_trade", "position_rescue"] = (
+            "position_rescue" if mode_raw == "position_rescue" else "new_trade"
+        )
+        sz_cfg = prev_quant.get("sizing100xCross") or {}
+        cap_usd = float(sz_cfg.get("capitalUsd") or 1000.0)
+        max_risk = float(sz_cfg.get("maxRiskBudgetPct") or 2.0)
+        habit_sl = float(sz_cfg.get("habitSliderPct") or 5.0)
+        rescue_cfg = prev_quant.get("positionRescue") or {}
+        pos_entry = float(rescue_cfg["entryPrice"]) if rescue_cfg.get("entryPrice") else None
+        pos_side_raw = str(rescue_cfg.get("side") or prev_quant.get("evaluatedSide") or "long")
+        pos_side_val: Literal["long", "short"] = "short" if pos_side_raw == "short" else "long"
+        pos_slider = float(rescue_cfg.get("slider100xPct") or 5.0)
+
+        fresh_quant: dict[str, Any] | None = None
+        try:
+            fresh_quant = await asyncio.to_thread(
+                build_quant_context_and_gate,
+                application.state.runtime_dir,
+                sym,
+                target_side,
+                mode_val,
+                cap_usd,
+                max_risk,
+                habit_sl,
+                pos_entry,
+                pos_side_val,
+                pos_slider,
+            )
+        except Exception:
+            fresh_quant = None
+
+        stored_quant = {**fresh_quant, "_initialQuant": initial_quant} if fresh_quant else None
+
         prior_ui: list[dict[str, str]] = rec["messages"]
         llm_messages: list[dict[str, str]] = [
-            {"role": "user", "content": build_initial_user_prompt(quant, prior_ui[0]["content"] if prior_ui else "")}
+            {"role": "user", "content": build_initial_user_prompt(initial_quant, prior_ui[0]["content"] if prior_ui else "")}
         ]
         for msg in prior_ui[1:]:
             if msg.get("role") in ("user", "assistant") and msg.get("content"):
                 llm_messages.append({"role": msg["role"], "content": msg["content"]})
-        llm_messages.append({"role": "user", "content": req.message.strip()})
+        llm_messages.append({"role": "user", "content": build_followup_user_prompt(msg_text, prev_quant, fresh_quant)})
 
-        updated_ui = [*prior_ui, {"role": "user", "content": req.message.strip()}]
-        store.update_session_turn(req.sessionId, updated_ui)
+        updated_ui = [*prior_ui, {"role": "user", "content": msg_text}]
+        store.update_session_turn(req.sessionId, updated_ui, quant=stored_quant)
 
         prior_reasoning: str = rec.get("reasoningText") or ""
         api_key, base_url = load_deepseek_config(application.state.secret_file)
@@ -296,7 +353,7 @@ def create_app(
             content_acc: list[str] = []
             last_ckpt = time.monotonic()
             try:
-                async for chunk in stream_deepseek_completion(api_key, base_url, req.model, llm_messages, None):
+                async for chunk in stream_deepseek_completion(api_key, base_url, req.model, llm_messages, fresh_quant):
                     await queue.put(chunk)
                     if chunk["type"] == "reasoning":
                         reasoning_acc.append(chunk["delta"])
@@ -335,6 +392,14 @@ def create_app(
         asyncio.create_task(_producer_chat())
 
         async def event_stream():
+            if fresh_quant is not None:
+                yield sse_pack(
+                    {
+                        "type": "quant_update",
+                        "sessionId": req.sessionId,
+                        "quant": fresh_quant,
+                    }
+                )
             while True:
                 item = await queue.get()
                 if item is None:

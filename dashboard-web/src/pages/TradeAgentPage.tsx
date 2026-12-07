@@ -525,7 +525,7 @@ export function TradeAgentPage() {
                 <div className="verdict-card__head">
                   <div>
                     <span className="eyebrow">
-                      {quant.symbol} · {quant.evaluatedSide === "long" ? "做多 LONG 审查" : "做空 SHORT 审查"} · {quant.dataSource.toUpperCase()}
+                      {quant.symbol} · {quant.evaluatedSide === "long" ? "做多 LONG 审查" : "做空 SHORT 审查"} · {quant.dataSource.toUpperCase()} · 快照 {formatLocalTime(quant.asOf).slice(11, 19)}
                     </span>
                     <h3>{quant.verdictLabel}</h3>
                   </div>
@@ -836,7 +836,11 @@ export function TradeAgentPage() {
                 disabled={!sessionId || streaming}
                 value={followupInput}
                 onChange={(e) => setFollowupInput(e.target.value)}
-                placeholder={sessionId ? "基于本次因子快照继续追问（如：破了哪个点必须无条件止损？）…" : "请先点击上方「开始风控把关」生成当前标的快照…"}
+                placeholder={
+                  sessionId
+                    ? "随时追问（如：过了1小时现在怎么样？每次追问会自动重拉最新 K 线与实盘快照）…"
+                    : "请先点击上方「开始风控把关」生成当前标的快照…"
+                }
               />
               <button type="submit" className="button primary" disabled={!sessionId || streaming || !followupInput.trim()}>
                 <Send size={13} /> 发送追问

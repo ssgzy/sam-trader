@@ -79,3 +79,26 @@ def test_agent_endpoints_and_hard_veto(tmp_path: Path):
     hist = client.get("/api/agent/history").json()["data"]["items"]
     assert len(hist) == 1
     assert hist[0]["verdict"] == "NO_TRADE"
+    sid = hist[0]["sessionId"]
+
+    # Simulate 1 hour later follow-up: FOMC passed and price moved cleanly up to ~98,500
+    write_snap(rt, "timetable.json", {"upcomingHighlights": []})
+    later_bars = [
+        {"ts": 1700003600 + i * 3600, "open": 97300 + i * 20, "high": 97500 + i * 20, "low": 97100 + i * 20, "close": 97400 + i * 20, "volume": 120.0}
+        for i in range(60)
+    ]
+    with patch("app.quant.fetch_binance_klines", return_value=later_bars):
+        chat_resp = client.post(
+            "/api/agent/chat",
+            json={"sessionId": sid, "message": "过了 1 小时的线了，现在怎么样，继续做多？", "model": "deepseek-v4-pro"},
+            headers={"Origin": "http://localhost"},
+        )
+        assert chat_resp.status_code == 200
+        chat_events = [json.loads(ln[5:].strip()) for ln in chat_resp.text.splitlines() if ln.startswith("data:")]
+        qupd = next(e for e in chat_events if e["type"] == "quant_update")
+        assert qupd["quant"]["price"] > 98000
+
+    detail = client.get(f"/api/agent/history/{sid}").json()["data"]
+    assert detail["quant"]["price"] > 98000
+    assert "_initialQuant" not in detail["quant"]
+    assert len(detail["messages"]) == 4
