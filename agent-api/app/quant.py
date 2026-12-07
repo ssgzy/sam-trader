@@ -1,9 +1,13 @@
-"""Sam Trader Quantitative Factor & Anti-Liquidation Gatekeeper Engine.
+"""Sam Trader 量化因子聚合与 100x 全仓防爆仓硬风控引擎 (quant.py)
 
-Computes deterministic price anchors (ATR, Swing S/R, EMA/SMA, RSI), aggregates
-live Smart Money + CoinGlass + Whale + Macro/Earnings snapshots, and enforces
-hard anti-liquidation rules tailored to 100x Cross-Margin execution BEFORE
-invoking DeepSeek.
+整体执行流水线（每次点击「开始风控把关」时在 1 秒内完成，随后才把结果交给 DeepSeek 解读）：
+1. 读取本地只读快照（Smart Money 六维评分、CoinGlass 衍生品、Hyperliquid 巨鲸、大单流、快讯、Timetable 日历、OKX 实盘只读风控）。
+2. 实时拉取目标标的 15m / 1H / 4H / 1D 四个周期的 K 线（币圈：Binance -> Hyperliquid；美股：Yahoo Finance）。
+3. 计算核心技术指标：ATR(14) 真实波动幅度、RSI(14) 强弱指标、EMA20/SMA50 均线、以及 S1/S2 支撑位与 R1/R2 阻力位。
+4. 五维因子交叉打分（基础分 50 分，范围 0~100 分），生成五盏红/黄/绿信号灯。
+5. 推导精确挂单区间、结构证伪硬止损价 (SL)、分批止盈价 (TP1/TP2) 与预期盈亏比 (R:R)。
+6. 执行「硬风控一票否决」：检查裸奔未挂止损、总杠杆超限、4h 内重磅雷区、逆势低分、追高过热，输出 NO_TRADE / LIMIT_ONLY / ALLOW_MARKET。
+7. 按「以损定仓」反推 100x 全仓模式下允许拉动的最大安全滑块百分比，并与习惯拉 5% 滑块的爆仓风险做直观对比。
 """
 from __future__ import annotations
 
@@ -24,8 +28,9 @@ HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info"
 YAHOO_ORIGIN = "https://query1.finance.yahoo.com"
 USER_AGENT = "Mozilla/5.0 (X11; Linux aarch64) SamTraderRiskAgent/1.0"
 
-ROUND_TRIP_FEE_PCT = 0.12  # ~0.05% taker x2 + slippage buffer
-CROSS_MAINT_MARGIN_PCT = 0.50  # ~0.5% maintenance margin on 100x
+# 交易摩擦与维持保证金常量（如需微调滑块测算严格度，可修改此处）
+ROUND_TRIP_FEE_PCT = 0.12  # 开平仓双边吃单手续费 (~0.05% x 2) + 止损触发滑点缓冲 = 0.12%
+CROSS_MAINT_MARGIN_PCT = 0.50  # OKX 100x 主流合约第一档维持保证金率约 0.50%
 
 
 def safe_float(val: Any, default: float | None = None) -> float | None:
@@ -62,6 +67,11 @@ def http_post_json(url: str, payload: dict[str, Any], timeout: float = 6.5) -> A
 
 
 def read_snapshot(runtime_dir: Path, filename: str, max_age_sec: float | None = None) -> dict[str, Any]:
+    """从宿主机内存盘 (/run/user/1000/sam-smartmoney) 安全读取各模块的实时 JSON 快照。
+
+    参数 max_age_sec：用于对时效性要求极高的实盘风控快照（如 myrisk.json 限制 90 秒内新鲜有效），
+    一旦快照过期或采集失败则自动丢弃，避免用过期的旧空仓状态误判风险。
+    """
     path = runtime_dir / filename
     if not path.is_file() or path.is_symlink():
         return {}
@@ -213,12 +223,14 @@ def fetch_yahoo_klines(symbol: str, rng: str, interval: str) -> list[dict[str, f
 
 
 def calc_sma(values: list[float], period: int) -> float | None:
+    """简单移动平均线 (SMA)：取最近 period 根 K 线收盘价的算术均值，用于判断中大级别多空分水岭。"""
     if len(values) < period or period <= 0:
         return None
     return sum(values[-period:]) / float(period)
 
 
 def calc_ema(values: list[float], period: int) -> float | None:
+    """指数移动平均线 (EMA)：对近期价格赋予更高权重 (k = 2/(N+1))，对短中线趋势拐点更敏感。"""
     if len(values) < period or period <= 0:
         return None
     k = 2.0 / (period + 1.0)
@@ -229,6 +241,9 @@ def calc_ema(values: list[float], period: int) -> float | None:
 
 
 def calc_rsi(closes: list[float], period: int = 14) -> float | None:
+    """相对强弱指标 RSI(14)（Wilder 平滑算法）：
+    衡量短线涨跌速度，0~100。通常 >=72 视为短线超买（忌追多），<=28 视为短线超卖（忌追空）。
+    """
     if len(closes) < period + 1:
         return None
     gains: list[float] = []
@@ -249,6 +264,9 @@ def calc_rsi(closes: list[float], period: int = 14) -> float | None:
 
 
 def calc_atr(bars: list[dict[str, float]], period: int = 14) -> float | None:
+    """平均真实波幅 ATR(14)（Wilder 平滑算法）：
+    衡量每根 K 线平均上下波动多少美元。止损位必须留出一定倍数的 ATR 缓冲，否则极易被正常上下插针扫损。
+    """
     if len(bars) < period + 1:
         return None
     trs: list[float] = []
@@ -269,7 +287,13 @@ def find_swing_levels(
     price: float,
     atr_1h: float,
 ) -> dict[str, float]:
-    """Identify structural S1/S2 supports below price and R1/R2 resistances above price."""
+    """自动识别现价下方的关键结构支撑位 (S1 / S2) 与上方的关键结构阻力位 (R1 / R2)。
+
+    原理：
+    1. 在近 72 根 1H K 线中寻找「左右各 2 根都比它高/低」的波段拐点（分形高低点）。
+    2. 在近 60 根 4H K 线中寻找大级别波段拐点。
+    3. 按 0.85 倍 1H ATR 对挨得太近的拐点做聚类去重，确保第一道防线 S1/R1 与第二道防线 S2/R2 拉开真实结构层次。
+    """
     pivots_low: list[float] = []
     pivots_high: list[float] = []
 
@@ -332,14 +356,15 @@ def round_px(val: float | None) -> float:
 
 
 def compute_cross_100x_liq_price(entry_price: float, side: str, slider_pct: float) -> float:
-    """Calculate approximate 100x Cross-Margin total-account liquidation price.
+    """测算 OKX「100x 全仓 (Cross Margin)」下整个账户 100% 归零的大致强平价。
 
-    On 100x Cross Margin, slider_pct% of wallet (e.g. 5%) creates a notional position
-    equal to `slider_pct` times total wallet equity (`5% * 100 = 5.0x` effective leverage).
-    Total wallet equity reaches maintenance margin (~0.5% of notional) when price moves
-    `(1 / effective_lev) - 0.005` against the position.
+    核心数学关系（穿透「只开了 5%」的视觉错觉）：
+    - 在 100x 全仓下，拉动 `slider_pct%` 滑块，开出的名义仓位 = `总本金 × (slider_pct% × 100) = 总本金 × slider_pct`。
+      也就是说：**1% 滑块 = 1 倍全账户真实杠杆；5% 滑块 = 5 倍全账户满仓杠杆！**
+    - 全仓模式下，你账户里剩余的 95% 闲置 USDT 全都会被拿去扛浮亏，直到总权益跌破维持保证金 (~0.5%) 才会强平。
+    - 因此反向涨跌约 `(1 / 真实杠杆倍数) - 0.5%` 时（例如拉 5% 滑块反向走 ~19.4%），整个账户将彻底归零！
     """
-    eff_lev = max(0.1, float(slider_pct))  # 1% slider at 100x = 1.0x effective account leverage!
+    eff_lev = max(0.1, float(slider_pct))  # 100x 全仓下：滑块百分比数值 = 全账户真实杠杆倍数
     wipeout_move_frac = max(0.004, (1.0 / eff_lev) - (CROSS_MAINT_MARGIN_PCT / 100.0) - 0.001)
     if side == "long":
         return round_px(max(0.0, entry_price * (1.0 - wipeout_move_frac)))
@@ -472,34 +497,36 @@ def build_quant_context_and_gate(
 
     swings = find_swing_levels(bars_1h, bars_4h, price, atr_1h)
 
-    # --- Aggregate 5 Multi-Source Factor Dimensions ---
-    # 1. Multi-Timeframe Technical Trend Score (-2 to +2)
+    # =========================================================================
+    # 第一部分：汇总五大维度的底层原始信号（趋势、六维量化分、衍生品、链上巨鲸、宏观雷区）
+    # =========================================================================
+    # 1. 多周期均线共振统计（4 项投票：>=3 票看涨判为 bullish，>=3 票看跌判为 bearish，否则为震荡 mixed）
     bull_pts = 0
     bear_pts = 0
-    if price > ema20_1h:
+    if price > ema20_1h:       # 短线：现价站上 1H EMA20
         bull_pts += 1
     else:
         bear_pts += 1
-    if ema20_1h > sma50_1h:
+    if ema20_1h > sma50_1h:    # 中短线：1H 均线呈多头排列
         bull_pts += 1
     else:
         bear_pts += 1
-    if price > ema20_4h:
+    if price > ema20_4h:       # 波段：现价站上 4H EMA20
         bull_pts += 1
     else:
         bear_pts += 1
-    if sma20_1d and price > sma20_1d:
+    if sma20_1d and price > sma20_1d:  # 日线大方向：现价站上日线 20 日均线
         bull_pts += 1
     else:
         bear_pts += 1
 
     tech_bias = "bullish" if bull_pts >= 3 else "bearish" if bear_pts >= 3 else "mixed"
 
-    # 2. Smart Money 6-Dim Score & Derivatives
+    # 2. Smart Money 六维综合评分（来自 opportunities.json）与 CoinGlass 衍生品指标
     sm_score = coin_card.get("score") if coin_card else None
     deriv = coin_card.get("derivatives") if coin_card else None
 
-    # 3. Hyperliquid Whales + WS Tape + Copy Traders
+    # 3. Hyperliquid 链上 5 大巨鲸净敞口 + WS 实时大单流 + OKX 带单员持仓
     whale_consensus = next(
         (c for c in (whales_snap.get("consensus") or []) if str(c.get("coin", "")).upper() == sym),
         None,
@@ -536,7 +563,7 @@ def build_quant_context_and_gate(
                     }
                 )
 
-    # 4. News / Intel & Upcoming Macro / Earnings Landmines
+    # 4. 近 36h 相关快讯与未来 72h 宏观/财报事件日历（重点排查未来 4h 内是否有重磅雷区 imminent_landmine）
     now_ts = time.time()
     recent_intel = [
         it
@@ -568,10 +595,9 @@ def build_quant_context_and_gate(
         None,
     )
 
-    # Decide evaluated direction ("long" or "short")
+    # 若用户在界面选了「客观判断方向 (auto)」，由多周期趋势 + Smart Money 评分 + 巨鲸倾向自动投票选出占优方向
     eval_side = requested_side.lower().strip()
     if eval_side not in ("long", "short"):
-        # Auto-pick stronger side from trend + smart-money + whales
         net_dir_score = (bull_pts - bear_pts) * 12.0
         if sm_score and sm_score.get("total"):
             s_val = float(sm_score["total"]) - 50.0
@@ -583,11 +609,14 @@ def build_quant_context_and_gate(
                 net_dir_score -= 15.0
         eval_side = "long" if net_dir_score >= 0 else "short"
 
-    # Build Factor Traffic Lights (green / amber / red) for the evaluated side
+    # =========================================================================
+    # 第二部分：针对待评估方向 (eval_side) 计算「五维因子红绿灯」与「多维共振分 (0~100)」
+    # 初始基准分为 50 分（中性）；顺向共振加分，逆向冲突扣分。最终低于 42 分将触发硬性禁开拦截。
+    # =========================================================================
     factors: list[dict[str, str]] = []
-    alignment_points = 50  # 0..100 composite alignment
+    alignment_points = 50  # 0..100 多维共振综合得分（起始 50 分）
 
-    # Factor 1: Multi-TF Trend & RSI Overextension
+    # 【维度 1】多周期趋势与短线 RSI 是否过热（顺势 +18 分；顺势但 15m 超买/超卖降为 +8 分；逆大势扣 -20 分）
     if (eval_side == "long" and tech_bias == "bullish") or (eval_side == "short" and tech_bias == "bearish"):
         overext = (eval_side == "long" and (rsi_15m or 50) >= 74) or (eval_side == "short" and (rsi_15m or 50) <= 26)
         if overext:
@@ -630,7 +659,7 @@ def build_quant_context_and_gate(
         )
         alignment_points -= 20
 
-    # Factor 2: Smart Money 6-Dim Score / US Equity RS
+    # 【维度 2】Smart Money 六维量化评分（币圈同向 >=68 分加 +16，反向 >=65 分扣 -18；美股看 20D 相对大盘 SPY 强弱）
     if market_type == "crypto":
         if sm_score and sm_score.get("total") is not None:
             sc_total = float(sm_score["total"])
@@ -690,7 +719,7 @@ def build_quant_context_and_gate(
             )
             alignment_points += 12 if good_rs else (-12 if bad_rs else 0)
 
-    # Factor 3: Derivatives Funding / CVD / Liquidations
+    # 【维度 3】衍生品资金费率拥挤度与 CVD 主动买卖净差（费率极端拥挤防逼空/多杀多扣 -10；CVD 主动资金同向加 +10）
     if deriv:
         fb = safe_float(deriv.get("fundingBinance"), 0.0) or 0.0
         cvd_d = safe_float(deriv.get("cvdDelta"), 0.0) or 0.0
@@ -738,7 +767,7 @@ def build_quant_context_and_gate(
             }
         )
 
-    # Factor 4: On-Chain Whales & Copy Traders
+    # 【维度 4】Hyperliquid 链上巨鲸净多空共识（与巨鲸主仓同向加 +14 分，与巨鲸主仓对着干扣 -15 分）
     if whale_consensus:
         wb = str(whale_consensus.get("bias"))
         l_usd = safe_float(whale_consensus.get("longNotionalUsd"), 0.0) or 0.0
@@ -782,7 +811,7 @@ def build_quant_context_and_gate(
             }
         )
 
-    # Factor 5: Macro / Earnings Landmine & Urgent Intel
+    # 【维度 5】未来 4 小时重磅宏观/财报雷区与突发紧急快讯（4h 内高危事件直接扣 -30 分并触发禁开红线）
     if imminent_landmine:
         factors.append(
             {
@@ -827,22 +856,27 @@ def build_quant_context_and_gate(
 
     alignment_score = max(0, min(100, int(round(alignment_points))))
 
-    # --- Quantitative Entry / Stop-Loss / Take-Profit & 100x Cross-Margin Anti-Liquidation Math ---
+    # =========================================================================
+    # 第三部分：基于支撑/阻力与 ATR 推导精确挂单区间、硬止损 (SL)、分批止盈 (TP1/TP2) 与盈亏比 (R:R)
+    # =========================================================================
     s1, s2, r1, r2 = swings["s1"], swings["s2"], swings["r1"], swings["r2"]
 
     if eval_side == "long":
-        # Ideal pullback entry near max(S1, EMA20_1h - 0.35*ATR)
+        # 做多理想回踩接单区：贴近下方第一支撑 S1 或 1H EMA20 附近，避免半山腰追高
         pullback_anchor = max(s1, min(price - 0.25 * atr_1h, ema20_1h))
         entry_zone_low = round_px(min(pullback_anchor, s1 + 0.2 * atr_1h))
         entry_zone_high = round_px(max(pullback_anchor, s1 + 0.35 * atr_1h))
         limit_entry = round_px((entry_zone_low + entry_zone_high) / 2.0)
-        # Hard invalidation stop below S1 with ATR buffer (at least 0.7% or 0.9*ATR away from entry)
+        # 做多结构证伪硬止损：设在支撑 S1 下方留出 0.4*ATR 缓冲，且距入场价至少留足 max(0.65%, 0.85*ATR) 防插针扫损
         raw_sl = min(s1 - 0.4 * atr_1h, limit_entry - 0.95 * atr_1h)
         min_sl_gap = max(0.0065 * price, 0.85 * atr_1h)
         sl_for_market = round_px(min(raw_sl, price - min_sl_gap))
         sl_for_limit = round_px(min(raw_sl, limit_entry - min_sl_gap * 0.85))
+        # 分批止盈目标：TP1 看第一阻力 R1（建议平半仓并将止损推到开仓保本价），TP2 看第二阻力 R2
         tp1 = round_px(max(r1, price + 1.4 * atr_1h))
         tp2 = round_px(max(r2, tp1 + 1.5 * atr_1h))
+
+        # 综合盈亏比 R:R 计算：按「TP1 平 50% 仓位 + TP2 平剩余 50% 仓位」的加权潜在收益 ÷ 止损风险距离
 
         risk_mkt = max(1e-9, price - sl_for_market)
         reward1_mkt = max(0.0, tp1 - price)
@@ -875,7 +909,12 @@ def build_quant_context_and_gate(
         reward2_lim = max(0.0, limit_entry - tp2)
         rr_limit = round((0.5 * reward1_lim + 0.5 * reward2_lim) / risk_lim, 2)
 
-    # Determine Verdict & Active Entry/Stop Plan
+    # =========================================================================
+    # 第四部分：硬风控一票否决（DeepSeek 无权推翻此处 Python 给出的硬性裁决 verdict）
+    #   - NO_TRADE     ：触碰任一红线，严禁开仓
+    #   - LIMIT_ONLY   ：大方向可做，但当前短线过热或现价盈亏比不足，严禁现价追单，仅限挂单等待
+    #   - ALLOW_MARKET ：趋势、盈亏比与外部雷区全部通过，允许按安全滑块上限入场并同步挂硬止损
+    # =========================================================================
     veto_reasons: list[str] = []
     okx_summary = myrisk_snap.get("summary") if isinstance(myrisk_snap, dict) else None
     if mode == "new_trade" and isinstance(okx_summary, dict):
@@ -892,6 +931,7 @@ def build_quant_context_and_gate(
     if rr_market < 1.8 and rr_limit < 2.0:
         veto_reasons.append(f"上方/下方空间受阻，现价盈亏比 ({rr_market}) 与挂单盈亏比 ({rr_limit}) 均低于 2.0 红线")
 
+    # 防追单检测：虽然大方向没触发禁开，但如果 15m RSI 过热、价格远离 1H EMA20 超过 1.1*ATR、或现价盈亏比 < 2.0，则禁止市价追单
     chase_blocked = (
         (eval_side == "long" and ((rsi_15m or 50) >= 72 or price > ema20_1h + 1.1 * atr_1h))
         or (eval_side == "short" and ((rsi_15m or 50) <= 28 or price < ema20_1h - 1.1 * atr_1h))
@@ -924,7 +964,8 @@ def build_quant_context_and_gate(
             active_rr = rr_market
             can_market_enter = True
     else:
-        # Position Rescue Mode ("已持仓急救诊断 — 专治死撑扛单")
+        # 已持仓急救模式 ("position_rescue" — 专治浮亏死撑扛单)：
+        # 只要关键结构位 S1/R1 已被击穿、账户浮亏超过单笔红线 1.5 倍、或距全仓强平价 <= 6%，立即下达砍仓止损指令！
         p_side = position_side.lower().strip() if position_side.lower().strip() in ("long", "short") else eval_side
         eval_side = p_side
         p_entry = float(position_entry_price) if position_entry_price and position_entry_price > 0 else price
@@ -963,11 +1004,16 @@ def build_quant_context_and_gate(
             verdict_label = "浮盈/结构完好 · 立刻上移保本止损持有"
             verdict_tone = "good"
 
-    # Compute 100x Cross-Margin Position Sizing & Habit Comparison
+    # =========================================================================
+    # 第五部分：100x 全仓「以损定仓」安全滑块测算 vs 习惯 5% 滑块风险对比
+    # 核心公式：安全滑块% = 单笔最大允许亏全账户% (如 2%) ÷ (止损幅度% + 0.12%双边摩擦)
+    # 例子：总本金 $1000，最多愿亏 2% ($20)，若本单止损距离为 1.88%，加上 0.12% 摩擦 = 2.0%，
+    #      则安全滑块上限 = 2.0% ÷ 2.0% = 1.0%（即名义仓位 $1000，打止损刚好只亏 $20，绝不伤筋动骨）。
+    # =========================================================================
     stop_dist_pct = round(abs(active_entry - active_sl) / max(1e-9, active_entry) * 100.0, 2)
     effective_loss_per_1x_pct = stop_dist_pct + ROUND_TRIP_FEE_PCT
     raw_safe_slider = max_risk_pct / max(0.25, effective_loss_per_1x_pct)
-    # Cap at 3.0% on 100x Cross (= 3.0x total account notional) for crypto, 1.0% (= 1x) for US equity
+    # 即使止损极窄，也硬性封顶：加密合约最高不超过 3.0% 滑块（3倍全账户杠杆），美股不超过 1.0%（1倍本金）
     hard_cap_slider = 1.0 if market_type == "us_equity" else 3.0
     safe_slider_100x_pct = 0.0 if verdict == "NO_TRADE" else round(max(0.2, min(hard_cap_slider, raw_safe_slider)), 2)
 
@@ -976,7 +1022,7 @@ def build_quant_context_and_gate(
     safe_stop_loss_usd = round(capital_usd * (safe_stop_loss_account_pct / 100.0), 2)
     safe_liq_price = compute_cross_100x_liq_price(active_entry, eval_side, max(0.2, safe_slider_100x_pct or 1.0))
 
-    # Contrast with user's habitual 5% x 100x Cross Margin!
+    # 对照组：假如仍按以前习惯直接拉 5% 滑块（5 倍全仓满仓），打止损会亏多少、死撑不设止损在哪个价位全账户归零
     habit_notional_usd = round(capital_usd * habit_slider_pct, 2)
     habit_stop_loss_account_pct = round(habit_slider_pct * effective_loss_per_1x_pct, 2)
     habit_stop_loss_usd = round(capital_usd * (habit_stop_loss_account_pct / 100.0), 2)

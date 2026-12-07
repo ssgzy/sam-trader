@@ -1,11 +1,11 @@
 /**
- * Global Singleton Store for AI Trade Gate Agent.
+ * AI 开仓把关全局单例状态仓库 (agentStore.ts)
  *
- * Lives at module scope outside React component lifecycles so switching routes
- * (/agent -> /whales -> /timetable -> /agent) NEVER aborts an active DeepSeek
- * stream or loses the current judgment, reasoning chain, or chat history.
- * Also persists the last sessionId in localStorage so even a full browser
- * reload (F5) automatically restores the active/latest session from SQLite.
+ * 为什么单独抽离到这里（脱离 React 组件生命周期）：
+ * 1. 当你在 DeepSeek 思考/回答过程中切去「巨鲸」「Timetable」「美股」等其他页面时，
+ *    页面组件会卸载，但这里的模块级状态与 SSE 流式读取循环一直在后台继续运行，切回来零丢失。
+ * 2. 将最新 `sessionId` 持久化在 `localStorage`，即使按 F5 刷新整个网页，也会自动从后端 SQLite 恢复上次判断与对话；
+ *    若刷新时后端仍在生成 (`isStreaming: true`)，会自动每 1.2 秒平滑轮询续接直到完成。
  */
 import { useSyncExternalStore } from "react";
 import { fetchJson } from "./api";
@@ -79,6 +79,10 @@ export function updateAgentForm(patch: Partial<AgentStoreState>) {
   emit();
 }
 
+/**
+ * 统一解析后端推来的 SSE 事件流 (`quant` -> `reasoning` -> `content` -> `done`)。
+ * 使用 `requestAnimationFrame` 按屏幕刷新率 (60fps) 合并碎片文本块，避免高频流式渲染卡顿。
+ */
 async function consumeStream(resp: Response, isFollowup: boolean) {
   if (!resp.body) throw new Error("Empty response stream");
   const reader = resp.body.getReader();
@@ -198,6 +202,7 @@ async function consumeStream(resp: Response, isFollowup: boolean) {
   }
 }
 
+/** 发起新一轮「风控把关」或「已持仓急救诊断」 */
 export async function startAgentAnalyze(): Promise<void> {
   if (state.mode === "position_rescue" && (!state.posEntryPrice || Number(state.posEntryPrice) <= 0)) {
     state = { ...state, errorMsg: "已持仓急救模式下，请填入你当前的开仓均价。" };
@@ -255,6 +260,7 @@ export async function startAgentAnalyze(): Promise<void> {
   }
 }
 
+/** 在当前会话的定量因子快照基础上继续发送多轮追问 */
 export async function sendAgentFollowup(rawMsg: string): Promise<void> {
   const msg = rawMsg.trim();
   if (!msg || !state.sessionId || state.streaming) return;

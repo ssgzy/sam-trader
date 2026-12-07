@@ -1,3 +1,11 @@
+/**
+ * AI 开仓把关 & 100x 全仓防爆仓裁决台页面 (`/agent` · TradeAgentPage.tsx)
+ *
+ * 页面结构：
+ * - 顶部控制栏：切换「新开仓把关 / 已持仓急救」、选择标的、模型（V4-Pro / Flash）、同步 OKX 实盘只读本金与单笔亏损红线。
+ * - 左栏（Python 定量硬风控区）：1 秒内展示一票否决结论、100x 全仓安全滑块 vs 习惯 5% 滑块对比、一键复制入场/止损/止盈表、五维因子红绿灯、历史记录。
+ * - 右栏（DeepSeek 首席风控官推演区）：实时折叠/展开 V4 深度思考链 (CoT)、流式 Markdown 报告与多轮自由追问。
+ */
 import React, { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
@@ -52,6 +60,7 @@ function renderInlineFormatted(text: string): React.ReactNode[] {
   });
 }
 
+/** 轻量级 Markdown 渲染器：把 DeepSeek 输出的标题、加粗、行内代码、列表与引用块渲染成排版清晰的卡片内容 */
 function AgentMarkdown({ text }: { text: string }) {
   const lines = text.split("\n");
   return (
@@ -101,6 +110,7 @@ function AgentMarkdown({ text }: { text: string }) {
   );
 }
 
+/** 可一键复制的价格按钮：点击即可把精确入场价 / 硬止损价 / 止盈价复制到剪贴板，方便去交易所填条件单 */
 function CopyablePrice({ value, tone = "" }: { value: number; tone?: string }) {
   const [copied, setCopied] = useState(false);
   const formatted = formatPrice(value);
@@ -158,12 +168,14 @@ export function TradeAgentPage() {
   const okxView = deriveMyRiskViewState(myriskRes);
   const okxData = myriskRes.data?.data;
 
+  // 内部滚动容器引用：用于让思考链和对话仅在各自小框内自动贴底滚动，绝不劫持外层整个网页的上下滑动
   const chatBodyRef = useRef<HTMLDivElement | null>(null);
   const reasoningPreRef = useRef<HTMLPreElement | null>(null);
   const chatPinnedRef = useRef<boolean>(true);
   const reasoningPinnedRef = useRef<boolean>(true);
   const prevRevRef = useRef<number>(completedRevision);
 
+  // 支持从其他页面（如「12 · 风控中心」持仓一键急救按钮）通过 URL 参数带入标的、开仓均价与滑块；同时在首次进入时恢复上次会话
   useEffect(() => {
     const qSym = searchParams.get("symbol");
     const qMode = searchParams.get("mode");

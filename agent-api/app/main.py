@@ -1,4 +1,16 @@
-"""Sam Trader Isolated AI Trade Gate & Risk Agent Service (:8005)."""
+"""Sam Trader AI 开仓把关与防爆仓微服务入口 (main.py · 端口 :8005)
+
+提供接口：
+- `GET  /api/agent/status`              ：检查 DeepSeek Key 是否已就绪、支持的模型列表、历史记录总数
+- `GET  /api/agent/history`             ：获取最近 25 条风控把关历史摘要
+- `GET  /api/agent/history/{session_id}`：加载单次会话完整详情（含 `isStreaming` 后台生成状态标志）
+- `POST /api/agent/analyze`             ：发起新开仓把关或持仓急救（先秒回 `quant` 硬风控卡片，再流式推送思考链与建议）
+- `POST /api/agent/chat`                ：基于同一次因子快照继续多轮追问
+
+架构亮点：
+- 物理隔离真实交易权限（只暴露 GET/POST 查询分析，无任何交易所下单接口）。
+- DeepSeek 流式推演放入独立后台任务 (`_producer`) + `asyncio.Queue`，每 1.2 秒增量落盘 SQLite，即使前端刷新网页也不会中断生成。
+"""
 from __future__ import annotations
 
 import asyncio
@@ -218,6 +230,8 @@ def create_app(
         store: AgentHistoryStore = application.state.store
         store.create_session(session_id, quant, req.model, ui_messages)
 
+        # 将 DeepSeek 流式拉取放入独立后台协程 (_producer)：
+        # 即使浏览器中途切走或按 F5 断开 SSE 连接，后台仍会完整生成并每 1.2 秒向 SQLite 增量存档
         api_key, base_url = load_deepseek_config(application.state.secret_file)
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         application.state.active_streams.add(session_id)
@@ -251,6 +265,7 @@ def create_app(
         asyncio.create_task(_producer())
 
         async def event_stream():
+            # 第 1 帧：秒级返回 Python 算好的定量风控卡片 (quant)，让前端左侧面板立刻渲染点位与滑块上限
             yield sse_pack(
                 {
                     "type": "quant",
