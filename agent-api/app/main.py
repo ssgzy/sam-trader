@@ -36,6 +36,7 @@ from .deepseek import (
     load_deepseek_config,
     stream_deepseek_completion,
 )
+from .hermes_proxy import create_hermes_router
 from .quant import build_quant_context_and_gate, iso_now
 from .store import AgentHistoryStore
 
@@ -85,6 +86,8 @@ def create_app(
     resolved_runtime = runtime_dir or Path(os.getenv("SAM_AGENT_RUNTIME_DIR", "/runtime"))
     resolved_data = data_dir or Path(os.getenv("SAM_AGENT_DATA_DIR", "/data"))
     resolved_secret = secret_file or Path(os.getenv("SAM_AGENT_SECRET_FILE", "/secrets/deepseek.env"))
+    resolved_hermes_sock = Path(os.getenv("SAM_HERMES_SOCKET_PATH", "/hermes-sock/api.sock"))
+    resolved_hermes_secret = Path(os.getenv("SAM_HERMES_SECRET_FILE", "/secrets/hermes.env"))
     allowed_hosts = [
         h.strip()
         for h in os.getenv(
@@ -93,6 +96,14 @@ def create_app(
         ).split(",")
         if h.strip()
     ]
+    allowed_origins = {
+        o.strip().lower()
+        for o in os.getenv(
+            "SAM_AGENT_ALLOWED_ORIGINS",
+            "127.0.0.1,localhost,pi.local,sam-pi.tail6000d9.ts.net",
+        ).split(",")
+        if o.strip()
+    }
 
     application = FastAPI(
         title="Sam Trader AI Risk Gatekeeper API",
@@ -109,27 +120,30 @@ def create_app(
 
     @application.middleware("http")
     async def method_and_origin_guard(request: Request, call_next):
-        if request.method not in ("GET", "POST"):
+        is_hermes_session_route = request.url.path.startswith("/api/hermes/sessions/")
+        allowed_methods = ("GET", "POST", "PATCH", "DELETE") if is_hermes_session_route else ("GET", "POST")
+        if request.method not in allowed_methods:
             return JSONResponse(
                 status_code=405,
                 content={
                     "schemaVersion": SCHEMA_VERSION,
                     "actionable": False,
                     "safety": dict(SAFETY),
-                    "error": {"code": "method_not_allowed", "message": "Only GET and POST allowed"},
+                    "error": {"code": "method_not_allowed", "message": f"Only {', '.join(allowed_methods)} allowed"},
                 },
-                headers={"Allow": "GET, POST"},
+                headers={"Allow": ", ".join(allowed_methods)},
             )
 
-        if request.method == "POST":
+        if request.method in ("POST", "PATCH", "DELETE"):
             origin = request.headers.get("origin")
             if origin:
                 parsed = urlparse(origin)
-                req_host = (request.headers.get("host") or "").split(":")[0]
-                if parsed.hostname not in ("127.0.0.1", "localhost", "pi.local", req_host):
+                req_host = (request.headers.get("host") or "").split(":")[0].lower()
+                origin_host = (parsed.hostname or "").lower()
+                if origin_host not in allowed_origins and origin_host != req_host:
                     return JSONResponse(
                         status_code=403,
-                        content={"error": {"code": "forbidden_origin", "message": "Cross-origin POST rejected"}},
+                        content={"error": {"code": "forbidden_origin", "message": "Cross-origin mutation rejected"}},
                     )
 
         response = await call_next(request)
@@ -138,6 +152,10 @@ def create_app(
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
         return response
+
+    application.include_router(
+        create_hermes_router(resolved_runtime, resolved_hermes_sock, resolved_hermes_secret)
+    )
 
     @application.get("/healthz")
     def healthz() -> dict[str, Any]:

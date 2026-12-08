@@ -26,11 +26,20 @@ services:
       SAM_AGENT_RUNTIME_DIR: /runtime
       SAM_AGENT_DATA_DIR: /data
       SAM_AGENT_SECRET_FILE: /secrets/deepseek.env
+      SAM_HERMES_SOCKET_PATH: /hermes-sock/api.sock
+      SAM_HERMES_SECRET_FILE: /secrets/hermes.env
+      SAM_AGENT_ALLOWED_ORIGINS: "127.0.0.1,localhost,pi.local,sam-pi.tail6000d9.ts.net"
     volumes:
       - type: bind
         source: /run/user/1000/sam-smartmoney
         target: /runtime
         read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/user/1000/sam-hermes
+        target: /hermes-sock
+        read_only: false
         bind:
           create_host_path: false
       - type: bind

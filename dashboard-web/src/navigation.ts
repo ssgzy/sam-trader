@@ -44,6 +44,15 @@ export const NAV_GROUPS: NavGroup[] = [
         description: "DeepSeek 多维因子风控裁决、买卖点测算与 100x 全仓防爆仓把关",
         badge: { text: "AI", tone: "live" },
       },
+      {
+        id: "hermes",
+        path: "/hermes",
+        code: "HM",
+        shortcut: "HM",
+        label: "Hermes 中枢",
+        description: "Hermes 6 条粒子工作线大屏、今日汇报时刻表、Web 对话与 Discord/Cron 只读查看",
+        badge: { text: "LIVE", tone: "live" },
+      },
     ],
   },
   {
