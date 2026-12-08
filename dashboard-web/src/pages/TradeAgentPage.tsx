@@ -7,22 +7,25 @@
  * - 右栏（DeepSeek 首席风控官推演区）：实时折叠/展开 V4 深度思考链 (CoT)、流式 Markdown 报告与多轮自由追问。
  */
 import React, { useEffect, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   AlertTriangle,
   Bot,
   Check,
   ChevronDown,
   ChevronRight,
+  ClipboardCheck,
   Copy,
   History,
   Send,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Target,
 } from "lucide-react";
 import { useApi } from "../lib/api";
 import { deriveMyRiskViewState } from "../lib/myriskState";
+import { EIGHT_PRETRADE_QUESTIONS } from "../lib/reasoningChainData";
 import {
   hydrateLastAgentSessionOnce,
   loadAgentHistorySession,
@@ -38,6 +41,7 @@ import type {
   AgentHistoryItem,
   AgentStatusData,
   MyRiskData,
+  PredictionsData,
   SmartMoneyEnvelope,
 } from "../types/api";
 
@@ -162,12 +166,18 @@ export function TradeAgentPage() {
   } = store;
 
   const [followupInput, setFollowupInput] = useState<string>("");
+  const [showEightDrawer, setShowEightDrawer] = useState<boolean>(false);
+  const [checkedQs, setCheckedQs] = useState<Record<string, boolean>>({});
 
   const statusRes = useApi<AgentEnvelope<AgentStatusData>>("/api/agent/status", 30000);
   const historyRes = useApi<AgentEnvelope<{ items: AgentHistoryItem[] }>>("/api/agent/history", 60000);
   const myriskRes = useApi<SmartMoneyEnvelope<MyRiskData>>("/api/smart-money/myrisk", 30000);
+  const predRes = useApi<SmartMoneyEnvelope<PredictionsData>>("/api/smart-money/predictions?status=open", 30000);
   const okxView = deriveMyRiskViewState(myriskRes);
   const okxData = myriskRes.data?.data;
+  const symbolOpenPredictions = (predRes.data?.data?.items || []).filter(
+    (p) => p.coin === symbol.trim().toUpperCase()
+  );
 
   // 内部滚动容器引用：用于让思考链和对话仅在各自小框内自动贴底滚动，绝不劫持外层整个网页的上下滑动
   const chatBodyRef = useRef<HTMLDivElement | null>(null);
@@ -265,7 +275,14 @@ export function TradeAgentPage() {
         title="AI 开仓把关 & 100x 全仓防爆仓裁决台"
         description="先由 Python 实时拉取多周期 K 线与全站链上/衍生品/宏观快照完成硬风控一票否决和 100x 全仓安全滑块测算，再由 DeepSeek V4 Pro / Flash 进行魔鬼代言人式交叉推演，杜绝半山腰追单与浮亏死撑。"
         actions={
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <button
+              type="button"
+              className={`button ${showEightDrawer ? "amber-active" : ""}`}
+              onClick={() => setShowEightDrawer((v) => !v)}
+            >
+              <ClipboardCheck size={13} /> 下单前 8 问速查卡
+            </button>
             {okxView.isFreshLive && okxData?.account ? (
               <StatusChip
                 text={`OKX 实盘只读: $${okxData.account.totalEquityUsd.toFixed(2)} (${okxData.positions.length} 持仓)`}
@@ -283,6 +300,119 @@ export function TradeAgentPage() {
           </div>
         }
       />
+
+      {/* Collapsible 8-Question Institutional Reasoning Drawer */}
+      {showEightDrawer ? (
+        <Panel
+          className="section-gap"
+          kicker="AOYING REASONING CHAIN · 下单前 30 秒必过自检"
+          title="熬鹰 5 步制度推理链 · 8 问速查卡（答不出 Q2/Q3/Q4 严禁按锚点博弈下单）"
+          edge="warn"
+          right={
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="button"
+                style={{ minHeight: 26, padding: "0 9px", fontSize: 11 }}
+                onClick={() => setCheckedQs({})}
+              >
+                重置勾选
+              </button>
+              <Link
+                className="button"
+                style={{ minHeight: 26, padding: "0 9px", fontSize: 11 }}
+                to="/calibration?tab=handbook"
+              >
+                打开完整 12 约束手册 →
+              </Link>
+            </div>
+          }
+        >
+          <div className="grid-equal">
+            {EIGHT_PRETRADE_QUESTIONS.map((q) => {
+              const checked = Boolean(checkedQs[q.code]);
+              return (
+                <label
+                  key={q.code}
+                  style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: 10,
+                    padding: "10px 12px",
+                    borderRadius: 6,
+                    border: `1px solid ${checked ? "var(--green)" : q.critical ? "color-mix(in srgb, var(--amber) 45%, var(--line))" : "var(--line)"}`,
+                    background: "var(--surface-2)",
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => setCheckedQs((prev) => ({ ...prev, [q.code]: !prev[q.code] }))}
+                    style={{ marginTop: 3 }}
+                  />
+                  <div style={{ fontSize: 12 }}>
+                    <div>
+                      <span className={`mono ${q.critical ? "warning-text" : "muted-text"}`} style={{ marginRight: 6 }}>
+                        {q.code}
+                      </span>
+                      <strong>{q.label}</strong>
+                      {q.critical ? (
+                        <span className="mono negative" style={{ marginLeft: 6, fontSize: 10.5 }}>[必答红线]</span>
+                      ) : null}
+                    </div>
+                    <div className="muted-text" style={{ marginTop: 3, fontSize: 11.5 }}>{q.prompt}</div>
+                  </div>
+                </label>
+              );
+            })}
+          </div>
+        </Panel>
+      ) : null}
+
+      {/* Active Institutional Anchors Strip for Selected Symbol (from predictions.db) */}
+      {symbolOpenPredictions.length > 0 ? (
+        <div
+          style={{
+            marginBottom: 14,
+            padding: "10px 14px",
+            borderRadius: 8,
+            border: "1px solid var(--line)",
+            background: "var(--surface-2)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 12 }}>
+            <span className="eyebrow" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <Target size={13} className="warning-text" />
+              {symbol} 生效制度锚点（将自动注入 DeepSeek 推演）：
+            </span>
+            {symbolOpenPredictions.map((p) => (
+              <span
+                key={p.id}
+                className="mono"
+                style={{
+                  padding: "3px 8px",
+                  borderRadius: 5,
+                  border: "1px solid var(--line)",
+                  background: "var(--surface-3)",
+                }}
+              >
+                #{p.id} <strong className={p.expectDir === "long" ? "positive" : "negative"}>{p.expectDir.toUpperCase()}</strong>{" "}
+                锚点 {formatPrice(p.anchor)} ({p.anchorSrc}) → 目标 {formatPrice(p.expectPx)}
+                {p.invalidatePx ? ` · 失效 ${formatPrice(p.invalidatePx)}` : ""} · 剩 {Math.max(0, p.hoursRemaining).toFixed(1)}h
+              </span>
+            ))}
+          </div>
+          <Link className="button" style={{ minHeight: 26, padding: "0 9px", fontSize: 11 }} to="/calibration?tab=forecast">
+            查看对答案台账 →
+          </Link>
+        </div>
+      ) : null}
 
       {/* Top Control Form */}
       <Panel className="agent-form-panel">

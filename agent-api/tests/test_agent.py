@@ -43,6 +43,29 @@ def test_agent_endpoints_and_hard_veto(tmp_path: Path):
     write_snap(rt, "tape_pool.json", {})
     write_snap(rt, "traders.json", {})
     write_snap(rt, "intel.json", {"items": []})
+    write_snap(
+        rt,
+        "predictions.json",
+        {
+            "available": True,
+            "items": [
+                {
+                    "id": 1,
+                    "coin": "BTC",
+                    "status": "active",
+                    "anchor": 98500.0,
+                    "anchorSrc": "ETF周五收盘",
+                    "constraintTxt": "ETF周末锁死",
+                    "expectDir": "short",
+                    "expectPx": 94000.0,
+                    "invalidatePx": 99000.0,
+                    "invalidateCond": "1h站上99000",
+                    "expectedReaction": "解套抛压",
+                    "hoursRemaining": 36.0,
+                }
+            ],
+        },
+    )
 
     fake_bars = [
         {"ts": 1700000000 + i * 3600, "open": 95000 + i * 20, "high": 95200 + i * 20, "low": 94800 + i * 20, "close": 95100 + i * 20, "volume": 100.0}
@@ -79,6 +102,8 @@ def test_agent_endpoints_and_hard_veto(tmp_path: Path):
         # Even when NO_TRADE, theoretical safeSliderPct must still be calculated (> 0) rather than zeroed!
         assert quant_ev["quant"]["sizing100xCross"]["safeSliderPct"] > 0.0
         assert quant_ev["quant"]["sizing100xCross"]["tradeAllowed"] is False
+        assert len(quant_ev["quant"]["activePredictions"]) == 1
+        assert quant_ev["quant"]["activePredictions"][0]["anchor"] == 98500.0
         assert any("FOMC" in r for r in quant_ev["quant"]["vetoReasons"])
 
     hist = client.get("/api/agent/history").json()["data"]["items"]

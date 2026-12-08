@@ -675,6 +675,23 @@ export interface AgentQuantGate {
   vetoReasons: string[];
   accountWarnings?: string[];
   matchedOkxPosition?: MyRiskPosition | null;
+  activePredictions?: Array<{
+    id: number;
+    coin: string;
+    expectDir: "long" | "short";
+    anchor: number;
+    anchorSrc: string;
+    constraintTxt: string;
+    expectPx: number | null;
+    invalidatePx: number | null;
+    invalidateCond: string;
+    expectedReaction: string;
+    windowEndAt: string | null;
+    hoursRemaining: number | null;
+    distToAnchorPct: number | null;
+    invalidateBreachedNow: boolean;
+    note: string;
+  }>;
   levels: {
     currentPrice: number;
     recommendedEntry: number;
@@ -831,4 +848,63 @@ export interface MyRiskData {
     riskState: "danger" | "caution" | "flat_safe";
   } | null;
   positions: MyRiskPosition[];
+}
+
+export interface PredictionItem {
+  id: number;
+  ts: number | null;
+  createdAt: string | null;
+  coin: string;
+  anchor: number;
+  anchorSrc: string;
+  constraintTxt: string;
+  expectDir: "long" | "short";
+  expectPx: number;
+  windowStart: number;
+  windowStartAt: string | null;
+  windowEnd: number;
+  windowEndAt: string | null;
+  windowHours: number;
+  invalidatePx: number | null;
+  invalidateCond: string;
+  expectedReaction: string;
+  note: string;
+  status: "active" | "pending_due" | "hit" | "miss" | "invalidated";
+  hit: number | null;
+  currentPrice: number | null;
+  hoursRemaining: number;
+  elapsedPct: number;
+  distToAnchorPct: number | null;
+  distToExpectPct: number | null;
+  distToInvalidatePct: number | null;
+  liveDirectionalPct: number | null;
+  outcomePx: number | null;
+  outcomeAt: string | null;
+  mfePct: number | null;
+  maePct: number | null;
+  realizedPct: number | null;
+  failStep: string | null;
+  failNote: string;
+  needsDeepReview: boolean;
+}
+
+export interface PredictionsData {
+  available: boolean;
+  dbAvailable: boolean;
+  methodologyUpdatedAt: string | null;
+  methodologyMarkdown: string;
+  summary: {
+    totalCount: number;
+    activeCount: number;
+    settledValidCount: number;
+    calibrationTarget: number;
+    hitCount: number;
+    missCount: number;
+    invalidatedCount: number;
+    needsDeepReviewCount: number;
+    hitRatePct: number | null;
+    avgRealizedEvPct: number | null;
+    failStepBreakdown: Array<{ step: string; count: number }>;
+  };
+  items: PredictionItem[];
 }

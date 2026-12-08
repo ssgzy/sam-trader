@@ -264,6 +264,52 @@ def create_app(
         data["events"] = events
         return wrap(raw, data)
 
+    @application.get("/api/smart-money/predictions")
+    def get_predictions(
+        coin: str | None = Query(default=None, max_length=16),
+        status: str | None = Query(default=None, max_length=20),
+    ) -> dict[str, Any]:
+        base = application.state.runtime_dir.resolve()
+        candidate = (base / "predictions.json").resolve()
+        if not candidate.is_file():
+            return wrap(
+                {"meta": {"generatedAt": iso_now(), "generatedTs": time.time(), "asOf": None}},
+                {
+                    "available": False,
+                    "dbAvailable": False,
+                    "methodologyUpdatedAt": None,
+                    "methodologyMarkdown": "",
+                    "summary": {
+                        "totalCount": 0,
+                        "activeCount": 0,
+                        "settledValidCount": 0,
+                        "calibrationTarget": 30,
+                        "hitCount": 0,
+                        "missCount": 0,
+                        "invalidatedCount": 0,
+                        "needsDeepReviewCount": 0,
+                        "hitRatePct": None,
+                        "avgRealizedEvPct": None,
+                        "failStepBreakdown": [],
+                    },
+                    "items": [],
+                },
+            )
+        raw = load_snapshot("predictions.json")
+        data = dict(raw["data"])
+        items = data.get("items", [])
+        if coin:
+            sym = coin.strip().upper()
+            items = [i for i in items if str(i.get("coin", "")).upper() == sym]
+        if status:
+            st = status.strip().lower()
+            if st == "open":
+                items = [i for i in items if i.get("status") in ("active", "pending_due")]
+            else:
+                items = [i for i in items if str(i.get("status", "")).lower() == st]
+        data["items"] = items
+        return wrap(raw, data)
+
     return application
 
 

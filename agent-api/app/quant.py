@@ -403,6 +403,7 @@ def build_quant_context_and_gate(
     traders_snap = read_snapshot(runtime_dir, "traders.json")
     intel_snap = read_snapshot(runtime_dir, "intel.json")
     tt_snap = read_snapshot(runtime_dir, "timetable.json")
+    predictions_snap = read_snapshot(runtime_dir, "predictions.json")
     myrisk_snap = read_snapshot(runtime_dir, "myrisk.json", max_age_sec=90.0)
 
     eq_items = {str(i.get("symbol", "")).upper(): i for i in (eq_snap.get("items") or [])}
@@ -1100,6 +1101,34 @@ def build_quant_context_and_gate(
             "distanceToLiqPct": round(abs(price - liq_now) / price * 100.0, 2),
         }
 
+    active_predictions: list[dict[str, Any]] = []
+    for pr in (predictions_snap.get("items") or []):
+        if str(pr.get("coin", "")).upper() != sym or pr.get("status") not in ("active", "pending_due"):
+            continue
+        p_anc = safe_float(pr.get("anchor"), 0.0) or 0.0
+        p_inv = safe_float(pr.get("invalidatePx"), 0.0) or 0.0
+        p_dir = str(pr.get("expectDir") or "long").lower()
+        inv_breached = bool(p_inv > 0 and ((price <= p_inv) if p_dir == "long" else (price >= p_inv)))
+        active_predictions.append(
+            {
+                "id": pr.get("id"),
+                "coin": sym,
+                "expectDir": p_dir,
+                "anchor": p_anc,
+                "anchorSrc": pr.get("anchorSrc") or "",
+                "constraintTxt": pr.get("constraintTxt") or "",
+                "expectPx": pr.get("expectPx"),
+                "invalidatePx": p_inv if p_inv > 0 else None,
+                "invalidateCond": pr.get("invalidateCond") or "",
+                "expectedReaction": pr.get("expectedReaction") or "",
+                "windowEndAt": pr.get("windowEndAt"),
+                "hoursRemaining": pr.get("hoursRemaining"),
+                "distToAnchorPct": round((price - p_anc) / p_anc * 100.0, 2) if p_anc > 0 else None,
+                "invalidateBreachedNow": inv_breached,
+                "note": pr.get("note") or "",
+            }
+        )
+
     return {
         "asOf": iso_now(),
         "symbol": sym,
@@ -1118,6 +1147,7 @@ def build_quant_context_and_gate(
         "vetoReasons": veto_reasons,
         "accountWarnings": account_warnings,
         "matchedOkxPosition": matched_okx_pos,
+        "activePredictions": active_predictions,
         "levels": {
             "currentPrice": round_px(price),
             "recommendedEntry": active_entry,
@@ -1185,5 +1215,6 @@ def build_quant_context_and_gate(
             "upcomingCatalysts": upcoming_catalysts[:4],
             "okxLiveAccount": myrisk_snap.get("account") if isinstance(myrisk_snap, dict) else None,
             "okxLivePositions": (myrisk_snap.get("positions") or [])[:6] if isinstance(myrisk_snap, dict) else [],
+            "activeInstitutionalPredictions": active_predictions,
         },
     }

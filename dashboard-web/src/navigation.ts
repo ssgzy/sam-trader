@@ -127,8 +127,8 @@ export const NAV_GROUPS: NavGroup[] = [
         path: "/calibration",
         code: "10",
         shortcut: "CA",
-        label: "Calibration",
-        description: "Smart Money 六维权重结构、历史评分分布与 IC 校准基线",
+        label: "Calibration & Forecast",
+        description: "熬鹰 5 步推理链预测对答案台账 (predictions.db)、12 约束手册与六维评分 IC 校准",
         badge: { text: "LIVE", tone: "live" },
       },
       {

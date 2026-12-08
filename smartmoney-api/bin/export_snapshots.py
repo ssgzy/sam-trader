@@ -1566,7 +1566,7 @@ def export_health(
     # DB sizes
     db_sizes = []
     total_db_bytes = 0
-    for name in ("wallets.db", "tape.db", "aoying.db", "market.db", "calib.db"):
+    for name in ("wallets.db", "tape.db", "aoying.db", "market.db", "calib.db", "predictions.db"):
         p = sm_root / name
         sz = p.stat().st_size if p.is_file() else 0
         total_db_bytes += sz
@@ -1590,6 +1590,183 @@ def export_health(
         "totalDbMb": round(total_db_bytes / 1024 / 1024, 2),
         "databases": db_sizes,
         "checks": checks,
+    }
+
+
+def export_predictions(sm_root: Path, live_prices: dict[str, float]) -> dict[str, Any]:
+    now = now_ts()
+    md_path = sm_root / "references" / "reasoning-chain.md"
+    methodology_md = ""
+    md_updated_at: str | None = None
+    if md_path.is_file():
+        try:
+            methodology_md = md_path.read_text(encoding="utf-8")[:40000]
+            md_updated_at = iso_from_ts(md_path.stat().st_mtime)
+        except OSError:
+            methodology_md = ""
+
+    con = open_ro_db(sm_root / "predictions.db")
+    canonical_steps = ["②约束/锚点", "③持仓者", "④动机", "⑤时间窗"]
+    if con is None:
+        return {
+            "available": bool(methodology_md),
+            "dbAvailable": False,
+            "methodologyUpdatedAt": md_updated_at,
+            "methodologyMarkdown": methodology_md,
+            "summary": {
+                "totalCount": 0,
+                "activeCount": 0,
+                "settledValidCount": 0,
+                "calibrationTarget": 30,
+                "hitCount": 0,
+                "missCount": 0,
+                "invalidatedCount": 0,
+                "needsDeepReviewCount": 0,
+                "hitRatePct": None,
+                "avgRealizedEvPct": None,
+                "failStepBreakdown": [{"step": s, "count": 0} for s in canonical_steps],
+            },
+            "items": [],
+        }
+
+    items: list[dict[str, Any]] = []
+    step_counts: dict[str, int] = {s: 0 for s in canonical_steps}
+    hit_cnt = 0
+    miss_cnt = 0
+    inv_cnt = 0
+    active_cnt = 0
+    deep_cnt = 0
+    valid_realized: list[float] = []
+
+    try:
+        has_table = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='predictions'"
+        ).fetchone()
+        rows = (
+            con.execute("SELECT * FROM predictions ORDER BY id DESC LIMIT 200").fetchall()
+            if has_table
+            else []
+        )
+        for r in rows:
+            rk = set(r.keys())
+            pid = int(r["id"])
+            ts = normalize_ts(r["ts"])
+            coin = str(r["coin"] or "").strip().upper()
+            anchor = safe_float(r["anchor"], 0.0)
+            exp_dir = str(r["expect_dir"] or "long").strip().lower()
+            exp_px = safe_float(r["expect_px"], 0.0)
+            w_start = normalize_ts(r["window_start"]) or ts or now
+            w_end = normalize_ts(r["window_end"]) or (w_start + 86400.0)
+            inv_px_raw = r["invalidate_px"] if "invalidate_px" in rk else None
+            inv_px = safe_float(inv_px_raw, 0.0) if inv_px_raw is not None else 0.0
+            hit_val = int(r["hit"]) if ("hit" in rk and r["hit"] is not None) else None
+            fail_step = str(r["fail_step"]).strip() if ("fail_step" in rk and r["fail_step"]) else None
+            needs_deep = bool(r["needs_deep_review"]) if ("needs_deep_review" in rk and r["needs_deep_review"]) else False
+
+            if hit_val == 1:
+                status = "hit"
+                hit_cnt += 1
+            elif hit_val == 0:
+                status = "miss"
+                miss_cnt += 1
+            elif hit_val == -1:
+                status = "invalidated"
+                inv_cnt += 1
+            else:
+                active_cnt += 1
+                status = "pending_due" if w_end <= now else "active"
+
+            if needs_deep:
+                deep_cnt += 1
+            if hit_val in (0, 1) and r["realized_pct"] is not None:
+                valid_realized.append(safe_float(r["realized_pct"]))
+            if hit_val in (0, -1) and fail_step:
+                step_counts[fail_step] = step_counts.get(fail_step, 0) + 1
+
+            cur_px = live_prices.get(coin)
+            hours_rem = round((w_end - now) / 3600.0, 1)
+            elapsed_pct = round(
+                min(100.0, max(0.0, (now - w_start) / max(1.0, w_end - w_start) * 100.0)),
+                1,
+            )
+            dist_anchor_pct = round((cur_px - anchor) / anchor * 100.0, 2) if (cur_px and anchor > 0) else None
+            dist_expect_pct = round((exp_px - cur_px) / cur_px * 100.0, 2) if (cur_px and exp_px > 0) else None
+            dist_inv_pct = round(abs(cur_px - inv_px) / cur_px * 100.0, 2) if (cur_px and inv_px > 0) else None
+            live_dir_pct = (
+                round(((cur_px / anchor - 1.0) * 100.0) * (1.0 if exp_dir == "long" else -1.0), 2)
+                if (cur_px and anchor > 0)
+                else None
+            )
+
+            out_ts = normalize_ts(r["outcome_time"]) if ("outcome_time" in rk and r["outcome_time"]) else None
+            items.append(
+                {
+                    "id": pid,
+                    "ts": ts,
+                    "createdAt": iso_from_ts(ts),
+                    "coin": coin,
+                    "anchor": round(anchor, 6),
+                    "anchorSrc": str(r["anchor_src"] or ""),
+                    "constraintTxt": str(r["constraint_txt"] or ""),
+                    "expectDir": "short" if exp_dir == "short" else "long",
+                    "expectPx": round(exp_px, 6),
+                    "windowStart": w_start,
+                    "windowStartAt": iso_from_ts(w_start),
+                    "windowEnd": w_end,
+                    "windowEndAt": iso_from_ts(w_end),
+                    "windowHours": round((w_end - w_start) / 3600.0, 1),
+                    "invalidatePx": round(inv_px, 6) if inv_px > 0 else None,
+                    "invalidateCond": str(r["invalidate_cond"] or "") if "invalidate_cond" in rk else "",
+                    "expectedReaction": str(r["expected_reaction"] or "") if "expected_reaction" in rk else "",
+                    "note": str(r["note"] or "") if "note" in rk else "",
+                    "status": status,
+                    "hit": hit_val,
+                    "currentPrice": cur_px,
+                    "hoursRemaining": hours_rem,
+                    "elapsedPct": elapsed_pct,
+                    "distToAnchorPct": dist_anchor_pct,
+                    "distToExpectPct": dist_expect_pct,
+                    "distToInvalidatePct": dist_inv_pct,
+                    "liveDirectionalPct": live_dir_pct,
+                    "outcomePx": round(safe_float(r["outcome_px"]), 6) if r["outcome_px"] is not None else None,
+                    "outcomeAt": iso_from_ts(out_ts),
+                    "mfePct": round(safe_float(r["mfe_pct"]), 2) if ("mfe_pct" in rk and r["mfe_pct"] is not None) else None,
+                    "maePct": round(safe_float(r["mae_pct"]), 2) if ("mae_pct" in rk and r["mae_pct"] is not None) else None,
+                    "realizedPct": round(safe_float(r["realized_pct"]), 2) if r["realized_pct"] is not None else None,
+                    "failStep": fail_step,
+                    "failNote": str(r["fail_note"] or "") if ("fail_note" in rk and r["fail_note"]) else "",
+                    "needsDeepReview": needs_deep,
+                }
+            )
+    finally:
+        con.close()
+
+    settled_valid = hit_cnt + miss_cnt
+    hit_rate = round(hit_cnt / settled_valid * 100.0, 1) if settled_valid > 0 else None
+    avg_ev = round(sum(valid_realized) / len(valid_realized), 2) if valid_realized else None
+    breakdown = [{"step": s, "count": step_counts.pop(s, 0)} for s in canonical_steps]
+    for extra_k, extra_v in sorted(step_counts.items(), key=lambda kv: kv[1], reverse=True):
+        breakdown.append({"step": extra_k, "count": extra_v})
+
+    return {
+        "available": True,
+        "dbAvailable": True,
+        "methodologyUpdatedAt": md_updated_at,
+        "methodologyMarkdown": methodology_md,
+        "summary": {
+            "totalCount": len(items),
+            "activeCount": active_cnt,
+            "settledValidCount": settled_valid,
+            "calibrationTarget": 30,
+            "hitCount": hit_cnt,
+            "missCount": miss_cnt,
+            "invalidatedCount": inv_cnt,
+            "needsDeepReviewCount": deep_cnt,
+            "hitRatePct": hit_rate,
+            "avgRealizedEvPct": avg_ev,
+            "failStepBreakdown": breakdown,
+        },
+        "items": items,
     }
 
 
@@ -1618,6 +1795,14 @@ def run_export(
     equities_data, timetable_data, overview_eq_summary, equities_ts = export_equities_and_timetable(
         eq_db, wl_path, all_events
     )
+    live_price_map: dict[str, float] = {}
+    for c in opp_data.get("coins") or []:
+        if c.get("symbol") and c.get("price"):
+            live_price_map[str(c["symbol"]).upper()] = float(c["price"])
+    for eq in equities_data.get("items") or []:
+        if eq.get("symbol") and eq.get("price"):
+            live_price_map[str(eq["symbol"]).upper()] = float(eq["price"])
+    predictions_data = export_predictions(sm_root, live_price_map)
     health_data = export_health(sm_root, whale_ts, market_ts, tape_ts, traders_ts, intel_ts, equities_ts, eq_db)
 
     generated_ts = now_ts()
@@ -1670,6 +1855,7 @@ def run_export(
         "dryrun_portfolio.json": {"meta": meta, "data": portfolio_data},
         "equities.json": {"meta": meta, "data": equities_data},
         "timetable.json": {"meta": meta, "data": timetable_data},
+        "predictions.json": {"meta": meta, "data": predictions_data},
         "overview.json": {"meta": meta, "data": overview_data},
     }
 

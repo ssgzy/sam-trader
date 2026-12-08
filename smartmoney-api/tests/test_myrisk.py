@@ -304,6 +304,26 @@ class OkxMyRiskSimulatedTests(unittest.TestCase):
             self.assertEqual(mr["sourceState"], "stale")
             self.assertEqual(mr["freshness"]["maxAgeSeconds"], 90)
 
+            pred_payload = {
+                "meta": {"generatedAt": "2026-12-08T02:40:00Z", "generatedTs": time.time() - 5.0},
+                "data": {
+                    "available": True,
+                    "dbAvailable": True,
+                    "methodologyUpdatedAt": "2026-12-08T01:54:00Z",
+                    "methodologyMarkdown": "# 熬鹰推理链",
+                    "summary": {"totalCount": 2, "activeCount": 1, "settledValidCount": 1, "calibrationTarget": 30, "hitCount": 1, "missCount": 0, "invalidatedCount": 0, "needsDeepReviewCount": 0, "hitRatePct": 100.0, "avgRealizedEvPct": 4.2, "failStepBreakdown": []},
+                    "items": [
+                        {"id": 1, "coin": "BTC", "status": "active", "anchor": 48764.5, "expectDir": "short", "expectPx": 47000.0},
+                        {"id": 2, "coin": "ETH", "status": "hit", "anchor": 3200.0, "expectDir": "long", "expectPx": 3500.0},
+                    ],
+                },
+            }
+            (root / "predictions.json").write_text(json.dumps(pred_payload), encoding="utf-8")
+            pr = client.get("/api/smart-money/predictions?coin=BTC&status=open").json()
+            self.assertEqual(pr["sourceState"], "live")
+            self.assertEqual(len(pr["data"]["items"]), 1)
+            self.assertEqual(pr["data"]["items"][0]["anchor"], 48764.5)
+
 
 if __name__ == "__main__":
     unittest.main()
