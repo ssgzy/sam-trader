@@ -1,13 +1,10 @@
 /**
- * Hermes 工作线生物神经脉冲 (`bioSpikes` + `createRadialGradient`) 拓扑画布 (HermesFlowCanvas.tsx)
+ * Hermes 工作线极简流光脉冲拓扑画布 (HermesFlowCanvas.tsx)
  *
- * 视觉设计（纯 Canvas 2D、零第三方依赖、30fps 节流、离屏自动休眠）：
- * - 缓慢舒缓的生物电脉冲节奏（单次横跨约 8s~24s，彻底告别躁动高速闪烁）
- * - 每条光纤由「柔和生物荧光鞘层 + 清晰轴突主纤」组成，沿曲线缓慢滑行 `bioSpikes`：
- *   1. 贴合贝塞尔弧度的渐变彗尾（tapered comet trail）；
- *   2. 沿法线方向隆起的双相生物动作电位尖峰（depolarization + hyperpolarization `bioSpike` 波形）；
- *   3. 多段色标 `createRadialGradient` 生物荧光晕 + 高亮核芯（暗色模式下叠加 `lighter` 光学发光）。
- * - 中央 `HERMES` 神经中枢带缓慢呼吸的 `createRadialGradient` 场晕与 24 根有机径向 `bioSpikes` 脉冲冠。
+ * 视觉风格（克制、精密、适配明暗双主题、30fps 节流、离屏自动休眠）：
+ * - 极细精密贝塞尔轨道 + 缓慢舒缓滑行的修长渐变光丝（单程 9s~24s）
+ * - 光丝前端配精致 `createRadialGradient` 柔光星核（无臃肿鼓包、无杂乱触角）
+ * - 中央 `HERMES` 精密双环中枢：柔和径向底光 + 脉冲涟漪环 + 内部极细神经微波形
  */
 import { useEffect, useRef, useState } from "react";
 
@@ -33,14 +30,6 @@ interface RightTarget {
   id: string;
   label: string;
   sub: string;
-}
-
-interface BioSpikeSpec {
-  phase: number;
-  tailSpan: number;
-  spikeAmp: number;
-  glowRadius: number;
-  polarity: number;
 }
 
 const RIGHT_TARGETS: RightTarget[] = [
@@ -84,47 +73,12 @@ function cubicPoint(
   ];
 }
 
-function cubicNormal(
-  t: number,
-  x0: number,
-  y0: number,
-  cx1: number,
-  cy1: number,
-  cx2: number,
-  cy2: number,
-  x1: number,
-  y1: number
-): [number, number] {
-  const u = 1 - t;
-  const dx = 3 * u * u * (cx1 - x0) + 6 * u * t * (cx2 - cx1) + 3 * t * t * (x1 - cx2);
-  const dy = 3 * u * u * (cy1 - y0) + 6 * u * t * (cy2 - cy1) + 3 * t * t * (y1 - cy2);
-  const len = Math.hypot(dx, dy) || 1;
-  return [-dy / len, dx / len];
-}
-
 function hexToRgba(hex: string, alpha: number): string {
   const clean = hex.replace("#", "");
   const r = parseInt(clean.slice(0, 2), 16);
   const g = parseInt(clean.slice(2, 4), 16);
   const b = parseInt(clean.slice(4, 6), 16);
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-}
-
-/** 根据状态生成确定性的生物脉冲 (bioSpikes) 列表 */
-function buildBioSpikes(status: WorkstreamLane["status"], seed: number): BioSpikeSpec[] {
-  if (status === "paused") return [];
-  const count = status === "active" ? 3 : status === "upcoming" || status === "warning" ? 2 : 1;
-  const specs: BioSpikeSpec[] = [];
-  for (let i = 0; i < count; i++) {
-    specs.push({
-      phase: (seed + i / count) % 1,
-      tailSpan: status === "active" ? 0.16 : status === "warning" ? 0.14 : 0.12,
-      spikeAmp: status === "active" ? 8.5 : status === "warning" ? 9.5 : status === "upcoming" ? 6.5 : status === "silent" ? 3.5 : 5.2,
-      glowRadius: status === "active" ? 19 : status === "warning" ? 18 : status === "upcoming" ? 15 : status === "silent" ? 11 : 13,
-      polarity: (i + Math.round(seed * 10)) % 2 === 0 ? 1 : -1,
-    });
-  }
-  return specs;
 }
 
 export function HermesFlowCanvas({
@@ -162,12 +116,12 @@ export function HermesFlowCanvas({
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
     let visible = true;
     let width = Math.max(640, wrap.clientWidth);
-    let height = 352;
+    let height = 348;
     let dpr = Math.min(2, window.devicePixelRatio || 1);
 
     const resize = () => {
       width = Math.max(540, wrap.clientWidth);
-      height = width < 760 ? 390 : 352;
+      height = width < 760 ? 386 : 348;
       dpr = Math.min(2, window.devicePixelRatio || 1);
       canvas.width = Math.round(width * dpr);
       canvas.height = Math.round(height * dpr);
@@ -191,16 +145,16 @@ export function HermesFlowCanvas({
       const isLight = document.documentElement.getAttribute("data-theme") === "light";
       return {
         isLight,
-        bg: isLight ? "#f4f6f9" : "#0d1117",
-        grid: isLight ? "rgba(15, 23, 42, 0.04)" : "rgba(148, 163, 184, 0.045)",
-        cardFill: isLight ? "rgba(255, 255, 255, 0.92)" : "rgba(17, 22, 31, 0.88)",
-        cardStroke: isLight ? "rgba(15, 23, 42, 0.14)" : "rgba(148, 163, 184, 0.2)",
+        bg: isLight ? "#f6f7f9" : "#0e1218",
+        grid: isLight ? "rgba(15, 23, 42, 0.036)" : "rgba(148, 163, 184, 0.045)",
+        cardFill: isLight ? "rgba(255, 255, 255, 0.96)" : "rgba(18, 23, 32, 0.92)",
+        cardStroke: isLight ? "rgba(15, 23, 42, 0.12)" : "rgba(148, 163, 184, 0.18)",
         text: isLight ? "#0f172a" : "#e6edf7",
-        muted: isLight ? "#526075" : "#8b9bb4",
-        coreFill: isLight ? "#ffffff" : "#0f1520",
+        muted: isLight ? "#5b677a" : "#8b9bb4",
+        coreFill: isLight ? "#ffffff" : "#121824",
         colors: {
-          active: isLight ? "#0d9f6e" : "#4ee2a1",
-          upcoming: isLight ? "#c97a00" : "#f0bc5e",
+          active: isLight ? "#0f9d6e" : "#4ee2a1",
+          upcoming: isLight ? "#d97706" : "#f0bc5e",
           healthy: isLight ? "#2563eb" : "#7db3f5",
           silent: isLight ? "#64748b" : "#6b82a4",
           warning: isLight ? "#dc2626" : "#f87171",
@@ -215,7 +169,7 @@ export function HermesFlowCanvas({
     const draw = (nowMs: number) => {
       rafId = requestAnimationFrame(draw);
       if (!visible) return;
-      if (!reducedMotion && nowMs - lastFrame < 33) return; // 锁定 ~30fps
+      if (!reducedMotion && nowMs - lastFrame < 33) return;
       lastFrame = nowMs;
 
       const tSec = reducedMotion ? 0 : nowMs * 0.001;
@@ -226,27 +180,30 @@ export function HermesFlowCanvas({
       ctx.save();
       ctx.scale(dpr, dpr);
 
-      const leftCardW = Math.min(228, Math.max(156, width * 0.25));
-      const rightCardW = Math.min(184, Math.max(126, width * 0.19));
+      // 加宽左右卡片宽度，彻底防止中文标题与 #daily-github-radar 截断
+      const leftCardW = Math.min(226, Math.max(166, width * 0.23));
+      const rightCardW = Math.min(204, Math.max(156, width * 0.21));
       const leftX = 16;
       const rightX = width - rightCardW - 16;
-      const cx = width * 0.525;
+      const midSpanStart = leftX + leftCardW;
+      const midSpanEnd = rightX;
+      const cx = (midSpanStart + midSpanEnd) * 0.5;
       const cy = height * 0.5;
-      const coreR = Math.min(48, Math.max(38, width * 0.049));
+      const coreR = Math.min(46, Math.max(38, width * 0.044));
       const coreColor = activeNow > 0 ? pal.colors.active : pal.colors.healthy;
 
-      // 1. 深层背景 + 中央生物荧光径向底光 (createRadialGradient)
+      // 1. 干净背景 + 极其克制的径向环境柔光
       ctx.fillStyle = pal.bg;
       ctx.fillRect(0, 0, width, height);
 
-      const ambientGrad = ctx.createRadialGradient(cx, cy, coreR * 0.3, cx, cy, Math.max(width * 0.42, 260));
-      ambientGrad.addColorStop(0, hexToRgba(coreColor, pal.isLight ? 0.11 : 0.15));
-      ambientGrad.addColorStop(0.45, hexToRgba(pal.colors.healthy, pal.isLight ? 0.04 : 0.055));
-      ambientGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
-      ctx.fillStyle = ambientGrad;
+      const bgGlow = ctx.createRadialGradient(cx, cy, coreR * 0.4, cx, cy, Math.max(width * 0.36, 220));
+      bgGlow.addColorStop(0, hexToRgba(coreColor, pal.isLight ? 0.08 : 0.13));
+      bgGlow.addColorStop(0.55, hexToRgba(pal.colors.healthy, pal.isLight ? 0.025 : 0.04));
+      bgGlow.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = bgGlow;
       ctx.fillRect(0, 0, width, height);
 
-      // 细腻仪器网格
+      // 细腻建筑坐标网格
       ctx.strokeStyle = pal.grid;
       ctx.lineWidth = 1;
       for (let gx = 28; gx < width; gx += 36) {
@@ -279,8 +236,8 @@ export function HermesFlowCanvas({
         return { rt, x: rightX, y, w: rightCardW, h: 41, anchorX: rightX, anchorY: y };
       });
 
-      /** 绘制单条生物轴突光纤 + 缓慢流动的 `bioSpikes` + `createRadialGradient` 荧光头 */
-      const drawBioAxon = (
+      /** 绘制极简精密轨道 + 缓慢滑行的修长流光脉冲 + 精致 createRadialGradient 微光核 */
+      const drawStream = (
         x0: number,
         y0: number,
         x1: number,
@@ -291,223 +248,186 @@ export function HermesFlowCanvas({
         phaseSeed: number
       ) => {
         const dx = Math.abs(x1 - x0) * 0.48;
-        // 极其轻微的有机呼吸偏移（让曲线有生命感，绝不晃眼）
-        const breathe = reducedMotion ? 0 : Math.sin(tSec * 0.55 + phaseSeed * 6.28) * 2.2;
         const cx1 = x0 + dx;
-        const cy1 = y0 + breathe;
+        const cy1 = y0;
         const cx2 = x1 - dx;
-        const cy2 = y1 - breathe;
+        const cy2 = y1;
 
         ctx.save();
-
-        // A. 柔和外荧光鞘层
-        if (status !== "paused") {
-          ctx.beginPath();
-          ctx.moveTo(x0, y0);
-          ctx.bezierCurveTo(cx1, cy1, cx2, cy2, x1, y1);
-          ctx.strokeStyle = hexToRgba(color, dimmed ? 0.04 : status === "active" ? 0.16 : 0.08);
-          ctx.lineWidth = status === "active" ? 5.5 : 3.6;
-          ctx.stroke();
-        }
-
-        // B. 清晰轴突主纤
+        // 极细基线轨道
         ctx.beginPath();
         ctx.moveTo(x0, y0);
         ctx.bezierCurveTo(cx1, cy1, cx2, cy2, x1, y1);
         if (status === "paused") ctx.setLineDash([4, 6]);
         ctx.strokeStyle = hexToRgba(
           color,
-          dimmed ? 0.12 : status === "active" ? 0.48 : status === "warning" ? 0.46 : status === "silent" ? 0.22 : 0.3
+          dimmed ? 0.08 : status === "active" ? (pal.isLight ? 0.28 : 0.34) : status === "silent" ? 0.16 : 0.22
         );
-        ctx.lineWidth = status === "active" ? 1.7 : 1.15;
+        ctx.lineWidth = status === "active" ? 1.35 : 1.0;
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // C. 缓慢游动的 `bioSpikes` 动作电位尖峰 + `createRadialGradient` 生物荧光晕
         if (!reducedMotion && status !== "paused") {
-          // 舒缓速度：单程约 8s (active) ~ 24s (silent)
+          // 慢速舒缓流动：单程约 9s (active) ~ 24s (silent)
           const speed =
             status === "active"
-              ? 0.125
+              ? 0.11
               : status === "warning"
-              ? 0.145
+              ? 0.125
               : status === "upcoming"
-              ? 0.092
+              ? 0.082
               : status === "silent"
               ? 0.042
-              : 0.072;
+              : 0.065;
+          const count = status === "active" ? 2 : 1;
+          const tailLen = status === "active" ? 0.22 : status === "upcoming" || status === "warning" ? 0.18 : 0.14;
 
-          const bioSpikes = buildBioSpikes(status, phaseSeed);
           if (!pal.isLight) ctx.globalCompositeOperation = "lighter";
 
-          for (const spike of bioSpikes) {
-            const prog = (tSec * speed + spike.phase) % 1;
+          for (let p = 0; p < count; p++) {
+            const prog = (tSec * speed + phaseSeed + p / count) % 1;
             const [hx, hy] = cubicPoint(prog, x0, y0, cx1, cy1, cx2, cy2, x1, y1);
-            const alphaScale = dimmed ? 0.18 : status === "silent" ? 0.58 : 0.96;
+            // 靠近两端平滑淡入淡出，避免生硬跳变
+            const edgeFade = Math.min(1, prog / 0.08, (1 - prog) / 0.08);
+            const alpha = (dimmed ? 0.14 : status === "silent" ? 0.55 : 0.92) * edgeFade;
+            if (alpha <= 0.01) continue;
 
-            // 1) 沿光纤弯曲的渐变彗尾
-            const tailStart = Math.max(0, prog - spike.tailSpan);
-            const [tx0, ty0] = cubicPoint(tailStart, x0, y0, cx1, cy1, cx2, cy2, x1, y1);
-            const tailGrad = ctx.createLinearGradient(tx0, ty0, hx, hy);
-            tailGrad.addColorStop(0, "rgba(0,0,0,0)");
-            tailGrad.addColorStop(0.55, hexToRgba(color, 0.28 * alphaScale));
-            tailGrad.addColorStop(1, hexToRgba(color, 0.85 * alphaScale));
+            // 1) 修长平滑渐变流光丝（贴紧曲线，无鼓包）
+            const t0 = Math.max(0, prog - tailLen);
+            const [tx0, ty0] = cubicPoint(t0, x0, y0, cx1, cy1, cx2, cy2, x1, y1);
+            const streakGrad = ctx.createLinearGradient(tx0, ty0, hx, hy);
+            streakGrad.addColorStop(0, "rgba(0,0,0,0)");
+            streakGrad.addColorStop(0.55, hexToRgba(color, 0.36 * alpha));
+            streakGrad.addColorStop(1, hexToRgba(color, 0.95 * alpha));
 
             ctx.beginPath();
-            const steps = 14;
-            for (let s = 0; s <= steps; s++) {
-              const tt = tailStart + ((prog - tailStart) * s) / steps;
-              const [sx, sy] = cubicPoint(tt, x0, y0, cx1, cy1, cx2, cy2, x1, y1);
+            const segs = 16;
+            for (let s = 0; s <= segs; s++) {
+              const u = t0 + ((prog - t0) * s) / segs;
+              const [sx, sy] = cubicPoint(u, x0, y0, cx1, cy1, cx2, cy2, x1, y1);
               if (s === 0) ctx.moveTo(sx, sy);
               else ctx.lineTo(sx, sy);
             }
-            ctx.strokeStyle = tailGrad;
+            ctx.strokeStyle = streakGrad;
             ctx.lineWidth = status === "active" ? 2.4 : 1.8;
             ctx.lineCap = "round";
             ctx.stroke();
 
-            // 2) 生物动作电位 `bioSpike` 波形（沿曲线法线方向短暂尖峰隆起 + 轻度回落）
-            const waveHalf = 0.055;
-            const wStart = Math.max(0.01, prog - waveHalf);
-            const wEnd = Math.min(0.99, prog + waveHalf * 0.65);
-            ctx.beginPath();
-            const waveSteps = 18;
-            for (let ws = 0; ws <= waveSteps; ws++) {
-              const u = wStart + ((wEnd - wStart) * ws) / waveSteps;
-              const d = (u - prog) / (waveHalf * 0.42);
-              // 双相神经电位脉冲：主峰 exp(-d^2) - 尾后轻微超极化下凹
-              const envelope = Math.exp(-d * d) - 0.34 * Math.exp(-Math.pow(d + 1.35, 2));
-              const offset = envelope * spike.spikeAmp * spike.polarity;
-              const [bx, by] = cubicPoint(u, x0, y0, cx1, cy1, cx2, cy2, x1, y1);
-              const [nx, ny] = cubicNormal(u, x0, y0, cx1, cy1, cx2, cy2, x1, y1);
-              const px = bx + nx * offset;
-              const py = by + ny * offset;
-              if (ws === 0) ctx.moveTo(px, py);
-              else ctx.lineTo(px, py);
-            }
-            ctx.strokeStyle = hexToRgba(color, 0.82 * alphaScale);
-            ctx.lineWidth = status === "active" ? 1.65 : 1.25;
-            ctx.stroke();
+            // 2) 精致小巧的 `createRadialGradient` 光学星核（拒绝大片浑浊绿斑）
+            const glowR = pal.isLight ? (status === "active" ? 8.5 : 6.5) : status === "active" ? 12.5 : 9.5;
+            const headGrad = ctx.createRadialGradient(hx, hy, 0.4, hx, hy, glowR);
+            headGrad.addColorStop(0, pal.isLight ? hexToRgba(color, 0.85 * alpha) : `rgba(255,255,255,${0.95 * alpha})`);
+            headGrad.addColorStop(0.35, hexToRgba(color, (pal.isLight ? 0.38 : 0.58) * alpha));
+            headGrad.addColorStop(1, "rgba(0,0,0,0)");
 
-            // 3) 多段色标 `createRadialGradient` 生物荧光晕 + 高亮核芯
-            const rOuter = spike.glowRadius;
-            const rGrad = ctx.createRadialGradient(hx, hy, 0.6, hx, hy, rOuter);
-            rGrad.addColorStop(0, pal.isLight ? hexToRgba(color, 0.95 * alphaScale) : `rgba(255, 255, 255, ${0.95 * alphaScale})`);
-            rGrad.addColorStop(0.24, hexToRgba(color, 0.72 * alphaScale));
-            rGrad.addColorStop(0.58, hexToRgba(color, 0.22 * alphaScale));
-            rGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
-
-            ctx.fillStyle = rGrad;
+            ctx.fillStyle = headGrad;
             ctx.beginPath();
-            ctx.arc(hx, hy, rOuter, 0, Math.PI * 2);
+            ctx.arc(hx, hy, glowR, 0, Math.PI * 2);
             ctx.fill();
 
-            // 锐利生物亮核
-            ctx.fillStyle = pal.isLight ? "#ffffff" : `rgba(248, 252, 255, ${0.96 * alphaScale})`;
+            ctx.fillStyle = pal.isLight ? color : "#ffffff";
+            ctx.globalAlpha = alpha;
             ctx.beginPath();
-            ctx.arc(hx, hy, status === "active" ? 2.4 : 1.8, 0, Math.PI * 2);
+            ctx.arc(hx, hy, status === "active" ? 2.1 : 1.6, 0, Math.PI * 2);
             ctx.fill();
+            ctx.globalAlpha = 1;
           }
         }
         ctx.restore();
       };
 
-      // 2. 绘制左 -> 中 -> 右生物轴突光纤与 bioSpikes
+      // 2. 绘制左 -> 中 -> 右轨道与慢速流光
       const rightHighlight = new Set<number>();
       leftNodes.forEach((ln, idx) => {
         const col = pal.colors[ln.lane.status] || pal.colors.healthy;
         const isDim = Boolean(focusId && focusId !== ln.lane.id);
-        drawBioAxon(ln.anchorX, ln.anchorY, cx - coreR + 2, cy, col, ln.lane.status, isDim, idx * 0.17);
+        drawStream(ln.anchorX, ln.anchorY, cx - coreR, cy, col, ln.lane.status, isDim, idx * 0.17);
         const targets = laneToRightIndices(ln.lane);
         targets.forEach((ri, j) => {
           if (!isDim) rightHighlight.add(ri);
           const rn = rightNodes[ri];
           if (rn) {
-            drawBioAxon(cx + coreR - 2, cy, rn.anchorX, rn.anchorY, col, ln.lane.status, isDim, idx * 0.17 + j * 0.13 + 0.42);
+            drawStream(cx + coreR, cy, rn.anchorX, rn.anchorY, col, ln.lane.status, isDim, idx * 0.17 + j * 0.15 + 0.45);
           }
         });
       });
 
-      // 3. 中央 Hermes Core 生物荧光胞体 + 24 根缓慢呼吸的径向 `bioSpikes` 脉冲冠
+      // 3. 中央 Hermes 精密双环中枢（彻底移除外刺，改用干净涟漪环 + 内部微神经波形）
       ctx.save();
-      const slowPulse = reducedMotion ? 0.5 : (Math.sin(tSec * 1.15) + 1) * 0.5;
-      const haloR = coreR + 28 + slowPulse * 10;
-
-      // 多层 `createRadialGradient` 生物荧光场
-      const coreHalo = ctx.createRadialGradient(cx, cy, coreR * 0.25, cx, cy, haloR);
-      coreHalo.addColorStop(0, hexToRgba(coreColor, pal.isLight ? 0.28 : 0.42));
-      coreHalo.addColorStop(0.45, hexToRgba(coreColor, pal.isLight ? 0.12 : 0.2));
-      coreHalo.addColorStop(0.78, hexToRgba(pal.colors.healthy, pal.isLight ? 0.04 : 0.07));
-      coreHalo.addColorStop(1, "rgba(0, 0, 0, 0)");
-      ctx.fillStyle = coreHalo;
-      ctx.beginPath();
-      ctx.arc(cx, cy, haloR, 0, Math.PI * 2);
-      ctx.fill();
-
-      // 24 根径向有机 `bioSpikes` 脉冲尖刺（缓慢旋转 + 呼吸伸缩）
-      const spikeCount = 24;
-      const rotOffset = reducedMotion ? 0 : tSec * 0.08;
-      for (let k = 0; k < spikeCount; k++) {
-        const ang = (k / spikeCount) * Math.PI * 2 + rotOffset;
-        const harmonic =
-          0.5 +
-          0.32 * Math.sin(tSec * 1.1 + k * 0.9) +
-          0.18 * Math.cos(tSec * 0.65 - k * 1.7);
-        const innerR = coreR + 2;
-        const outerR = coreR + 6 + harmonic * (activeNow > 0 ? 15 : 10);
-        const sx0 = cx + Math.cos(ang) * innerR;
-        const sy0 = cy + Math.sin(ang) * innerR;
-        const sx1 = cx + Math.cos(ang) * outerR;
-        const sy1 = cy + Math.sin(ang) * outerR;
-
-        const spGrad = ctx.createLinearGradient(sx0, sy0, sx1, sy1);
-        spGrad.addColorStop(0, hexToRgba(coreColor, 0.72));
-        spGrad.addColorStop(1, hexToRgba(coreColor, 0.04));
-        ctx.strokeStyle = spGrad;
-        ctx.lineWidth = k % 3 === 0 ? 1.7 : 1.05;
-        ctx.lineCap = "round";
+      // 缓慢向外扩散的一圈柔和信号涟漪（每 4.5 秒一圈）
+      if (!reducedMotion && activeNow > 0) {
+        const rippleProg = (tSec * 0.22) % 1;
+        const rippleR = coreR + 2 + rippleProg * 26;
+        ctx.strokeStyle = hexToRgba(coreColor, (1 - rippleProg) * (pal.isLight ? 0.35 : 0.42));
+        ctx.lineWidth = 1.1;
         ctx.beginPath();
-        ctx.moveTo(sx0, sy0);
-        ctx.lineTo(sx1, sy1);
+        ctx.arc(cx, cy, rippleR, 0, Math.PI * 2);
         ctx.stroke();
-
-        // 尖端微小荧光节点
-        if (k % 3 === 0) {
-          const tipGrad = ctx.createRadialGradient(sx1, sy1, 0.3, sx1, sy1, 4.2);
-          tipGrad.addColorStop(0, hexToRgba(coreColor, 0.85));
-          tipGrad.addColorStop(1, "rgba(0,0,0,0)");
-          ctx.fillStyle = tipGrad;
-          ctx.beginPath();
-          ctx.arc(sx1, sy1, 4.2, 0, Math.PI * 2);
-          ctx.fill();
-        }
       }
 
-      // 核心胞体圆盘（内部也带柔和径向渐层）
-      const somaGrad = ctx.createRadialGradient(cx, cy - coreR * 0.25, 2, cx, cy, coreR);
-      somaGrad.addColorStop(0, pal.isLight ? "#ffffff" : "#1c2638");
-      somaGrad.addColorStop(1, pal.coreFill);
-      ctx.fillStyle = somaGrad;
-      ctx.strokeStyle = hexToRgba(coreColor, 0.85);
-      ctx.lineWidth = 1.6;
+      // 柔和径向底晕 (createRadialGradient)
+      const coreAura = ctx.createRadialGradient(cx, cy, coreR * 0.5, cx, cy, coreR + 22);
+      coreAura.addColorStop(0, hexToRgba(coreColor, pal.isLight ? 0.14 : 0.26));
+      coreAura.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = coreAura;
+      ctx.beginPath();
+      ctx.arc(cx, cy, coreR + 22, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 精致外刻度细环
+      ctx.strokeStyle = hexToRgba(coreColor, pal.isLight ? 0.26 : 0.36);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(cx, cy, coreR + 6, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // 核心圆盘（带细腻玻璃径向渐层）
+      const discGrad = ctx.createRadialGradient(cx, cy - coreR * 0.35, 3, cx, cy, coreR);
+      discGrad.addColorStop(0, pal.isLight ? "#ffffff" : "#1b2435");
+      discGrad.addColorStop(1, pal.coreFill);
+      ctx.fillStyle = discGrad;
+      ctx.strokeStyle = hexToRgba(coreColor, 0.78);
+      ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.arc(cx, cy, coreR, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
 
-      ctx.textAlign = "center";
-      ctx.fillStyle = coreColor;
-      ctx.font = "600 10.5px var(--mono, monospace)";
-      ctx.fillText("HERMES", cx, cy - 8);
-      ctx.fillStyle = pal.text;
-      ctx.font = "600 13px var(--mono, monospace)";
-      ctx.fillText(`${totalTasks} LINES`, cx, cy + 8);
-      ctx.fillStyle = pal.muted;
-      ctx.font = "500 9.5px var(--mono, monospace)";
-      ctx.fillText(activeNow > 0 ? `${activeNow} LIVE` : "STANDBY", cx, cy + 22);
+      // 核心底部极细水平微神经波形（克制保留生命感）
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, coreR - 2, 0, Math.PI * 2);
+      ctx.clip();
+      ctx.beginPath();
+      const waveY = cy + coreR * 0.42;
+      const waveW = coreR * 1.45;
+      for (let i = 0; i <= 32; i++) {
+        const u = i / 32;
+        const wx = cx - waveW / 2 + u * waveW;
+        const phase = (u - ((tSec * 0.28) % 1) + 1) % 1;
+        const spike = Math.exp(-Math.pow((phase - 0.5) / 0.06, 2)) * 5.5 - Math.exp(-Math.pow((phase - 0.56) / 0.05, 2)) * 2.2;
+        const wy = waveY - spike;
+        if (i === 0) ctx.moveTo(wx, wy);
+        else ctx.lineTo(wx, wy);
+      }
+      ctx.strokeStyle = hexToRgba(coreColor, pal.isLight ? 0.35 : 0.45);
+      ctx.lineWidth = 1;
+      ctx.stroke();
       ctx.restore();
 
-      // 4. 左侧 6 条工作线节点卡片 + 突触光晕
+      ctx.textAlign = "center";
+      ctx.fillStyle = coreColor;
+      ctx.font = "600 10px var(--mono, monospace)";
+      ctx.fillText("HERMES", cx, cy - 11);
+      ctx.fillStyle = pal.text;
+      ctx.font = "600 13px var(--mono, monospace)";
+      ctx.fillText(`${totalTasks} LINES`, cx, cy + 5);
+      ctx.fillStyle = pal.muted;
+      ctx.font = "500 9.5px var(--mono, monospace)";
+      ctx.fillText(activeNow > 0 ? `${activeNow} LIVE` : "STANDBY", cx, cy + 19);
+      ctx.restore();
+
+      // 4. 左侧 6 条工作线卡片
       leftNodes.forEach((n) => {
         const col = pal.colors[n.lane.status] || pal.colors.healthy;
         const isSel = selectedRef.current === n.lane.id;
@@ -518,7 +438,7 @@ export function HermesFlowCanvas({
         ctx.globalAlpha = isDim ? 0.42 : 1;
         ctx.fillStyle = pal.cardFill;
         ctx.strokeStyle = isSel || isHov ? col : pal.cardStroke;
-        ctx.lineWidth = isSel || isHov ? 1.6 : 1;
+        ctx.lineWidth = isSel || isHov ? 1.5 : 1;
         const rx = n.x;
         const ry = n.y - n.h / 2;
         ctx.beginPath();
@@ -526,16 +446,16 @@ export function HermesFlowCanvas({
         ctx.fill();
         ctx.stroke();
 
-        // 左侧状态灯条
         ctx.fillStyle = col;
         ctx.beginPath();
-        ctx.roundRect(rx + 1, ry + 6, 3.5, n.h - 12, 2);
+        ctx.roundRect(rx + 1, ry + 7, 3, n.h - 14, 2);
         ctx.fill();
 
         ctx.textAlign = "left";
         ctx.fillStyle = pal.text;
         ctx.font = "500 11.5px var(--sans, sans-serif)";
-        const label = n.lane.title.length > 13 ? `${n.lane.title.slice(0, 12)}…` : n.lane.title;
+        const maxTitleChars = n.w < 190 ? 11 : 14;
+        const label = n.lane.title.length > maxTitleChars ? `${n.lane.title.slice(0, maxTitleChars - 1)}…` : n.lane.title;
         ctx.fillText(label, rx + 11, ry + 17);
 
         ctx.fillStyle = pal.muted;
@@ -554,24 +474,15 @@ export function HermesFlowCanvas({
             : "● 待命";
         ctx.fillText(`${n.lane.enabledCount}/${n.lane.totalCount} · ${statusTxt}`, rx + 11, ry + 34);
 
-        // 右侧突触 `createRadialGradient` 节点光晕
-        const synGrad = ctx.createRadialGradient(n.anchorX, n.anchorY, 0.5, n.anchorX, n.anchorY, 9);
-        synGrad.addColorStop(0, col);
-        synGrad.addColorStop(0.5, hexToRgba(col, 0.35));
-        synGrad.addColorStop(1, "rgba(0,0,0,0)");
-        ctx.fillStyle = synGrad;
-        ctx.beginPath();
-        ctx.arc(n.anchorX, n.anchorY, 9, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.fillStyle = pal.isLight ? col : "#f8fafc";
+        // 干净小巧连接锚点
+        ctx.fillStyle = col;
         ctx.beginPath();
         ctx.arc(n.anchorX, n.anchorY, 2.6, 0, Math.PI * 2);
         ctx.fill();
         ctx.restore();
       });
 
-      // 5. 右侧 5 个投递目标卡片 + 突触接收光晕
+      // 5. 右侧 5 个投递目标卡片（完整显示全部文字不裁切）
       rightNodes.forEach((rn, idx) => {
         const lit = !focusId || rightHighlight.has(idx);
         ctx.save();
@@ -588,19 +499,11 @@ export function HermesFlowCanvas({
 
         ctx.textAlign = "left";
         ctx.fillStyle = pal.text;
-        ctx.font = "500 11.5px var(--mono, monospace)";
-        ctx.fillText(rn.rt.label, rx + 11, ry + 17);
+        ctx.font = "500 11px var(--mono, monospace)";
+        ctx.fillText(rn.rt.label, rx + 11, ry + 17, rn.w - 18);
         ctx.fillStyle = pal.muted;
         ctx.font = "400 10px var(--sans, sans-serif)";
-        ctx.fillText(rn.rt.sub, rx + 11, ry + 33);
-
-        const rxGrad = ctx.createRadialGradient(rn.anchorX, rn.anchorY, 0.5, rn.anchorX, rn.anchorY, 8.5);
-        rxGrad.addColorStop(0, pal.colors.healthy);
-        rxGrad.addColorStop(1, "rgba(0,0,0,0)");
-        ctx.fillStyle = rxGrad;
-        ctx.beginPath();
-        ctx.arc(rn.anchorX, rn.anchorY, 8.5, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.fillText(rn.rt.sub, rx + 11, ry + 33, rn.w - 18);
 
         ctx.fillStyle = pal.colors.healthy;
         ctx.beginPath();
@@ -651,7 +554,7 @@ export function HermesFlowCanvas({
         onClick={handleClick}
       />
       <div className="hermes-flow-legend mono">
-        <span><i style={{ background: "var(--accent)" }} /> 执行中（慢速生物脉冲）</span>
+        <span><i style={{ background: "var(--accent)" }} /> 执行中（慢速流光）</span>
         <span><i style={{ background: "var(--amber)" }} /> 30m 内即将汇报</span>
         <span><i style={{ background: "var(--blue)" }} /> 稳态待命</span>
         <span><i style={{ background: "var(--muted)" }} /> 已巡检正常静默</span>
