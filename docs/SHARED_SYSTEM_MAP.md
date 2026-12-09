@@ -14,8 +14,8 @@
 | 看板聚合 API | `sam-dashboard-api` | `dashboard_internal:8000` | Pi 硬件、Docker 状态、Freqtrade 策略聚合 |
 | Freqtrade 只读代理 | `sam-freqtrade-read-proxy` | `dashboard_internal:8001` | GET 白名单只读代理，隔离 Freqtrade 凭据 |
 | Phase 4 研究 API | `sam-research-api` | `dashboard_internal:8002` | 只读挂载 `/srv/sam-trader-data`，服务 `/api/research/*` |
-| Smart Money API | `sam-smartmoney-api` | `dashboard_internal:8003` | 只读挂载 `/run/user/1000/sam-smartmoney`，服务 `/api/smart-money/*`（含美股、Timetable、OKX 只读风控） |
-| AI 风控与 Hermes 网关桥 | `sam-agent-api` | `dashboard_internal:8005` | ① `/api/agent/*`：DeepSeek V4 Pro/Flash 量化开仓把关；② `/api/hermes/*`：经 UDS 转发至 Hermes（服务端硬隔离 TG） |
+| Smart Money API | `sam-smartmoney-api` | `dashboard_internal:8003` | 只读挂载 `/run/user/1000/sam-smartmoney`，服务 `/api/smart-money/*`（含美股、Timetable、OKX 只读风控、Smart Money 影子组合） |
+| AI 风控、复盘账本与 Hermes 网关桥 | `sam-agent-api` | `dashboard_internal:8005` | ① `/api/agent/*`：DeepSeek V4 Pro/Flash 量化开仓把关；② `/api/hermes/*`：经 UDS 转发至 Hermes（服务端硬隔离 TG）；③ `/api/journal/*`：个人虚拟复盘账本 (`journal.db`)、影子组合读取与 Timetable 事件覆盖 |
 | Freqtrade 模拟盘 | `sam-freqtrade` | `127.0.0.1:8080` | `dry_run: true`（`SamDryRunBaselineV1`），由 `/srv/sam-trader/bin/sam-traderctl` 管理 |
 | Hermes Gateway | `hermes-gateway.service` (systemd user) | `127.0.0.1:8642` (`APIServerAdapter`) | 多平台助手网关（Discord / Telegram / Web API Server / Cron） |
 | Hermes UDS 转发代理 | `sam-hermes-proxy.socket` (systemd user) | `/run/user/1000/sam-hermes/api.sock` | `systemd-socket-proxyd` 将 UDS 转发至 `127.0.0.1:8642`，供 `sam-agent-api` 容器安全调用 |
@@ -31,7 +31,7 @@
    - `sam-dashboard-docker-status.timer` (15s)：写入 `dashboard-api/runtime/docker-status.json`
    - `sam-okx-risk-export.timer` (30s)：宿主机只读读取 `~/.hermes/okx.env`，导出 `/run/user/1000/sam-smartmoney/myrisk.json`
    - `sam-hermes-workstreams.timer` (30s)：聚合 4 层工作线与实时租约，导出 `/run/user/1000/sam-smartmoney/hermes_workstreams.json`（严格剔除 TG）
-   - `sam-smartmoney-export.timer` (60s)：只读投影全部 SQLite（含 `intel_hot.sqlite` 与 `event_study.sqlite`）到 `/run/user/1000/sam-smartmoney/*.json`（含 `calibration.json`、`event_study.json`）
+   - `sam-smartmoney-export.timer` (60s)：只读投影全部 SQLite（含 `intel_hot.sqlite`、`event_study.sqlite` 与 `calib.db`）到 `/run/user/1000/sam-smartmoney/*.json`（含 `calibration.json`、`event_study.json`、`shadow_portfolio.json`）
    - `sam-equities-intraday.timer` (15m)：采集 26 美股 + 8 核心加密 1H 曲线入 `market-intel/data/equities.db`
    - `sam-intel-ingestor.timer` (15m)：采集零密钥公共新闻源（Yahoo 标的快讯 + Fed/SEC/Crypto 官方 RSS）及热插拔商业源入 `market-intel/data/intel_hot.sqlite`
    - `sam-event-study.timer` (30m，`*:20,50`)：计算全源事件 `T+1h/4h/24h/7d` 收益与 MFE/MAE 入 `market-intel/data/event_study.sqlite`，并于每日 `08:20` 生成 Phase 4 冷批次 (`sam_event_study_local`)

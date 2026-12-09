@@ -14,8 +14,9 @@
 | `/srv/sam-trader/market-intel/data/intel_hot.sqlite` | `sam-intel-ingestor.timer` (15m) | `sam-smartmoney-export.timer`、`sam-event-study.timer` (`?mode=ro`) | 零密钥公共新闻（Yahoo/Fed/SEC/Crypto RSS）+ 商业热插拔归档（90 天滚动） |
 | `/srv/sam-trader/market-intel/data/event_study.sqlite` | `sam-event-study.timer` (30m) | `sam-smartmoney-export.timer` (`?mode=ro`) | 预计算全源事件 `T+1h/4h/24h/7d` 统计、MFE/MAE 与实证影响窗 |
 | `/srv/sam-trader/market-intel/data/agent_history.db` | `sam-agent-api` | Hermes（可调 `GET http://127.0.0.1:8088/api/agent/history` 或 `?mode=ro`） | 网页端 AI 开仓把关历史与 1.2s 断点存档 |
+| `/srv/sam-trader/market-intel/data/journal.db` | `sam-agent-api` (`/api/journal/*`) | Hermes（可调 `GET http://127.0.0.1:8088/api/journal/trades` 或 `?mode=ro`） | 个人虚拟交易复盘账本（`virtual_trades`，强制止损与 R:R 检查）与 Timetable 个人覆盖（`event_overrides`），100% 虚拟隔离零实盘接口 |
 | `/srv/sam-trader/freqtrade/user_data/tradesv3.dryrun.sqlite` | `sam-freqtrade` (`dry_run: true`) | `sam-smartmoney-export.timer`、Hermes (`?mode=ro`) | 严禁切换 `dry_run: false` |
-| `/run/user/1000/sam-smartmoney/*.json` | `sam-{smartmoney,okx-risk,hermes-workstreams}-export.timer` | `sam-smartmoney-api`、`sam-agent-api`、Hermes、MCP Bridge | 内存盘 tmpfs，原子 `os.replace`，零写 SD 卡（含 `calibration.json`、`event_study.json`） |
+| `/run/user/1000/sam-smartmoney/*.json` | `sam-{smartmoney,okx-risk,hermes-workstreams}-export.timer` | `sam-smartmoney-api`、`sam-agent-api`、Hermes、MCP Bridge | 内存盘 tmpfs，原子 `os.replace`，零写 SD 卡（含 `calibration.json`、`event_study.json`、`shadow_portfolio.json`） |
 | `/srv/sam-trader-data/` (`facts/`, `snapshots/`, `CURRENT.json`) | `sam-research-refresh.timer` (`08:30`) | `sam-research-api`、Hermes（只读） | Phase 4 不可变冷数据湖（Binance + Yahoo 美股 + `sam_event_study_local` 事件研究） |
 | `~/.hermes/state.db` + `cron/executions.db` | `hermes-gateway.service` | `export_hermes_workstreams.py` (`?mode=ro`)、MCP Bridge (`?mode=ro`) | 网页端与 MCP 严格过滤 `source != 'telegram'` |
 | `hermes-honcho-database-1` (Honcho Postgres) | `hermes-gateway` + MCP `honcho_sync_fact`（受控写入） | `hermes-gateway` 预取 + Antigravity MCP `honcho_search` | 严守 Peer 隐私隔离（见第二节） |

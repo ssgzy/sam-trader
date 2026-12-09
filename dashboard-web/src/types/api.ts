@@ -1109,3 +1109,187 @@ export interface PredictionsData {
   };
   items: PredictionItem[];
 }
+
+export interface JournalEnvelope<T> {
+  schemaVersion: "journal.v1";
+  asOf: string | null;
+  generatedAt: string;
+  stale: boolean;
+  actionable: false;
+  safety: SafetyEnvelope;
+  data: T;
+}
+
+export interface ShadowTradeItem {
+  tradeId: string;
+  ts: number;
+  openedAt: string | null;
+  settledTs: number | null;
+  settledAt: string | null;
+  coin: string;
+  side: "long" | "short";
+  score: number;
+  regimePct: number | null;
+  status: "open" | "closed";
+  pendingEval: boolean;
+  outcomeLabel: string;
+  barrierState?: string;
+  entryPrice: number;
+  tpPrice: number;
+  slPrice: number;
+  markOrExitPrice: number | null;
+  notionalUsd: number;
+  rawRetPct: number | null;
+  spotRetPct?: number | null;
+  netRetPct: number | null;
+  pnlUsd: number;
+  why: string;
+}
+
+export interface ShadowPortfolioData {
+  available: boolean;
+  assumptions: {
+    scoreThreshold?: number;
+    cooldownHours?: number;
+    maxConcurrentPerCoin?: number;
+    startingEquityUsd?: number;
+    positionNotionalUsd?: number;
+    roundTripFeePct?: number;
+    tpPct?: number;
+    slPct?: number;
+    horizonHours?: number;
+    note?: string;
+  };
+  summary: {
+    startingEquityUsd: number;
+    realizedEquityUsd: number;
+    currentEquityUsd: number;
+    realizedPnlUsd: number;
+    unrealizedPnlUsd: number;
+    totalPnlUsd: number;
+    totalReturnPct: number;
+    rawSignalCount: number;
+    dedupedSignalCount: number;
+    totalTrades: number;
+    openTrades: number;
+    closedTrades: number;
+    winCount: number;
+    lossCount: number;
+    winRatePct: number | null;
+    profitFactor: number | null;
+    avgNetRetPct: number | null;
+    expectancyUsd: number | null;
+    maxDrawdownPct: number;
+  };
+  equityCurve: Array<{
+    ts: number;
+    time: string | null;
+    equityUsd: number;
+    realizedEquityUsd: number;
+    tradeId: string | null;
+    label: string;
+  }>;
+  byCoin: Array<{
+    coin: string;
+    totalTrades: number;
+    closedTrades: number;
+    openTrades: number;
+    winCount: number;
+    lossCount: number;
+    realizedPnlUsd: number;
+    unrealizedPnlUsd: number;
+    winRatePct: number | null;
+    avgNetRetPct: number | null;
+  }>;
+  trades: ShadowTradeItem[];
+}
+
+export interface VirtualTradeItem {
+  id: string;
+  createdTs: number;
+  createdAt: string;
+  updatedTs: number;
+  updatedAt: string;
+  symbol: string;
+  market: "crypto" | "us_equity";
+  side: "long" | "short";
+  status: "open" | "closed";
+  entryPrice: number;
+  stopLossPrice: number;
+  takeProfitPrice: number | null;
+  notionalUsd: number;
+  leverage: number;
+  stopDistancePct: number;
+  maxRiskUsd: number;
+  rrRatio: number | null;
+  rrWarning: string | null;
+  thesis: string;
+  tags: string[];
+  linkedEventId: string | null;
+  linkedEventTitle: string | null;
+  agentSessionId: string | null;
+  markPrice: number | null;
+  unrealizedPnlUsd: number | null;
+  unrealizedPnlPct: number | null;
+  unrealizedR: number | null;
+  slBreached: boolean;
+  tpReached: boolean;
+  exitPrice: number | null;
+  exitTs: number | null;
+  exitAt: string | null;
+  exitReason: string | null;
+  reviewLesson: string;
+  realizedPnlUsd: number | null;
+  realizedPnlPct: number | null;
+  realizedR: number | null;
+}
+
+export interface VirtualTradesData {
+  livePriceCount: number;
+  summary: {
+    startingEquityUsd: number;
+    currentEquityUsd: number;
+    realizedPnlUsd: number;
+    unrealizedPnlUsd: number;
+    totalPnlUsd: number;
+    totalReturnPct: number;
+    totalTrades: number;
+    openTrades: number;
+    closedTrades: number;
+    winCount: number;
+    lossCount: number;
+    winRatePct: number | null;
+    totalRealizedR: number;
+    avgRealizedR: number | null;
+    profitFactor: number | null;
+    maxDrawdownUsd: number;
+    maxDrawdownPct: number;
+    lowRrCount: number;
+    slBreachedOpenCount: number;
+  };
+  equityCurve: Array<{
+    ts: number;
+    time: string | null;
+    equityUsd: number;
+    cumPnlUsd: number;
+    cumR: number;
+    tradeId: string | null;
+    label: string;
+  }>;
+  items: VirtualTradeItem[];
+}
+
+export interface TimetableEventOverride {
+  eventId: string;
+  customImpactMinutes: number | null;
+  customSeverity: "low" | "medium" | "high" | "critical" | null;
+  personalNote: string;
+  updatedTs: number;
+  updatedAt: string;
+}
+
+export interface EventOverridesData {
+  count: number;
+  items: TimetableEventOverride[];
+  byEventId: Record<string, TimetableEventOverride>;
+}

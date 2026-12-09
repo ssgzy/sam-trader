@@ -37,6 +37,7 @@ from .deepseek import (
     stream_deepseek_completion,
 )
 from .hermes_proxy import create_hermes_router
+from .journal import create_journal_router
 from .quant import build_quant_context_and_gate, iso_now
 from .store import AgentHistoryStore
 
@@ -120,8 +121,11 @@ def create_app(
 
     @application.middleware("http")
     async def method_and_origin_guard(request: Request, call_next):
-        is_hermes_session_route = request.url.path.startswith("/api/hermes/sessions/")
-        allowed_methods = ("GET", "POST", "PATCH", "DELETE") if is_hermes_session_route else ("GET", "POST")
+        allow_full_crud = (
+            request.url.path.startswith("/api/hermes/sessions/")
+            or request.url.path.startswith("/api/journal/")
+        )
+        allowed_methods = ("GET", "POST", "PATCH", "DELETE") if allow_full_crud else ("GET", "POST")
         if request.method not in allowed_methods:
             return JSONResponse(
                 status_code=405,
@@ -155,6 +159,9 @@ def create_app(
 
     application.include_router(
         create_hermes_router(resolved_runtime, resolved_hermes_sock, resolved_hermes_secret)
+    )
+    application.include_router(
+        create_journal_router(resolved_runtime, resolved_data)
     )
 
     @application.get("/healthz")

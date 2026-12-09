@@ -4,6 +4,11 @@
 
 ---
 
+### 2026-12-10 — V2 Phase 4 全面上线（三轨模拟盘、个人虚拟复盘账本与 Timetable 本地事件覆盖）
+- **零新增常驻容器**：在现有 `sam-agent-api (:8005)` 中扩展模块化路由 `agent-api/app/journal.py`（持久化至 `/data/journal.db` SQLite WAL），在 `dashboard/nginx.conf` 新增托管路由 `/api/journal/*`（仅 `GET/POST/PATCH/DELETE` + Tailscale Origin 白名单校验，物理隔离实盘下单 `orderEndpointsExposed: false`）。
+- **Track 2 Smart Money `≥70` 影子组合**：在 `export_snapshots.py` 新增 `export_shadow_portfolio` 只读投影 `calib.db` 至 `/run/user/1000/sam-smartmoney/shadow_portfolio.json`，严格按 `12h` 同向冷却 + 单币并发上限去重（134 原始信号 → 17 笔独立影子交易），对未满 24h 持仓按三屏障 `[+2.4% / -1.2%]` 限幅盯市并保留现货偏离提示；同时暴露 `GET /api/journal/shadow-portfolio` 与 `GET /api/smart-money/shadow-portfolio`。
+- **Track 3 个人虚拟复盘账本与 Timetable 事件覆盖**：支持美股 + 加密虚拟单完整 CRUD（强制填写硬止损价与入场逻辑、方向性 SL/TP 校验、自动计算 `1R` 最大风险与 `R:R` 并对 `<1.2` 明确告警、实时市价盯市、平仓复盘计算实现 `R` 倍数与累计曲线）；`TimetablePage` 接入 `/api/journal/event-overrides` 支持自定义影响窗时长/级别与个人备注；`TradeAgentPage` 新增一键「记入虚拟复盘账本」预填入口；移除全站最后一块 `PlannedBanner`（`PaperPortfolioPage`）。
+
 ### 2026-12-09 — Phase 3 全面上线（可插拔新闻采集 + Event Study 热冷双层引擎 + 线上评分校准解锁 + Quick-Win 修复）
 - **Quick-Win 修复**：修正 `dashboard-api` `EXPECTED_CONTAINERS` 覆盖全部 7 个 `sam-*` 容器；修复 `SystemOpsPage.tsx` 硬编码 `"0 错误"` 与 `10 项`/`6 容器` 文案；修正 `research-ops/tests/test_bundle.py` 路径使 5/5 测试通过；修复 `collect_equities.py` 使用 `America/New_York` 精确收盘时间与真实 `freshness_seconds`；将 `sam-equities-daily.timer` / `sam-research-refresh.timer` 调整至美股收盘后 `08:15` / `08:30` CST 并在 `research-api` 增加美股周末感知鲜度闸门，消除 STALE 误报。
 - **线上评分校准解锁（用户 A2 授权跨区修复 `~/hermes-work/aoying-tracker`）**：修复 `backtest.py:hl_candles` 永久缓存无 TTL 漏洞及 `calibrate.py:live_eval` 鲜度校验，一次性回补 2,085 条滞留样本（`score_eval` 累计 2,576 条，全面解锁 `BTC`/`ETH`/`SOL` 及全 6 维线上 Spearman IC），新增 `GET /api/smart-money/calibration` 并在 `CalibrationPage` 展示线上分档 EV、全六维 IC（含首次实测的「聪明钱共识」与「消息面」）及累计曲线。

@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
-import { Calendar, ChevronLeft, ChevronRight, LocateFixed, RefreshCw, ZoomIn, ZoomOut } from "lucide-react";
+import { Link, useSearchParams } from "react-router-dom";
+import { BookOpen, Calendar, ChevronLeft, ChevronRight, LocateFixed, RefreshCw, RotateCcw, Save, SlidersHorizontal, ZoomIn, ZoomOut } from "lucide-react";
 import { useApi } from "../lib/api";
 import { formatLocalTime, formatPct, formatPrice, formatRelative } from "../lib/format";
 import { MetricItem, PageIntro, Panel, StatusChip } from "../components/Ui";
-import type { IntelEvent, SmartMoneyEnvelope, TimetableData } from "../types/api";
+import type { EventOverridesData, IntelEvent, JournalEnvelope, SmartMoneyEnvelope, TimetableData, TimetableEventOverride } from "../types/api";
 
 const LANES: Array<{ key: IntelEvent["swimlane"]; label: string; sub: string }> = [
   { key: "macro", label: "宏观 & 期权交割", sub: "FOMC / CPI / NFP / Deribit" },
@@ -181,8 +181,105 @@ export function TimetablePage() {
   const [isDragging, setIsDragging] = useState(false);
 
   const res = useApi<SmartMoneyEnvelope<TimetableData>>("/api/smart-money/timetable", 60000);
+  const overridesRes = useApi<JournalEnvelope<EventOverridesData>>("/api/journal/event-overrides", 60000);
   const data = res.data?.data;
-  const events = data?.events || [];
+  const rawEvents = data?.events || [];
+  const overridesById: Record<string, TimetableEventOverride> = overridesRes.data?.data?.byEventId || {};
+
+  // Merge user-saved local overrides onto Timetable events (decay window, severity, personal note)
+  const events = useMemo(() => {
+    if (!Object.keys(overridesById).length) return rawEvents;
+    return rawEvents.map((ev) => {
+      const ov = overridesById[ev.eventId];
+      if (!ov) return ev;
+      return {
+        ...ev,
+        severity: ov.customSeverity || ev.severity,
+        impactWindow: ov.customImpactMinutes
+          ? { ...ev.impactWindow, decayMinutes: ov.customImpactMinutes, source: "user_override" }
+          : ev.impactWindow,
+      };
+    });
+  }, [rawEvents, overridesById]);
+
+  const effectiveSelected = useMemo(() => {
+    if (!selected) return null;
+    return events.find((e) => e.eventId === selected.eventId) || selected;
+  }, [events, selected]);
+
+  // Event override editor form state
+  const [ovImpactMinutes, setOvImpactMinutes] = useState<string>("");
+  const [ovSeverity, setOvSeverity] = useState<string>("");
+  const [ovNote, setOvNote] = useState<string>("");
+  const [ovBusy, setOvBusy] = useState<boolean>(false);
+  const [ovFeedback, setOvFeedback] = useState<{ tone: "good" | "bad"; text: string } | null>(null);
+
+  useEffect(() => {
+    setOvFeedback(null);
+    if (!selected) return;
+    const ov = overridesById[selected.eventId];
+    setOvImpactMinutes(ov?.customImpactMinutes ? String(ov.customImpactMinutes) : "");
+    setOvSeverity(ov?.customSeverity || "");
+    setOvNote(ov?.personalNote || "");
+  }, [selected?.eventId, overridesRes.data]);
+
+  const handleSaveOverride = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    if (!effectiveSelected) return;
+    setOvBusy(true);
+    setOvFeedback(null);
+    const parsedMin = ovImpactMinutes.trim() ? Number(ovImpactMinutes) : null;
+    if (parsedMin !== null && (!Number.isFinite(parsedMin) || parsedMin < 15 || parsedMin > 43200)) {
+      setOvBusy(false);
+      setOvFeedback({ tone: "bad", text: "自定义影响时长须在 15 ~ 43200 分钟之间。" });
+      return;
+    }
+    try {
+      const resp = await fetch("/api/journal/event-overrides", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          eventId: effectiveSelected.eventId,
+          customImpactMinutes: parsedMin !== null ? Math.round(parsedMin) : null,
+          customSeverity: ovSeverity || null,
+          personalNote: ovNote.trim(),
+        }),
+      });
+      const body = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setOvFeedback({ tone: "bad", text: body?.detail || `保存失败 (HTTP ${resp.status})` });
+        return;
+      }
+      setOvFeedback({ tone: "good", text: "已保存本地覆盖，上方时间轴影响区间已同步更新。" });
+      overridesRes.refresh();
+    } catch (err) {
+      setOvFeedback({ tone: "bad", text: err instanceof Error ? err.message : "保存请求失败" });
+    } finally {
+      setOvBusy(false);
+    }
+  };
+
+  const handleResetOverride = async () => {
+    if (!effectiveSelected) return;
+    setOvBusy(true);
+    setOvFeedback(null);
+    try {
+      const resp = await fetch(`/api/journal/event-overrides/${encodeURIComponent(effectiveSelected.eventId)}`, {
+        method: "DELETE",
+        headers: { Accept: "application/json" },
+      });
+      if (resp.ok) {
+        setOvImpactMinutes("");
+        setOvSeverity("");
+        setOvNote("");
+        setOvFeedback({ tone: "good", text: "已清除个人覆盖，恢复默认窗口与级别。" });
+        overridesRes.refresh();
+      }
+    } finally {
+      setOvBusy(false);
+    }
+  };
+
   const priceOverlay = data?.priceOverlay || {};
   const priceOverlayDaily = data?.priceOverlayDaily || {};
 
@@ -559,16 +656,16 @@ export function TimetablePage() {
   }, [hoverPct, viewStartMs, spanMs, nowMs, overlayCalc]);
 
   const selectedBand = useMemo(() => {
-    if (!selected?.occurredTs) return null;
-    const tMs = selected.occurredTs * 1000;
-    const s = Math.max(viewStartMs, tMs - (selected.impactWindow?.leadMinutes || 0) * 60000);
-    const e = Math.min(viewEndMs, tMs + Math.max(45, selected.impactWindow?.decayMinutes || 120) * 60000);
+    if (!effectiveSelected?.occurredTs) return null;
+    const tMs = effectiveSelected.occurredTs * 1000;
+    const s = Math.max(viewStartMs, tMs - (effectiveSelected.impactWindow?.leadMinutes || 0) * 60000);
+    const e = Math.min(viewEndMs, tMs + Math.max(45, effectiveSelected.impactWindow?.decayMinutes || 120) * 60000);
     if (e < viewStartMs || s > viewEndMs) return null;
     return {
       leftPct: ((s - viewStartMs) / spanMs) * 100,
       widthPct: Math.max(1.2, ((e - s) / spanMs) * 100),
     };
-  }, [selected, viewStartMs, viewEndMs, spanMs]);
+  }, [effectiveSelected, viewStartMs, viewEndMs, spanMs]);
 
   const handleTrackMouseMove = (event: React.MouseEvent<HTMLDivElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -880,7 +977,7 @@ export function TimetablePage() {
                           width: `${widthPct}%`,
                           top: `${8 + row * 28}px`,
                         }}
-                        title={`${event.title} · ${formatLocalTime(event.occurredAt)} · 预热 ${event.impactWindow.leadMinutes}m / 影响 ${Math.round(event.impactWindow.decayMinutes / 60)}h (${event.impactWindow.source === "event_study_calibrated" ? "Event Study 实证校准" : "分类先验"})${event.eventStudyRef?.ret24hAvgPct !== null && event.eventStudyRef?.ret24hAvgPct !== undefined ? ` · 同类24h均值 ${formatPct(event.eventStudyRef.ret24hAvgPct, 2)}` : ""}`}
+                        title={`${event.title} · ${formatLocalTime(event.occurredAt)} · 预热 ${event.impactWindow.leadMinutes}m / 影响 ${Math.round(event.impactWindow.decayMinutes / 60)}h (${event.impactWindow.source === "user_override" ? "个人自定义覆盖" : event.impactWindow.source === "event_study_calibrated" ? "Event Study 实证校准" : "分类先验"})${overridesById[event.eventId]?.personalNote ? ` · 备注: ${overridesById[event.eventId].personalNote}` : ""}${event.eventStudyRef?.ret24hAvgPct !== null && event.eventStudyRef?.ret24hAvgPct !== undefined ? ` · 同类24h均值 ${formatPct(event.eventStudyRef.ret24hAvgPct, 2)}` : ""}`}
                         onClick={(ev) => {
                           ev.stopPropagation();
                           if (suppressClickRef.current) return;
@@ -891,7 +988,20 @@ export function TimetablePage() {
                           className="tt-event__anchor"
                           style={anchorOffsetPct > 5 ? { marginLeft: `${Math.min(45, anchorOffsetPct)}%` } : undefined}
                         />
-                        {event.impactWindow.source === "event_study_calibrated" ? (
+                        {overridesById[event.eventId] ? (
+                          <span
+                            style={{
+                              display: "inline-block",
+                              width: 6,
+                              height: 6,
+                              borderRadius: "50%",
+                              background: "var(--amber)",
+                              marginRight: 4,
+                              flexShrink: 0,
+                            }}
+                            title="已应用个人自定义影响窗 / 标注"
+                          />
+                        ) : event.impactWindow.source === "event_study_calibrated" ? (
                           <span
                             style={{
                               display: "inline-block",
@@ -971,24 +1081,42 @@ export function TimetablePage() {
       </div>
 
       {/* Selected Event Inspector */}
-      {selected ? (
+      {effectiveSelected ? (
         <Panel
           className="section-gap"
           kicker="EVENT INSPECTOR · 已在上方价格图高亮影响时域"
-          title={selected.title}
+          title={effectiveSelected.title}
           edge="info"
           right={
             <>
-              <StatusChip text={selected.isScheduled ? "未来日程" : "历史已发生"} tone={selected.isScheduled ? "warn" : "good"} />
+              <StatusChip text={effectiveSelected.isScheduled ? "未来日程" : "历史已发生"} tone={effectiveSelected.isScheduled ? "warn" : "good"} />
               <StatusChip
-                text={selected.impactWindow.source === "event_study_calibrated" ? "Event Study 实证校准" : "分类先验窗口"}
-                tone={selected.impactWindow.source === "event_study_calibrated" ? "good" : "warn"}
+                text={
+                  overridesById[effectiveSelected.eventId]
+                    ? "个人覆盖已生效"
+                    : effectiveSelected.impactWindow.source === "event_study_calibrated"
+                    ? "Event Study 实证校准"
+                    : "分类先验窗口"
+                }
+                tone={
+                  overridesById[effectiveSelected.eventId]
+                    ? "info"
+                    : effectiveSelected.impactWindow.source === "event_study_calibrated"
+                    ? "good"
+                    : "warn"
+                }
               />
-              <StatusChip text={`${selected.swimlane} · ${selected.sourceName}`} tone="info" />
+              <StatusChip text={`${effectiveSelected.swimlane} · ${effectiveSelected.sourceName}`} tone="info" />
+              <Link
+                className="button primary"
+                to={`/portfolio?tab=journal&symbol=${encodeURIComponent(effectiveSelected.symbols[0] || "BTC")}&market=${encodeURIComponent(effectiveSelected.market === "us_equity" ? "us_equity" : "crypto")}&eventId=${encodeURIComponent(effectiveSelected.eventId)}&eventTitle=${encodeURIComponent(effectiveSelected.title.slice(0, 80))}`}
+              >
+                <BookOpen size={12} /> 关联事件记入虚拟账本
+              </Link>
               <button
                 className="button"
                 onClick={() => {
-                  if (selected.occurredTs) recenterOnTs(selected.occurredTs * 1000, Math.min(spanMs, 10 * DAY_MS));
+                  if (effectiveSelected.occurredTs) recenterOnTs(effectiveSelected.occurredTs * 1000, Math.min(spanMs, 10 * DAY_MS));
                 }}
               >
                 居中定位
@@ -999,44 +1127,44 @@ export function TimetablePage() {
         >
           <div className="grid-equal">
             <div className="kv-list">
-              <div className="kv-row"><span>发生 / 预定时间</span><strong className="mono">{formatLocalTime(selected.occurredAt)} ({selected.isScheduled ? "即将到来" : formatRelative(selected.occurredAt)})</strong></div>
-              <div className="kv-row"><span>关联标的</span><strong className="mono">{selected.symbols.join(", ")}</strong></div>
-              <div className="kv-row"><span>方向 / 影响级别</span><strong className="mono">{selected.direction.toUpperCase()} / {selected.severity.toUpperCase()}</strong></div>
+              <div className="kv-row"><span>发生 / 预定时间</span><strong className="mono">{formatLocalTime(effectiveSelected.occurredAt)} ({effectiveSelected.isScheduled ? "即将到来" : formatRelative(effectiveSelected.occurredAt)})</strong></div>
+              <div className="kv-row"><span>关联标的</span><strong className="mono">{effectiveSelected.symbols.join(", ")}</strong></div>
+              <div className="kv-row"><span>方向 / 影响级别</span><strong className="mono">{effectiveSelected.direction.toUpperCase()} / {effectiveSelected.severity.toUpperCase()}</strong></div>
               <div className="kv-row">
                 <span>影响时域阴影</span>
                 <strong className="mono">
-                  提前预热 {selected.impactWindow.leadMinutes}m + 持续消化 {selected.impactWindow.decayMinutes}m ({selected.impactWindow.source})
+                  提前预热 {effectiveSelected.impactWindow.leadMinutes}m + 持续消化 {effectiveSelected.impactWindow.decayMinutes}m ({effectiveSelected.impactWindow.source})
                 </strong>
               </div>
-              {selected.summary ? (
-                <div className="kv-row"><span>事件摘要</span><span style={{ color: "var(--text-soft)", textAlign: "right" }}>{selected.summary}</span></div>
+              {effectiveSelected.summary ? (
+                <div className="kv-row"><span>事件摘要</span><span style={{ color: "var(--text-soft)", textAlign: "right" }}>{effectiveSelected.summary}</span></div>
               ) : null}
-              {selected.url ? (
+              {effectiveSelected.url ? (
                 <div style={{ marginTop: 6 }}>
-                  <a className="button" href={selected.url} target="_blank" rel="noreferrer">查看原文 ↗</a>
+                  <a className="button" href={effectiveSelected.url} target="_blank" rel="noreferrer">查看原文 ↗</a>
                 </div>
               ) : null}
             </div>
             <div>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <span className="eyebrow">Event Study 同类历史冲击统计</span>
-                {selected.eventStudyRef ? (
+                {effectiveSelected.eventStudyRef ? (
                   <StatusChip
-                    text={`${selected.eventStudyRef.categoryLabel} · n=${selected.eventStudyRef.sampleCount}`}
-                    tone={selected.eventStudyRef.isCalibrated ? "good" : "warn"}
+                    text={`${effectiveSelected.eventStudyRef.categoryLabel} · n=${effectiveSelected.eventStudyRef.sampleCount}`}
+                    tone={effectiveSelected.eventStudyRef.isCalibrated ? "good" : "warn"}
                   />
                 ) : null}
               </div>
-              {selected.eventStudyRef ? (
+              {effectiveSelected.eventStudyRef ? (
                 <div className="kv-list" style={{ marginTop: 8 }}>
                   <div className="kv-row">
                     <span>多窗口均值收益 (1h / 4h / 24h / 7d)</span>
                     <strong className="mono">
                       {[
-                        selected.eventStudyRef.ret1hAvgPct,
-                        selected.eventStudyRef.ret4hAvgPct,
-                        selected.eventStudyRef.ret24hAvgPct,
-                        selected.eventStudyRef.ret7dAvgPct,
+                        effectiveSelected.eventStudyRef.ret1hAvgPct,
+                        effectiveSelected.eventStudyRef.ret4hAvgPct,
+                        effectiveSelected.eventStudyRef.ret24hAvgPct,
+                        effectiveSelected.eventStudyRef.ret7dAvgPct,
                       ]
                         .map((v) => (v !== null && v !== undefined ? formatPct(v, 2) : "—"))
                         .join(" / ")}
@@ -1045,39 +1173,39 @@ export function TimetablePage() {
                   <div className="kv-row">
                     <span>24h 方向胜率 / 波动放大倍数</span>
                     <strong className="mono">
-                      {selected.eventStudyRef.winRate24hPct !== null ? `${selected.eventStudyRef.winRate24hPct.toFixed(1)}%` : "—"}
+                      {effectiveSelected.eventStudyRef.winRate24hPct !== null ? `${effectiveSelected.eventStudyRef.winRate24hPct.toFixed(1)}%` : "—"}
                       {" · "}
-                      {selected.eventStudyRef.volAmpRatio !== null ? `${selected.eventStudyRef.volAmpRatio.toFixed(2)}x` : "—"}
+                      {effectiveSelected.eventStudyRef.volAmpRatio !== null ? `${effectiveSelected.eventStudyRef.volAmpRatio.toFixed(2)}x` : "—"}
                     </strong>
                   </div>
                   <div className="kv-row">
                     <span>24h 平均 MFE / MAE</span>
                     <strong className="mono">
                       <span className="positive">
-                        {selected.eventStudyRef.mfe24hAvgPct !== null ? `+${selected.eventStudyRef.mfe24hAvgPct.toFixed(2)}%` : "—"}
+                        {effectiveSelected.eventStudyRef.mfe24hAvgPct !== null ? `+${effectiveSelected.eventStudyRef.mfe24hAvgPct.toFixed(2)}%` : "—"}
                       </span>
                       {" / "}
                       <span className="negative">
-                        {selected.eventStudyRef.mae24hAvgPct !== null ? `${selected.eventStudyRef.mae24hAvgPct.toFixed(2)}%` : "—"}
+                        {effectiveSelected.eventStudyRef.mae24hAvgPct !== null ? `${effectiveSelected.eventStudyRef.mae24hAvgPct.toFixed(2)}%` : "—"}
                       </span>
                     </strong>
                   </div>
                   <div className="kv-row">
                     <span>冲击峰值中位时刻 (medianPeakHours)</span>
                     <strong className="mono">
-                      {selected.eventStudyRef.medianPeakHours !== null ? `T+${selected.eventStudyRef.medianPeakHours.toFixed(1)}h` : "—"}
+                      {effectiveSelected.eventStudyRef.medianPeakHours !== null ? `T+${effectiveSelected.eventStudyRef.medianPeakHours.toFixed(1)}h` : "—"}
                     </strong>
                   </div>
-                  {(selected.eventStudyRef.realized24hPct !== null || selected.eventStudyRef.realized7dPct !== null) ? (
+                  {(effectiveSelected.eventStudyRef.realized24hPct !== null || effectiveSelected.eventStudyRef.realized7dPct !== null) ? (
                     <div className="kv-row">
                       <span>本事件实际已实现收益 (24h / 7d)</span>
                       <strong className="mono">
-                        <span className={(selected.eventStudyRef.realized24hPct ?? 0) >= 0 ? "positive" : "negative"}>
-                          {selected.eventStudyRef.realized24hPct !== null ? formatPct(selected.eventStudyRef.realized24hPct, 2) : "—"}
+                        <span className={(effectiveSelected.eventStudyRef.realized24hPct ?? 0) >= 0 ? "positive" : "negative"}>
+                          {effectiveSelected.eventStudyRef.realized24hPct !== null ? formatPct(effectiveSelected.eventStudyRef.realized24hPct, 2) : "—"}
                         </span>
                         {" / "}
-                        <span className={(selected.eventStudyRef.realized7dPct ?? 0) >= 0 ? "positive" : "negative"}>
-                          {selected.eventStudyRef.realized7dPct !== null ? formatPct(selected.eventStudyRef.realized7dPct, 2) : "—"}
+                        <span className={(effectiveSelected.eventStudyRef.realized7dPct ?? 0) >= 0 ? "positive" : "negative"}>
+                          {effectiveSelected.eventStudyRef.realized7dPct !== null ? formatPct(effectiveSelected.eventStudyRef.realized7dPct, 2) : "—"}
                         </span>
                       </strong>
                     </div>
@@ -1090,6 +1218,106 @@ export function TimetablePage() {
               )}
             </div>
           </div>
+
+          {/* Phase 4 Personal Event Override & Review Note Editor */}
+          <form
+            onSubmit={handleSaveOverride}
+            style={{
+              marginTop: 14,
+              paddingTop: 12,
+              borderTop: "1px solid var(--line)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <span className="eyebrow" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <SlidersHorizontal size={12} className="warning-text" />
+                个人影响窗覆盖与复盘标注（存入本地 journal.db）
+              </span>
+              {overridesById[effectiveSelected.eventId]?.updatedAt ? (
+                <span className="mono muted-text" style={{ fontSize: 11 }}>
+                  上次修改 {formatLocalTime(overridesById[effectiveSelected.eventId].updatedAt)}
+                </span>
+              ) : null}
+            </div>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <span className="eyebrow">自定义持续消化时长 (分钟)</span>
+                <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
+                  <input
+                    type="number"
+                    min={15}
+                    max={43200}
+                    className="input-field mono"
+                    style={{ width: 110, minWidth: 96 }}
+                    value={ovImpactMinutes}
+                    onChange={(e) => setOvImpactMinutes(e.target.value)}
+                    placeholder={`默认 ${effectiveSelected.impactWindow.decayMinutes}`}
+                  />
+                  {[
+                    { m: 120, lbl: "2h" },
+                    { m: 360, lbl: "6h" },
+                    { m: 720, lbl: "12h" },
+                    { m: 1440, lbl: "24h" },
+                    { m: 4320, lbl: "3d" },
+                  ].map((p) => (
+                    <button
+                      key={p.m}
+                      type="button"
+                      className={`button ${ovImpactMinutes === String(p.m) ? "active" : ""}`}
+                      style={{ minHeight: 28, padding: "0 8px", fontSize: 11 }}
+                      onClick={() => setOvImpactMinutes(String(p.m))}
+                    >
+                      {p.lbl}
+                    </button>
+                  ))}
+                </div>
+              </label>
+
+              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <span className="eyebrow">自定义影响级别</span>
+                <select
+                  className="select-field"
+                  value={ovSeverity}
+                  onChange={(e) => setOvSeverity(e.target.value)}
+                >
+                  <option value="">沿用默认 ({effectiveSelected.severity})</option>
+                  <option value="low">LOW · 低影响</option>
+                  <option value="medium">MEDIUM · 中等</option>
+                  <option value="high">HIGH · 高影响</option>
+                  <option value="critical">CRITICAL · 一级催化</option>
+                </select>
+              </label>
+
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, minWidth: 220 }}>
+                <span className="eyebrow">个人复盘备注</span>
+                <input
+                  className="input-field"
+                  value={ovNote}
+                  onChange={(e) => setOvNote(e.target.value)}
+                  placeholder="例如：本次 CPI 前 2h 减仓避险，重点观察公布后 4h 反抽"
+                />
+              </label>
+
+              <div style={{ display: "flex", gap: 6 }}>
+                <button type="submit" className="button primary" disabled={ovBusy}>
+                  <Save size={12} /> {ovBusy ? "保存中…" : "保存覆盖"}
+                </button>
+                {overridesById[effectiveSelected.eventId] ? (
+                  <button type="button" className="button" disabled={ovBusy} onClick={() => void handleResetOverride()}>
+                    <RotateCcw size={12} /> 恢复默认
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            {ovFeedback ? (
+              <div className={ovFeedback.tone === "good" ? "positive" : "negative"} style={{ fontSize: 12 }}>
+                {ovFeedback.text}
+              </div>
+            ) : null}
+          </form>
         </Panel>
       ) : null}
 

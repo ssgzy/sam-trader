@@ -10,6 +10,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
   AlertTriangle,
+  BookOpen,
   Bot,
   Check,
   ChevronDown,
@@ -839,6 +840,15 @@ export function TradeAgentPage() {
                 kicker="QUANTITATIVE EXECUTION LEVELS · 点击价格一键复制"
                 title="精确入场位、必填硬止损与分批止盈表"
                 flush
+                right={
+                  <Link
+                    className="button primary"
+                    style={{ minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
+                    to={`/portfolio?tab=journal&symbol=${encodeURIComponent(quant.symbol)}&side=${encodeURIComponent(quant.evaluatedSide)}&market=${encodeURIComponent(quant.marketType === "us_equity" ? "us_equity" : "crypto")}&entry=${encodeURIComponent(String(quant.levels.recommendedEntry))}&sl=${encodeURIComponent(String(quant.levels.hardStopLoss))}&tp=${encodeURIComponent(String(quant.levels.tp1))}${sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : ""}`}
+                  >
+                    <BookOpen size={12} /> 记入虚拟复盘账本
+                  </Link>
+                }
               >
                 <table className="data-table">
                   <tbody>

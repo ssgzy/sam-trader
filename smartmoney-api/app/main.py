@@ -268,6 +268,45 @@ def create_app(
         raw = load_snapshot("dryrun_portfolio.json")
         return wrap(raw, raw["data"])
 
+    @application.get("/api/smart-money/shadow-portfolio")
+    def get_shadow_portfolio() -> dict[str, Any]:
+        base = application.state.runtime_dir.resolve()
+        candidate = (base / "shadow_portfolio.json").resolve()
+        if not candidate.is_file():
+            return wrap(
+                {"meta": {"generatedAt": iso_now(), "generatedTs": time.time(), "asOf": None}},
+                {
+                    "available": False,
+                    "assumptions": {},
+                    "summary": {
+                        "startingEquityUsd": 10000.0,
+                        "realizedEquityUsd": 10000.0,
+                        "currentEquityUsd": 10000.0,
+                        "realizedPnlUsd": 0.0,
+                        "unrealizedPnlUsd": 0.0,
+                        "totalPnlUsd": 0.0,
+                        "totalReturnPct": 0.0,
+                        "rawSignalCount": 0,
+                        "dedupedSignalCount": 0,
+                        "totalTrades": 0,
+                        "openTrades": 0,
+                        "closedTrades": 0,
+                        "winCount": 0,
+                        "lossCount": 0,
+                        "winRatePct": None,
+                        "profitFactor": None,
+                        "avgNetRetPct": None,
+                        "expectancyUsd": None,
+                        "maxDrawdownPct": 0.0,
+                    },
+                    "equityCurve": [],
+                    "byCoin": [],
+                    "trades": [],
+                },
+            )
+        raw = load_snapshot("shadow_portfolio.json")
+        return wrap(raw, raw["data"])
+
     @application.get("/api/smart-money/myrisk")
     def get_myrisk() -> dict[str, Any]:
         base = application.state.runtime_dir.resolve()

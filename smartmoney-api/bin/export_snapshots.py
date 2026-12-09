@@ -2229,6 +2229,390 @@ def export_health(
     }
 
 
+def export_shadow_portfolio(
+    sm_root: Path,
+    live_price_map: dict[str, float],
+) -> dict[str, Any]:
+    """Track 2: Smart Money >=70 Shadow Portfolio projected from calib.db (read-only).
+
+    Rules mirror hunt.py + calibrate.py triple-barrier semantics:
+    - Score threshold: total >= 70
+    - Deduplication: 12h per-(coin, dir) cooldown + max 1 concurrent open trade per coin (24h window)
+    - Virtual sizing: $10,000 starting equity, fixed $1,000 notional per trade (10% allocation, 1x notional)
+    - Triple-barrier evaluation: +2.4% TP / -1.2% SL / 24h timeout, 0.12% round-trip fee
+    """
+    starting_equity = 10000.0
+    position_notional = 1000.0
+    fee_pct = 0.12
+    score_threshold = 70.0
+    cooldown_h = 12
+    horizon_h = 24
+    tp_pct = 2.4
+    sl_pct = -1.2
+
+    assumptions = {
+        "scoreThreshold": score_threshold,
+        "cooldownHours": cooldown_h,
+        "maxConcurrentPerCoin": 1,
+        "startingEquityUsd": starting_equity,
+        "positionNotionalUsd": position_notional,
+        "roundTripFeePct": fee_pct,
+        "tpPct": tp_pct,
+        "slPct": sl_pct,
+        "horizonHours": horizon_h,
+        "note": "同 (币种, 方向) 12h 冷却 + 单币同时仅持 1 笔（24h 窗口），每笔固定 $1,000 名义本金与 0.12% 双边手续费；未满 24h 持仓按三屏障 [+2.4% / -1.2%] 限幅估值（同时保留现货偏离提示）。",
+    }
+
+    empty_summary = {
+        "startingEquityUsd": starting_equity,
+        "realizedEquityUsd": starting_equity,
+        "currentEquityUsd": starting_equity,
+        "realizedPnlUsd": 0.0,
+        "unrealizedPnlUsd": 0.0,
+        "totalPnlUsd": 0.0,
+        "totalReturnPct": 0.0,
+        "rawSignalCount": 0,
+        "dedupedSignalCount": 0,
+        "totalTrades": 0,
+        "openTrades": 0,
+        "closedTrades": 0,
+        "winCount": 0,
+        "lossCount": 0,
+        "winRatePct": None,
+        "profitFactor": None,
+        "avgNetRetPct": None,
+        "expectancyUsd": None,
+        "maxDrawdownPct": 0.0,
+    }
+
+    con = open_ro_db(sm_root / "calib.db")
+    if con is None:
+        return {
+            "available": False,
+            "assumptions": assumptions,
+            "summary": empty_summary,
+            "equityCurve": [],
+            "byCoin": [],
+            "trades": [],
+        }
+
+    now = now_ts()
+    try:
+        has_log = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='score_log'").fetchone()
+        if not has_log:
+            return {
+                "available": False,
+                "assumptions": assumptions,
+                "summary": empty_summary,
+                "equityCurve": [],
+                "byCoin": [],
+                "trades": [],
+            }
+        has_eval = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='score_eval'").fetchone()
+        if has_eval:
+            rows = con.execute(
+                """
+                SELECT l.ts, l.coin, l.dir, l.total, l.price, l.regime, l.why,
+                       e.ret, e.label
+                FROM score_log l
+                LEFT JOIN score_eval e
+                  ON e.ts = l.ts AND e.coin = l.coin AND e.dir = l.dir
+                WHERE l.total >= ?
+                ORDER BY l.ts ASC, l.total DESC, l.coin ASC, l.dir ASC
+                """,
+                (score_threshold,),
+            ).fetchall()
+        else:
+            rows = con.execute(
+                """
+                SELECT ts, coin, dir, total, price, regime, why,
+                       NULL AS ret, NULL AS label
+                FROM score_log
+                WHERE total >= ?
+                ORDER BY ts ASC, total DESC, coin ASC, dir ASC
+                """,
+                (score_threshold,),
+            ).fetchall()
+    finally:
+        con.close()
+
+    raw_count = len(rows)
+    cooldown_map: dict[tuple[str, str], float] = {}
+    coin_busy_until: dict[str, float] = {}
+    trades_chrono: list[dict[str, Any]] = []
+
+    for r in rows:
+        ts = normalize_ts(r["ts"])
+        coin = str(r["coin"] or "").strip().upper()
+        side = str(r["dir"] or "").strip().lower()
+        entry_px = safe_float(r["price"], 0.0)
+        if not ts or not coin or side not in ("long", "short") or entry_px <= 0:
+            continue
+
+        pair_key = (coin, side)
+        if ts - cooldown_map.get(pair_key, -1e18) < cooldown_h * 3600:
+            continue
+        if ts < coin_busy_until.get(coin, -1e18):
+            continue
+
+        cooldown_map[pair_key] = ts
+        coin_busy_until[coin] = ts + horizon_h * 3600
+
+        score_val = round(safe_float(r["total"]), 1)
+        tp_price = round(entry_px * (1.0 + tp_pct / 100.0 if side == "long" else 1.0 - tp_pct / 100.0), 6)
+        sl_price = round(entry_px * (1.0 + sl_pct / 100.0 if side == "long" else 1.0 - sl_pct / 100.0), 6)
+        why_raw = str(r["why"] or "").strip()
+        regime_val = round(safe_float(r["regime"]), 1) if r["regime"] is not None else None
+
+        eval_ret = r["ret"]
+        eval_label = str(r["label"]).strip().lower() if r["label"] is not None else None
+        is_closed = eval_ret is not None and bool(eval_label)
+
+        if is_closed:
+            raw_ret_pct = round(safe_float(eval_ret), 3)
+            net_ret_pct = round(raw_ret_pct - fee_pct, 3)
+            pnl_usd = round(position_notional * (net_ret_pct / 100.0), 2)
+            exit_px = round(entry_px * (1.0 + (raw_ret_pct / 100.0) * (1.0 if side == "long" else -1.0)), 6)
+            settled_ts = min(now, ts + horizon_h * 3600)
+            trades_chrono.append(
+                {
+                    "tradeId": f"sm-{coin}-{side}-{int(ts)}",
+                    "ts": ts,
+                    "openedAt": iso_from_ts(ts),
+                    "settledTs": settled_ts,
+                    "settledAt": iso_from_ts(settled_ts),
+                    "coin": coin,
+                    "side": side,
+                    "score": score_val,
+                    "regimePct": regime_val,
+                    "status": "closed",
+                    "pendingEval": False,
+                    "outcomeLabel": eval_label,
+                    "entryPrice": round(entry_px, 6),
+                    "tpPrice": tp_price,
+                    "slPrice": sl_price,
+                    "markOrExitPrice": exit_px,
+                    "notionalUsd": position_notional,
+                    "rawRetPct": raw_ret_pct,
+                    "spotRetPct": raw_ret_pct,
+                    "barrierState": eval_label,
+                    "netRetPct": net_ret_pct,
+                    "pnlUsd": pnl_usd,
+                    "why": why_raw,
+                }
+            )
+        else:
+            mark_px = live_price_map.get(coin)
+            pending_eval = (now - ts) >= horizon_h * 3600
+            if mark_px and mark_px > 0:
+                spot_ret_pct = round(((mark_px / entry_px) - 1.0) * 100.0 * (1.0 if side == "long" else -1.0), 3)
+                if spot_ret_pct >= tp_pct:
+                    barrier_state = "tp_touched"
+                    raw_ret_pct = tp_pct
+                elif spot_ret_pct <= sl_pct:
+                    barrier_state = "sl_touched"
+                    raw_ret_pct = sl_pct
+                else:
+                    barrier_state = "active"
+                    raw_ret_pct = spot_ret_pct
+                net_ret_pct = round(raw_ret_pct - fee_pct, 3)
+                pnl_usd = round(position_notional * (net_ret_pct / 100.0), 2)
+            else:
+                spot_ret_pct = None
+                barrier_state = "no_mark"
+                raw_ret_pct = None
+                net_ret_pct = None
+                pnl_usd = 0.0
+            trades_chrono.append(
+                {
+                    "tradeId": f"sm-{coin}-{side}-{int(ts)}",
+                    "ts": ts,
+                    "openedAt": iso_from_ts(ts),
+                    "settledTs": None,
+                    "settledAt": None,
+                    "coin": coin,
+                    "side": side,
+                    "score": score_val,
+                    "regimePct": regime_val,
+                    "status": "open",
+                    "pendingEval": pending_eval,
+                    "outcomeLabel": "pending_eval" if pending_eval else "open",
+                    "entryPrice": round(entry_px, 6),
+                    "tpPrice": tp_price,
+                    "slPrice": sl_price,
+                    "markOrExitPrice": round(mark_px, 6) if mark_px else None,
+                    "notionalUsd": position_notional,
+                    "rawRetPct": raw_ret_pct,
+                    "spotRetPct": spot_ret_pct,
+                    "barrierState": barrier_state,
+                    "netRetPct": net_ret_pct,
+                    "pnlUsd": pnl_usd,
+                    "why": why_raw,
+                }
+            )
+
+    # Equity curve and summary statistics
+    realized_equity = starting_equity
+    realized_pnl = 0.0
+    unrealized_pnl = 0.0
+    gross_profit = 0.0
+    gross_loss = 0.0
+    win_cnt = 0
+    loss_cnt = 0
+    closed_rets: list[float] = []
+    equity_curve: list[dict[str, Any]] = []
+
+    if trades_chrono:
+        first_ts = trades_chrono[0]["ts"]
+        equity_curve.append(
+            {
+                "ts": first_ts,
+                "time": iso_from_ts(first_ts),
+                "equityUsd": starting_equity,
+                "realizedEquityUsd": starting_equity,
+                "tradeId": None,
+                "label": "初始虚拟资金",
+            }
+        )
+
+    closed_trades = [t for t in trades_chrono if t["status"] == "closed"]
+    open_trades = [t for t in trades_chrono if t["status"] == "open"]
+
+    for t in closed_trades:
+        pnl = float(t["pnlUsd"])
+        realized_pnl += pnl
+        realized_equity = round(starting_equity + realized_pnl, 2)
+        if t["netRetPct"] is not None:
+            closed_rets.append(float(t["netRetPct"]))
+        if pnl > 0:
+            win_cnt += 1
+            gross_profit += pnl
+        else:
+            loss_cnt += 1
+            gross_loss += pnl
+        equity_curve.append(
+            {
+                "ts": t["settledTs"] or t["ts"],
+                "time": t["settledAt"] or t["openedAt"],
+                "equityUsd": realized_equity,
+                "realizedEquityUsd": realized_equity,
+                "tradeId": t["tradeId"],
+                "label": f"{t['coin']} {t['side'].upper()} ({t['pnlUsd']:+.2f})",
+            }
+        )
+
+    for t in open_trades:
+        unrealized_pnl += float(t["pnlUsd"])
+
+    current_equity = round(starting_equity + realized_pnl + unrealized_pnl, 2)
+    if trades_chrono:
+        equity_curve.append(
+            {
+                "ts": now,
+                "time": iso_from_ts(now),
+                "equityUsd": current_equity,
+                "realizedEquityUsd": round(realized_equity, 2),
+                "tradeId": None,
+                "label": "当前含浮盈亏净值" if open_trades else "最新净值",
+            }
+        )
+
+    peak = starting_equity
+    max_dd_pct = 0.0
+    for pt in equity_curve:
+        eq = float(pt["equityUsd"])
+        if eq > peak:
+            peak = eq
+        if peak > 0:
+            dd = (peak - eq) / peak * 100.0
+            if dd > max_dd_pct:
+                max_dd_pct = dd
+
+    # Per-coin breakdown
+    by_coin_map: dict[str, dict[str, Any]] = {}
+    for t in trades_chrono:
+        c = t["coin"]
+        st = by_coin_map.setdefault(
+            c,
+            {
+                "coin": c,
+                "totalTrades": 0,
+                "closedTrades": 0,
+                "openTrades": 0,
+                "winCount": 0,
+                "lossCount": 0,
+                "realizedPnlUsd": 0.0,
+                "unrealizedPnlUsd": 0.0,
+                "_rets": [],
+            },
+        )
+        st["totalTrades"] += 1
+        if t["status"] == "closed":
+            st["closedTrades"] += 1
+            st["realizedPnlUsd"] += float(t["pnlUsd"])
+            if float(t["pnlUsd"]) > 0:
+                st["winCount"] += 1
+            else:
+                st["lossCount"] += 1
+            if t["netRetPct"] is not None:
+                st["_rets"].append(float(t["netRetPct"]))
+        else:
+            st["openTrades"] += 1
+            st["unrealizedPnlUsd"] += float(t["pnlUsd"])
+
+    by_coin: list[dict[str, Any]] = []
+    for st in by_coin_map.values():
+        rets = st.pop("_rets")
+        c_closed = st["closedTrades"]
+        st["realizedPnlUsd"] = round(st["realizedPnlUsd"], 2)
+        st["unrealizedPnlUsd"] = round(st["unrealizedPnlUsd"], 2)
+        st["winRatePct"] = round(st["winCount"] / c_closed * 100.0, 1) if c_closed > 0 else None
+        st["avgNetRetPct"] = round(sum(rets) / len(rets), 3) if rets else None
+        by_coin.append(st)
+    by_coin.sort(key=lambda x: (-x["totalTrades"], -(x["realizedPnlUsd"] + x["unrealizedPnlUsd"])))
+
+    closed_cnt = len(closed_trades)
+    win_rate = round(win_cnt / closed_cnt * 100.0, 1) if closed_cnt > 0 else None
+    profit_factor = (
+        round(gross_profit / abs(gross_loss), 2)
+        if gross_loss < 0
+        else (99.9 if gross_profit > 0 else None)
+    )
+    avg_net_ret = round(sum(closed_rets) / len(closed_rets), 3) if closed_rets else None
+    expectancy_usd = round(realized_pnl / closed_cnt, 2) if closed_cnt > 0 else None
+    total_pnl = round(realized_pnl + unrealized_pnl, 2)
+    total_return_pct = round((current_equity - starting_equity) / starting_equity * 100.0, 2)
+
+    return {
+        "available": True,
+        "assumptions": assumptions,
+        "summary": {
+            "startingEquityUsd": starting_equity,
+            "realizedEquityUsd": round(realized_equity, 2),
+            "currentEquityUsd": current_equity,
+            "realizedPnlUsd": round(realized_pnl, 2),
+            "unrealizedPnlUsd": round(unrealized_pnl, 2),
+            "totalPnlUsd": total_pnl,
+            "totalReturnPct": total_return_pct,
+            "rawSignalCount": raw_count,
+            "dedupedSignalCount": len(trades_chrono),
+            "totalTrades": len(trades_chrono),
+            "openTrades": len(open_trades),
+            "closedTrades": closed_cnt,
+            "winCount": win_cnt,
+            "lossCount": loss_cnt,
+            "winRatePct": win_rate,
+            "profitFactor": profit_factor,
+            "avgNetRetPct": avg_net_ret,
+            "expectancyUsd": expectancy_usd,
+            "maxDrawdownPct": round(max_dd_pct, 2),
+        },
+        "equityCurve": equity_curve,
+        "byCoin": by_coin,
+        "trades": list(reversed(trades_chrono)),
+    }
+
+
 def export_predictions(sm_root: Path, live_prices: dict[str, float]) -> dict[str, Any]:
     now = now_ts()
     md_path = sm_root / "references" / "reasoning-chain.md"
@@ -2457,6 +2841,7 @@ def run_export(
         if eq.get("symbol") and eq.get("price"):
             live_price_map[str(eq["symbol"]).upper()] = float(eq["price"])
     predictions_data = export_predictions(sm_root, live_price_map)
+    shadow_portfolio_data = export_shadow_portfolio(sm_root, live_price_map)
     health_data = export_health(
         sm_root, whale_ts, market_ts, tape_ts, traders_ts, intel_ts, equities_ts, eq_db, resolved_intel_db, resolved_es_db
     )
@@ -2512,6 +2897,7 @@ def run_export(
         "intel.json": {"meta": meta, "data": intel_data},
         "event_study.json": {"meta": meta, "data": event_study_data},
         "dryrun_portfolio.json": {"meta": meta, "data": portfolio_data},
+        "shadow_portfolio.json": {"meta": meta, "data": shadow_portfolio_data},
         "equities.json": {"meta": meta, "data": equities_data},
         "timetable.json": {"meta": meta, "data": timetable_data},
         "predictions.json": {"meta": meta, "data": predictions_data},
@@ -2533,6 +2919,7 @@ def run_export(
         "calibratedEvents": timetable_data.get("calibratedEventsCount", 0),
         "eventStudyOutcomes": event_study_data["summary"]["outcomesComputed"],
         "scoreEvalCount": calibration_data["scoreEvalCount"],
+        "shadowTrades": shadow_portfolio_data["summary"]["totalTrades"],
     }
 
 

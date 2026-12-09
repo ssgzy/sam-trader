@@ -165,3 +165,36 @@ def test_calibration_and_event_study_endpoints(tmp_path: Path):
 
     assert client.post("/api/smart-money/event-study").status_code == 405
     assert client.post("/api/smart-money/calibration").status_code == 405
+
+
+def test_shadow_portfolio_endpoint(tmp_path: Path):
+    now = time.time()
+    # Fallback when shadow_portfolio.json is absent
+    client = TestClient(create_app(runtime_dir=tmp_path, max_stale_seconds=300), base_url="http://localhost")
+    empty = client.get("/api/smart-money/shadow-portfolio")
+    assert empty.status_code == 200
+    assert empty.json()["data"]["available"] is False
+    assert empty.json()["safety"]["orderEndpointsExposed"] is False
+
+    write_fixture(
+        tmp_path,
+        "shadow_portfolio.json",
+        {
+            "available": True,
+            "assumptions": {"scoreThreshold": 70, "cooldownHours": 12},
+            "summary": {
+                "startingEquityUsd": 10000.0,
+                "currentEquityUsd": 10018.0,
+                "totalTrades": 17,
+                "winRatePct": 40.0,
+            },
+            "equityCurve": [],
+            "byCoin": [],
+            "trades": [],
+        },
+    )
+    res = client.get("/api/smart-money/shadow-portfolio")
+    assert res.status_code == 200
+    assert res.json()["data"]["available"] is True
+    assert res.json()["data"]["summary"]["totalTrades"] == 17
+    assert client.post("/api/smart-money/shadow-portfolio").status_code == 405
