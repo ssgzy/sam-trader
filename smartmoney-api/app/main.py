@@ -191,17 +191,76 @@ def create_app(
     def get_intel(
         urgentOnly: bool = Query(default=False),
         source: str | None = Query(default=None, max_length=48),
-        limit: int = Query(default=100, ge=1, le=150),
+        channel: str | None = Query(default=None, max_length=32),
+        limit: int = Query(default=150, ge=1, le=300),
     ) -> dict[str, Any]:
         raw = load_snapshot("intel.json")
         data = dict(raw["data"])
         items = data.get("items", [])
         if urgentOnly:
             items = [i for i in items if i.get("urgent") is True]
+        if channel:
+            ch = channel.strip().lower()
+            items = [i for i in items if str(i.get("channel", "")).lower() == ch]
         if source:
             needle = source.strip().lower()
             items = [i for i in items if needle in str(i.get("source", "")).lower() or needle == str(i.get("channel", "")).lower()]
         data["items"] = items[:limit]
+        return wrap(raw, data)
+
+    @application.get("/api/smart-money/calibration")
+    def get_calibration() -> dict[str, Any]:
+        base = application.state.runtime_dir.resolve()
+        candidate = (base / "calibration.json").resolve()
+        if not candidate.is_file():
+            raw = load_snapshot("opportunities.json")
+            cal = raw["data"].get("calibration") if isinstance(raw["data"], dict) else None
+            return wrap(raw, cal or {"available": False})
+        raw = load_snapshot("calibration.json")
+        return wrap(raw, raw["data"])
+
+    @application.get("/api/smart-money/event-study")
+    def get_event_study(
+        category: str | None = Query(default=None, max_length=48),
+        symbol: str | None = Query(default=None, max_length=16),
+        swimlane: str | None = Query(default=None, max_length=24),
+        limit: int = Query(default=100, ge=1, le=300),
+    ) -> dict[str, Any]:
+        base = application.state.runtime_dir.resolve()
+        candidate = (base / "event_study.json").resolve()
+        if not candidate.is_file():
+            return wrap(
+                {"meta": {"generatedAt": iso_now(), "generatedTs": time.time(), "asOf": None}},
+                {
+                    "available": False,
+                    "asOf": None,
+                    "summary": {
+                        "eventsScanned": 0,
+                        "outcomesComputed": 0,
+                        "calibratedCategories": 0,
+                        "totalCategories": 0,
+                    },
+                    "categories": [],
+                    "recentOutcomes": [],
+                },
+            )
+        raw = load_snapshot("event_study.json")
+        data = dict(raw["data"])
+        categories = data.get("categories", [])
+        outcomes = data.get("recentOutcomes", [])
+        if category:
+            cat_u = category.strip().upper()
+            categories = [c for c in categories if str(c.get("category", "")).upper() == cat_u]
+            outcomes = [o for o in outcomes if str(o.get("category", "")).upper() == cat_u]
+        if swimlane:
+            lane_l = swimlane.strip().lower()
+            categories = [c for c in categories if str(c.get("swimlane", "")).lower() == lane_l]
+            outcomes = [o for o in outcomes if str(o.get("swimlane", "")).lower() == lane_l]
+        if symbol:
+            sym_u = symbol.strip().upper()
+            outcomes = [o for o in outcomes if str(o.get("symbol", "")).upper() == sym_u]
+        data["categories"] = categories
+        data["recentOutcomes"] = outcomes[:limit]
         return wrap(raw, data)
 
     @application.get("/api/smart-money/dryrun-portfolio")

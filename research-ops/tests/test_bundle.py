@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 BUNDLE = Path(__file__).resolve().parents[1]
-PROJECT = BUNDLE.parents[1]
+PROJECT = BUNDLE.parent
 
 
 class BundleTests(unittest.TestCase):
@@ -104,7 +104,7 @@ class BundleTests(unittest.TestCase):
             second = Path(temporary) / "second.conf"
             arguments = (
                 "--input",
-                str(PROJECT / "nginx.conf"),
+                str(PROJECT / "dashboard" / "nginx.conf"),
                 "--output",
                 str(first),
                 "--upstream",

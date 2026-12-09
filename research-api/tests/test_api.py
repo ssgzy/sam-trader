@@ -282,3 +282,88 @@ def test_security_headers_and_docs_disabled(client: TestClient) -> None:
     assert response.headers["x-frame-options"] == "DENY"
     assert client.get("/openapi.json").status_code == 404
     assert client.get("/docs").status_code == 404
+
+
+def test_historical_cases_deduplicates_revisions_by_outcome_id(tmp_path: Path) -> None:
+    import hashlib
+    from datetime import UTC, datetime, timedelta
+    import duckdb
+
+    build_snapshot(tmp_path)
+    db_path = tmp_path / "snapshots" / "research-001.duckdb"
+    now = datetime.now(UTC).replace(microsecond=0)
+    con = duckdb.connect(str(db_path))
+    con.execute("ALTER TABLE historical_outcomes ADD COLUMN outcome_id VARCHAR")
+    con.execute("ALTER TABLE historical_outcomes ADD COLUMN event_type VARCHAR")
+    con.execute(
+        "UPDATE historical_outcomes SET outcome_id = 'oc-nvda-1', event_type = 'earnings', "
+        "available_at = ?, ingested_at = ?",
+        [(now - timedelta(minutes=5)).isoformat(), (now - timedelta(minutes=5)).isoformat()],
+    )
+    con.execute(
+        """
+        INSERT INTO historical_outcomes (
+            fact_id, symbol, source, source_record_id, event_time, available_at,
+            ingested_at, schema_version, payload_sha256, origin_event_id,
+            anchor_time, horizon_days, outcome_time, return_pct, max_drawdown_pct,
+            outcome_id, event_type
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "case-nvda-5d-rev2",
+            "NVDA",
+            "fixture",
+            "raw-case-rev2",
+            (now - timedelta(days=5)).isoformat(),
+            (now - timedelta(minutes=2)).isoformat(),
+            (now - timedelta(minutes=2)).isoformat(),
+            1,
+            "9" * 64,
+            "event-nvda-guidance",
+            (now - timedelta(days=10)).isoformat(),
+            5,
+            (now - timedelta(days=5)).isoformat(),
+            7.25,
+            -2.1,
+            "oc-nvda-1",
+            "earnings",
+        ),
+    )
+    con.close()
+    pointer_path = tmp_path / "CURRENT.json"
+    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+    pointer["content_sha256"] = hashlib.sha256(db_path.read_bytes()).hexdigest()
+    pointer_path.write_text(json.dumps(pointer), encoding="utf-8")
+
+    settings = Settings(
+        data_root=tmp_path,
+        pointer_path=pointer_path,
+        max_stale_seconds=3_600,
+        verify_sha256=True,
+        expected_sources=("fixture",),
+    )
+    resp = TestClient(create_app(settings)).get("/api/research/historical-cases", params={"instrument": "NVDA"})
+    assert resp.status_code == 200
+    body = resp.json()["data"]
+    assert body["page"]["total"] == 1
+    assert len(body["items"]) == 1
+    assert body["items"][0]["caseId"] == "oc-nvda-1"
+    assert body["items"][0]["returnPct"] == 7.25
+
+
+def test_ny_weekend_overlap_helper() -> None:
+    from datetime import UTC, datetime
+    from app.read_model import _ny_weekend_overlap_seconds
+
+    # Friday 2026-12-04 16:00 EST (21:00 UTC) -> Monday 2026-12-07 18:00 EST (23:00 UTC)
+    fri_close = datetime(2026, 12, 4, 21, 0, tzinfo=UTC)
+    mon_evening = datetime(2026, 12, 7, 23, 0, tzinfo=UTC)
+    wall = int((mon_evening - fri_close).total_seconds())
+    wknd = _ny_weekend_overlap_seconds(fri_close, mon_evening)
+    assert wknd == 48 * 3600
+    assert wall - wknd == 26 * 3600
+
+    # Pure weekday: Mon 21:00 UTC -> Tue 22:00 UTC has 0 weekend overlap
+    mon_close = datetime(2026, 12, 7, 21, 0, tzinfo=UTC)
+    tue_after = datetime(2026, 12, 8, 22, 0, tzinfo=UTC)
+    assert _ny_weekend_overlap_seconds(mon_close, tue_after) == 0

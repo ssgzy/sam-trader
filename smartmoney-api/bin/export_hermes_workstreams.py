@@ -197,9 +197,11 @@ SAM_TIMER_META: dict[str, tuple[str, str]] = {
     "sam-dashboard-docker-status.timer": ("Docker 容器状态采集 (15s)", "Sam Trader Web"),
     "sam-okx-risk-export.timer": ("OKX 实盘只读风控采集 (30s)", "Sam Trader Web"),
     "sam-smartmoney-export.timer": ("Smart Money 内存盘融合投影 (60s)", "Sam Trader Web"),
-    "sam-equities-intraday.timer": ("美股 26 标的盘中 1H 采集 (15m)", "equities.db / 网页端"),
-    "sam-equities-daily.timer": ("美股日线、财报与宏观日历 (02:05)", "equities.db / Timetable"),
-    "sam-research-refresh.timer": ("Phase 4 DuckDB 研究冷库物化 (02:17)", "DuckDB / 网页端"),
+    "sam-equities-intraday.timer": ("美股 26 标的 + 8 加密 1H 采集 (15m)", "equities.db / 网页端"),
+    "sam-equities-daily.timer": ("美股日线、财报与宏观日历 (08:15)", "equities.db / Timetable"),
+    "sam-intel-ingestor.timer": ("公共与商业热插拔新闻采集 (15m)", "intel_hot.sqlite / 网页端"),
+    "sam-event-study.timer": ("Event Study 量化事件回算 (30m)", "event_study.sqlite / DuckDB"),
+    "sam-research-refresh.timer": ("Phase 4 DuckDB 研究冷库物化 (08:30)", "DuckDB / 网页端"),
     "sam-hermes-workstreams.timer": ("Hermes 工作线全景快照 (30s)", "Sam Trader Web"),
 }
 

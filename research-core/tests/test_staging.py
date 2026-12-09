@@ -411,3 +411,194 @@ def test_yahoo_equity_staging_accepts_valid_and_rejects_bad_origin(tmp_path: Pat
     receipt_path.write_bytes(canonical_json_bytes(receipt) + b"\n")
     with pytest.raises(ManifestError, match="origin"):
         StagingConsumer(tmp_path).consume()
+
+
+def test_event_study_local_staging_passes_all_duckdb_quality_gates(tmp_path: Path) -> None:
+    (tmp_path / "staging" / "incoming").mkdir(parents=True)
+    (tmp_path / "receipts" / "incoming").mkdir(parents=True)
+    (tmp_path / "receipts" / "processed").mkdir(parents=True)
+    collected_dt = utc_now().replace(microsecond=0)
+    collected = collected_dt.isoformat().replace("+00:00", "Z")
+    anchor_dt = collected_dt - timedelta(days=3)
+    outcome_dt = collected_dt - timedelta(days=2)
+    anchor_iso = anchor_dt.isoformat().replace("+00:00", "Z")
+    outcome_iso = outcome_dt.isoformat().replace("+00:00", "Z")
+    news_id = "es:crypto_opex:BTC:2026-12-06"
+    envelopes = [
+        {
+            "dataset": "instruments",
+            "record": {
+                "instrument_id": "crypto:BTC-USDT",
+                "symbol": "BTC/USDT",
+                "name": "BTC/USDT",
+                "asset_class": "crypto",
+                "exchange": "Binance",
+                "currency": "USDT",
+                "active": True,
+                "effective_time": "2026-01-01T00:00:00Z",
+                "event_time": "2026-01-01T00:00:00Z",
+                "available_at": collected,
+                "source": "sam_event_study_local",
+                "source_record_id": "es-inst:BTC/USDT",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+        {
+            "dataset": "news_events",
+            "record": {
+                "news_id": news_id,
+                "symbol": "BTC/USDT",
+                "entity": "BTC",
+                "title": "Deribit BTC/ETH weekly expiry",
+                "content": "Event study normalized parent record",
+                "published_time": anchor_iso,
+                "event_time": anchor_iso,
+                "available_at": anchor_iso,
+                "event_type": "crypto_opex",
+                "sentiment": "neutral",
+                "importance": "high",
+                "confidence": 0.9,
+                "language": "en",
+                "canonical_url": None,
+                "source": "sam_event_study_local",
+                "source_record_id": f"es-news:{news_id}",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+        {
+            "dataset": "historical_outcomes",
+            "record": {
+                "outcome_id": f"{news_id}:1d",
+                "origin_event_id": news_id,
+                "symbol": "BTC/USDT",
+                "event_type": "crypto_opex",
+                "anchor_time": anchor_iso,
+                "horizon_days": 1,
+                "outcome_time": outcome_iso,
+                "event_time": outcome_iso,
+                "available_at": collected,
+                "return_pct": 1.75,
+                "max_drawdown_pct": -0.95,
+                "source": "sam_event_study_local",
+                "source_record_id": f"es-outcome:{news_id}:1d",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+        {
+            "dataset": "source_state",
+            "record": {
+                "source": "sam_event_study_local",
+                "dataset_name": "historical_outcomes",
+                "status": "healthy",
+                "observed_at": collected,
+                "event_time": collected,
+                "available_at": collected,
+                "last_success_at": collected,
+                "last_event_time": collected,
+                "freshness_seconds": 0,
+                "error_count": 0,
+                "message": "1 event study outcome",
+                "source_record_id": "es-state:historical_outcomes:2026-12-09",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+    ]
+    envelopes.sort(key=lambda e: (e["dataset"], e["record"]["source"], e["record"]["source_record_id"]))
+    raw = b"".join(canonical_json_bytes(e) + b"\n" for e in envelopes)
+    digest = sha256_bytes(raw)
+    (tmp_path / "staging" / "incoming" / f"batch-{digest}.ndjson").write_bytes(raw)
+    receipt = {
+        "manifest_version": 1,
+        "batch_id": f"event-study-local-{digest}",
+        "source": "sam_event_study_local",
+        "provider": "Sam Trader Event Study",
+        "origin": "local://sam-trader/market-intel/event-study",
+        "normalization_contract": {"name": "sam-research-core", "schema_version": 1},
+        "collected_at": collected,
+        "coverage": {
+            "symbols": ["BTC/USDT"],
+            "normalized_symbols": {"BTC/USDT": "BTC/USDT"},
+            "kline_interval": "1h+1d",
+            "lookback_days": 180,
+            "ticker_window": "event-study",
+        },
+        "records": {
+            "total": 4,
+            "by_dataset": {
+                "instruments": 1,
+                "news_events": 1,
+                "historical_outcomes": 1,
+                "source_state": 1,
+            },
+        },
+        "staging": {"file": f"batch-{digest}.ndjson", "sha256": digest, "bytes": len(raw)},
+        "responses": [
+            {
+                "endpoint": "/local/event_study",
+                "symbol": "ALL",
+                "request_path": "/local/event_study?source=event_study.sqlite",
+                "sha256": digest,
+                "bytes": len(raw),
+            }
+        ],
+        "provenance": {
+            "authority": "local_quantitative_event_study",
+            "authentication": "none",
+            "trading_capability": "none",
+        },
+    }
+    (tmp_path / "receipts" / "incoming" / f"receipt-{digest}.json").write_bytes(
+        canonical_json_bytes(receipt) + b"\n"
+    )
+    summary = StagingConsumer(tmp_path).consume()
+    assert summary.accepted_rows == 4
+    manifest = SnapshotMaterializer(tmp_path).materialize()
+    assert manifest["quality_summary"]["status"] == "pass"
+    assert manifest["row_counts"]["news_events"] == 1
+    assert manifest["row_counts"]["historical_outcomes"] == 1
+
+    # Day 2 re-ingestion with newer collected_at / ingested_at must deduplicate unchanged facts cleanly
+    collected2 = (collected_dt + timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+    envelopes2 = []
+    for env in envelopes:
+        rec2 = dict(env["record"])
+        rec2["ingested_at"] = collected2
+        if env["dataset"] == "source_state":
+            rec2["observed_at"] = collected2
+            rec2["event_time"] = collected2
+            rec2["available_at"] = collected2
+            rec2["last_success_at"] = collected2
+            rec2["last_event_time"] = collected2
+            rec2["source_record_id"] = "es-state:historical_outcomes:2026-12-10"
+        envelopes2.append({"dataset": env["dataset"], "record": rec2})
+    envelopes2.sort(key=lambda e: (e["dataset"], e["record"]["source"], e["record"]["source_record_id"]))
+    raw2 = b"".join(canonical_json_bytes(e) + b"\n" for e in envelopes2)
+    digest2 = sha256_bytes(raw2)
+    (tmp_path / "staging" / "incoming" / f"batch-{digest2}.ndjson").write_bytes(raw2)
+    receipt2 = dict(receipt)
+    receipt2["batch_id"] = f"event-study-local-{digest2}"
+    receipt2["collected_at"] = collected2
+    receipt2["staging"] = {"file": f"batch-{digest2}.ndjson", "sha256": digest2, "bytes": len(raw2)}
+    receipt2["responses"] = [
+        {
+            "endpoint": "/local/event_study",
+            "symbol": "ALL",
+            "request_path": "/local/event_study?source=event_study.sqlite&day=2",
+            "sha256": digest2,
+            "bytes": len(raw2),
+        }
+    ]
+    (tmp_path / "receipts" / "incoming" / f"receipt-{digest2}.json").write_bytes(
+        canonical_json_bytes(receipt2) + b"\n"
+    )
+    summary2 = StagingConsumer(tmp_path).consume()
+    assert summary2.duplicate_rows == 3
+    assert summary2.accepted_rows == 1
+    manifest2 = SnapshotMaterializer(tmp_path).materialize()
+    assert manifest2["quality_summary"]["status"] == "pass"
+    assert manifest2["row_counts"]["news_events"] == 1
+    assert manifest2["row_counts"]["historical_outcomes"] == 1

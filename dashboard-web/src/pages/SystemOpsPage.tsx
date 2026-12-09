@@ -30,7 +30,7 @@ export function SystemOpsPage() {
       <PageIntro
         kicker="CONTROL & OPS / SYSTEM & OPS"
         title="统一运维驾驶舱 · Pi / Docker / Research / Smart Money"
-        description="实时监控 Raspberry Pi 硬件负载、全部只读与模拟盘 Docker 容器、Phase 4 研究快照鲜度以及 Smart Money 10 项全链路体检。"
+        description="实时监控 Raspberry Pi 硬件负载、全部 7 个只读与模拟盘 Docker 容器、Phase 4 研究快照鲜度以及 Smart Money 11 项全链路体检。"
         actions={
           <button className="button" onClick={refreshAll}>
             <RefreshCw size={12} /> 立即体检
@@ -54,8 +54,8 @@ export function SystemOpsPage() {
         <MetricItem
           label="SMART MONEY HEALTH"
           value={smh ? smh.overall.toUpperCase() : "—"}
-          note={smh ? `0 错误 / ${smh.warningCount} 警告 · ${smh.totalDbMb} MB SQLite` : "读取中…"}
-          tone={smh?.overall === "healthy" ? "positive" : "warning-text"}
+          note={smh ? `${smh.errorCount} 错误 / ${smh.warningCount} 警告 · ${smh.totalDbMb} MB SQLite` : "读取中…"}
+          tone={smh?.overall === "healthy" ? "positive" : smh?.overall === "error" ? "negative" : "warning-text"}
         />
         <MetricItem
           label="PHASE 4 SNAPSHOT"
@@ -82,7 +82,7 @@ export function SystemOpsPage() {
 
       <div className="grid-two section-gap">
         <Panel
-          kicker="SMART MONEY 10-CHECK HEALTH"
+          kicker="SMART MONEY 11-CHECK HEALTH"
           title="链上聪明钱 & 带单员全链路体检"
           description={sm.data ? `内存盘投影生成于 ${formatLocalTime(sm.data.generatedAt)} · 延迟 ${sm.data.freshness.ageSeconds}s` : "读取中…"}
           edge={smh?.overall === "healthy" ? "accent" : "warn"}

@@ -1,0 +1,22 @@
+[Unit]
+Description=Collect Sam Trader public & hot-pluggable commercial news into intel_hot.sqlite
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/sam-trader/market-intel
+ExecStart=/usr/bin/python3 -I /srv/sam-trader/market-intel/intel_ingestor.py
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/sam-trader/market-intel/data
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+TimeoutStartSec=120s
+
+[Install]
+WantedBy=default.target

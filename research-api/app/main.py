@@ -288,6 +288,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "market_cap",
                     ],
                 }
+            has_outcomes = int(metadata.row_counts.get("historical_outcomes", 0) or 0) > 0
+            implemented_now = [
+                "BTC/USDT daily OHLCV",
+                "ETH/USDT daily OHLCV",
+                "US equities daily OHLCV & metrics (26 tickers)",
+                "last price",
+                "24h price change",
+                "24h quote volume",
+                "20d volatility / SMA20 / RSI14",
+            ]
+            if has_outcomes:
+                implemented_now.append("Event Study historical outcomes (local audited)")
+            not_yet = [
+                "Hong Kong equities",
+                "SEC EDGAR filings",
+                "commercial real-time news feed (awaiting API key)",
+            ]
+            if not has_outcomes:
+                not_yet.append("historical event outcomes")
             return envelope(
                 metadata,
                 data={
@@ -303,19 +322,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         if metadata.source_state != "live" or metric_coverage["state"] != "complete"
                         else "complete",
                         "marketMetrics": metric_coverage,
-                        "implementedNow": [
-                            "BTC/USDT daily OHLCV",
-                            "ETH/USDT daily OHLCV",
-                            "last price",
-                            "24h price change",
-                            "24h quote volume",
-                        ],
-                        "notYetImplemented": [
-                            "US equities",
-                            "Hong Kong equities",
-                            "news and filings",
-                            "historical event outcomes",
-                        ],
+                        "implementedNow": implemented_now,
+                        "notYetImplemented": not_yet,
                     },
                 },
             )

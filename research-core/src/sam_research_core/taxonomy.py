@@ -32,6 +32,11 @@ EVENT_TYPES = frozenset(
         "interim_report",
         "company_news",
         "corporate_action",
+        "macro_event",
+        "crypto_opex",
+        "whale_flow",
+        "quant_signal",
+        "onchain_alert",
     }
 )
 
@@ -49,6 +54,11 @@ EVENT_SENTIMENT = {
     "conference": "neutral",
     "product_event": "neutral",
     "industry_news": "neutral",
+    "macro_event": "neutral",
+    "crypto_opex": "neutral",
+    "whale_flow": "neutral",
+    "quant_signal": "neutral",
+    "onchain_alert": "neutral",
 }
 
 SENTIMENTS = frozenset({"positive", "negative", "neutral"})
@@ -72,7 +82,14 @@ MARKET_METRICS = frozenset(
 # Version-1 worker input is deliberately smaller than the complete internal
 # schema surface. Expanding this set requires an explicit contract version.
 STAGING_DATASETS = frozenset(
-    {"instruments", "market_bars", "market_metrics", "source_state"}
+    {
+        "instruments",
+        "market_bars",
+        "market_metrics",
+        "news_events",
+        "historical_outcomes",
+        "source_state",
+    }
 )
 
 FUNDAMENTAL_METRICS = frozenset(

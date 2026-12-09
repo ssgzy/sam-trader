@@ -8,13 +8,15 @@
 
 | 数据资产路径 | 唯一写入方 | 允许的只读消费方 | 备注 / 约束 |
 | :--- | :--- | :--- | :--- |
-| `~/hermes-work/aoying-tracker/{aoying,wallets,tape,market,predictions}.db` | 宿主机 Crontab / `aoying-tracker` 脚本 | `sam-smartmoney-export.timer` (`?mode=ro`) | 绝不从容器或 Antigravity 写入 |
-| `~/hermes-work/tg-watch/messages.sqlite` | `tg-watch.service` | `sam-smartmoney-export.timer` (`?mode=ro`) | 仅采集公开加密社群管理员信号，非个人私聊 |
-| `/srv/sam-trader/market-intel/data/equities.db` | `sam-equities-{intraday,daily}.timer` | `sam-smartmoney-export.timer`、Hermes（只读或 `/api/smart-money/equities`） | 26 美股 + BTC/ETH 1H/日线与宏观财报日历 |
+| `~/hermes-work/aoying-tracker/{aoying,wallets,tape,market,calib,predictions}.db` | 宿主机 Crontab / `aoying-tracker` 脚本 | `sam-smartmoney-export.timer`、`sam-event-study.timer` (`?mode=ro`) | 绝不从容器写入；`calib.db` 线上回看已修复 TTL 缓存 |
+| `~/hermes-work/tg-watch/messages.sqlite` | `tg-watch.service` | `sam-smartmoney-export.timer`、`sam-event-study.timer` (`?mode=ro`) | 仅采集公开加密社群管理员信号，非个人私聊 |
+| `/srv/sam-trader/market-intel/data/equities.db` | `sam-equities-{intraday,daily}.timer` | `sam-smartmoney-export.timer`、`sam-event-study.timer`、Hermes（只读或 `/api/smart-money/equities`） | 26 美股 + 8 核心加密 1H/日线与宏观财报日历 |
+| `/srv/sam-trader/market-intel/data/intel_hot.sqlite` | `sam-intel-ingestor.timer` (15m) | `sam-smartmoney-export.timer`、`sam-event-study.timer` (`?mode=ro`) | 零密钥公共新闻（Yahoo/Fed/SEC/Crypto RSS）+ 商业热插拔归档（90 天滚动） |
+| `/srv/sam-trader/market-intel/data/event_study.sqlite` | `sam-event-study.timer` (30m) | `sam-smartmoney-export.timer` (`?mode=ro`) | 预计算全源事件 `T+1h/4h/24h/7d` 统计、MFE/MAE 与实证影响窗 |
 | `/srv/sam-trader/market-intel/data/agent_history.db` | `sam-agent-api` | Hermes（可调 `GET http://127.0.0.1:8088/api/agent/history` 或 `?mode=ro`） | 网页端 AI 开仓把关历史与 1.2s 断点存档 |
 | `/srv/sam-trader/freqtrade/user_data/tradesv3.dryrun.sqlite` | `sam-freqtrade` (`dry_run: true`) | `sam-smartmoney-export.timer`、Hermes (`?mode=ro`) | 严禁切换 `dry_run: false` |
-| `/run/user/1000/sam-smartmoney/*.json` | `sam-{smartmoney,okx-risk,hermes-workstreams}-export.timer` | `sam-smartmoney-api`、`sam-agent-api`、Hermes、MCP Bridge | 内存盘 tmpfs，原子 `os.replace`，零写 SD 卡 |
-| `/srv/sam-trader-data/` (`facts/`, `snapshots/`, `CURRENT.json`) | `sam-research-refresh.timer` (`02:17`) | `sam-research-api`、Hermes（只读） | Phase 4 不可变冷数据湖 |
+| `/run/user/1000/sam-smartmoney/*.json` | `sam-{smartmoney,okx-risk,hermes-workstreams}-export.timer` | `sam-smartmoney-api`、`sam-agent-api`、Hermes、MCP Bridge | 内存盘 tmpfs，原子 `os.replace`，零写 SD 卡（含 `calibration.json`、`event_study.json`） |
+| `/srv/sam-trader-data/` (`facts/`, `snapshots/`, `CURRENT.json`) | `sam-research-refresh.timer` (`08:30`) | `sam-research-api`、Hermes（只读） | Phase 4 不可变冷数据湖（Binance + Yahoo 美股 + `sam_event_study_local` 事件研究） |
 | `~/.hermes/state.db` + `cron/executions.db` | `hermes-gateway.service` | `export_hermes_workstreams.py` (`?mode=ro`)、MCP Bridge (`?mode=ro`) | 网页端与 MCP 严格过滤 `source != 'telegram'` |
 | `hermes-honcho-database-1` (Honcho Postgres) | `hermes-gateway` + MCP `honcho_sync_fact`（受控写入） | `hermes-gateway` 预取 + Antigravity MCP `honcho_search` | 严守 Peer 隐私隔离（见第二节） |
 

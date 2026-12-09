@@ -23,6 +23,7 @@ import {
 import { EChartBox } from "../components/EChartBox";
 import { MetricItem, PageIntro, Panel, ProgressBar, StatusChip } from "../components/Ui";
 import type {
+  CalibrationData,
   OpportunitiesData,
   PredictionItem,
   PredictionsData,
@@ -71,9 +72,10 @@ export function CalibrationPage() {
   const [copiedCli, setCopiedCli] = useState(false);
 
   const opp = useApi<SmartMoneyEnvelope<OpportunitiesData>>("/api/smart-money/opportunities", 60000);
+  const calApi = useApi<SmartMoneyEnvelope<CalibrationData>>("/api/smart-money/calibration", 60000);
   const pred = useApi<SmartMoneyEnvelope<PredictionsData>>("/api/smart-money/predictions", 30000);
 
-  const calib = opp.data?.data?.calibration;
+  const calib = calApi.data?.data ?? opp.data?.data?.calibration;
   const predData = pred.data?.data;
   const predSummary = predData?.summary;
   const allItems = predData?.items || [];
@@ -167,6 +169,62 @@ export function CalibrationPage() {
     };
   }, [calib]);
 
+  const cumCurveOption: EChartsOption = useMemo(() => {
+    const pts = calib?.cumulativeCurve || [];
+    return {
+      tooltip: { trigger: "axis" },
+      legend: { top: 0, textStyle: { color: "#8a9993", fontSize: 11 } },
+      grid: { left: 52, right: 50, top: 34, bottom: 28 },
+      xAxis: {
+        type: "category",
+        data: pts.map((p) => (p.time ? formatLocalTime(p.time).slice(5, 16) : "")),
+        axisLabel: { color: "#8a9993", fontSize: 10 },
+      },
+      yAxis: [
+        {
+          type: "value",
+          name: "累计净 EV %",
+          nameTextStyle: { color: "#8a9993", fontSize: 10 },
+          axisLabel: { color: "#8a9993", fontSize: 10, formatter: "{value}%" },
+          splitLine: { lineStyle: { color: "rgba(128,128,128,0.15)" } },
+        },
+        {
+          type: "value",
+          name: "累计样本",
+          nameTextStyle: { color: "#8a9993", fontSize: 10 },
+          axisLabel: { color: "#8a9993", fontSize: 10 },
+          splitLine: { show: false },
+        },
+      ],
+      series: [
+        {
+          name: "全样本累计净 EV",
+          type: "line",
+          smooth: true,
+          showSymbol: false,
+          data: pts.map((p) => p.cumAvgNetEvPct),
+          lineStyle: { color: "#4fe0a5", width: 2 },
+        },
+        {
+          name: "≥70分累计净 EV",
+          type: "line",
+          smooth: true,
+          showSymbol: false,
+          data: pts.map((p) => p.top70CumNetEvPct),
+          lineStyle: { color: "#e5b95f", width: 2, type: "dashed" },
+        },
+        {
+          name: "累计回看数",
+          type: "bar",
+          yAxisIndex: 1,
+          barMaxWidth: 10,
+          data: pts.map((p) => p.cumCount),
+          itemStyle: { color: "rgba(120,169,232,0.22)" },
+        },
+      ],
+    };
+  }, [calib]);
+
   const filteredConstraints = useMemo(() => {
     if (constraintCat === "all") return TWELVE_CONSTRAINTS;
     return TWELVE_CONSTRAINTS.filter((c) => c.category === constraintCat);
@@ -193,6 +251,7 @@ export function CalibrationPage() {
               onClick={() => {
                 pred.refresh();
                 opp.refresh();
+                calApi.refresh();
               }}
             >
               <RefreshCw size={12} /> 刷新台账
@@ -222,7 +281,7 @@ export function CalibrationPage() {
           className={`button ${activeTab === "scoring" ? "amber-active" : ""}`}
           onClick={() => switchTab("scoring")}
         >
-          <Sliders size={13} /> 六维评分校准基线 (calib.db)
+          <Sliders size={13} /> 六维评分校准实验室 (eval {calib?.scoreEvalCount ?? 0} / {calib?.scoreLogCount ?? 0})
         </button>
       </div>
 
@@ -754,54 +813,211 @@ export function CalibrationPage() {
         <>
           <section className="metrics-strip">
             <MetricItem
-              label="UNFILTERED BASELINE"
-              value={calib ? formatPct(calib.baseline.unfilteredNetEvPct, 3) : "—"}
-              note={calib ? `胜率 ${calib.baseline.unfilteredWinRatePct}% · 扣往返费 ${calib.baseline.roundTripFeePct}%` : "读取中…"}
-              tone="negative"
-            />
-            <MetricItem
-              label="OUT-OF-SAMPLE TOP 20%"
-              value={calib ? formatPct(calib.baseline.topQuintileNetEvPct, 3) : "—"}
-              note="样本外最高分位扣费期望"
-              tone="positive"
-            />
-            <MetricItem
-              label="OUT-OF-SAMPLE BOTTOM 20%"
-              value={calib ? formatPct(calib.baseline.bottomQuintileNetEvPct, 3) : "—"}
-              note="样本外最低分位扣费期望"
-              tone="negative"
-            />
-            <MetricItem
-              label="ONLINE SCORE LOG / EVAL"
-              value={calib ? `${calib.scoreLogCount} / ${calib.scoreEvalCount}` : "—"}
-              note="线上评分日志累计样本"
+              label="ONLINE SCORE EVAL / LOG"
+              value={calib ? `${calib.scoreEvalCount} / ${calib.scoreLogCount}` : "—"}
+              note={
+                calib
+                  ? `已成熟待回看 ${calib.maturedPendingCount ?? 0} 条 · 24h 三屏障 (TP 2.4% / SL 1.2%)`
+                  : "读取中…"
+              }
               tone={calib && calib.scoreEvalCount > 0 ? "positive" : "warning-text"}
+            />
+            <MetricItem
+              label="ONLINE OVERALL WIN RATE / NET EV"
+              value={
+                calib?.onlineSummary && calib.onlineSummary.winRatePct !== null
+                  ? `${calib.onlineSummary.winRatePct.toFixed(1)}% · ${formatPct(calib.onlineSummary.netEvPct ?? 0, 3)}`
+                  : "—"
+              }
+              note={
+                calib?.onlineSummary
+                  ? `毛期望 ${formatPct(calib.onlineSummary.avgRetPct ?? 0, 3)}（扣往返费 ${calib.baseline.roundTripFeePct}%）· ${calib.onlineSummary.winCount}W/${calib.onlineSummary.lossCount}L`
+                  : "等待线上回看样本"
+              }
+              tone={calib?.onlineSummary && (calib.onlineSummary.netEvPct ?? 0) >= 0 ? "positive" : "warning-text"}
+            />
+            <MetricItem
+              label="聪明钱共识 线上 IC（首次校准）"
+              value={(() => {
+                const smDim = calib?.dimensionOnlineIc?.find((d) => d.dimension === "聪明钱共识");
+                if (!smDim || smDim.onlineIc === null) return "—";
+                return `${smDim.onlineIc > 0 ? "+" : ""}${smDim.onlineIc.toFixed(4)}`;
+              })()}
+              note={(() => {
+                const smDim = calib?.dimensionOnlineIc?.find((d) => d.dimension === "聪明钱共识");
+                if (!smDim) return "读取中…";
+                return `非零样本 ${smDim.nonZeroCount} · 触发均值 ${smDim.avgRetWhenActivePct !== null ? formatPct(smDim.avgRetWhenActivePct, 3) : "—"}`;
+              })()}
+              tone={(() => {
+                const smDim = calib?.dimensionOnlineIc?.find((d) => d.dimension === "聪明钱共识");
+                return smDim && (smDim.onlineIc ?? 0) > 0 ? "positive" : "warning-text";
+              })()}
+            />
+            <MetricItem
+              label="BACKTEST TOP 20% / BOTTOM 20%"
+              value={
+                calib
+                  ? `${formatPct(calib.baseline.topQuintileNetEvPct, 3)} / ${formatPct(calib.baseline.bottomQuintileNetEvPct, 3)}`
+                  : "—"
+              }
+              note="180天样本外基线对比（BTC/ETH/SOL）"
             />
           </section>
 
+          {/* 6-Dimension Online vs Backtest Spearman IC */}
+          <Panel
+            className="section-gap"
+            kicker="SIX-DIMENSION ONLINE SPEARMAN IC · 全六维（含聪明钱共识 & 消息面）实时校准"
+            title="六维评分权重与线上实测 Spearman IC 对比（总分 100）"
+            description="结合 score_log.parts 与 score_eval.ret 实时计算各维度秩相关性；首次覆盖历史无法回测的「聪明钱共识」与「消息面」。"
+            edge="accent"
+            flush
+          >
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>维度</th>
+                    <th className="right">权重</th>
+                    <th style={{ width: 100 }}>占比</th>
+                    <th className="right">历史回测 IC</th>
+                    <th className="right">线上实测 IC</th>
+                    <th className="right">非零样本 / 均分</th>
+                    <th className="right">触发收益 / 零分收益</th>
+                    <th>线上诊断结论</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(calib?.dimensionOnlineIc || []).map((d) => (
+                    <tr key={d.dimension}>
+                      <td><strong>{d.dimension}</strong></td>
+                      <td className="right mono"><strong>{d.weight}</strong></td>
+                      <td>
+                        <ProgressBar
+                          value={d.weight * 3}
+                          tone={d.onlineIc === null ? "amber" : d.onlineIc < -0.02 ? "red" : ""}
+                        />
+                      </td>
+                      <td className={`right mono ${d.backtestIc === null ? "muted-text" : d.backtestIc >= 0 ? "positive" : "negative"}`}>
+                        {d.backtestIc === null ? "历史不可测" : `${d.backtestIc > 0 ? "+" : ""}${d.backtestIc.toFixed(3)}`}
+                      </td>
+                      <td className={`right mono ${d.onlineIc === null ? "muted-text" : d.onlineIc >= 0 ? "positive" : "negative"}`}>
+                        <strong>{d.onlineIc === null ? "—": `${d.onlineIc > 0 ? "+" : ""}${d.onlineIc.toFixed(4)}`}</strong>
+                      </td>
+                      <td className="right mono">
+                        {d.nonZeroCount} / {d.meanScore.toFixed(1)}
+                      </td>
+                      <td className="right mono">
+                        <span>{d.avgRetWhenActivePct !== null ? formatPct(d.avgRetWhenActivePct, 3) : "—"}</span>
+                        {" / "}
+                        <span className="muted-text">{d.avgRetWhenZeroPct !== null ? formatPct(d.avgRetWhenZeroPct, 3) : "—"}</span>
+                      </td>
+                      <td style={{ fontSize: 11.5, color: "var(--text-soft)" }}>{d.statusNote}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Panel>
+
+          {/* Online Buckets + Cumulative Curve */}
           <div className="grid-two section-gap">
-            <Panel kicker="SIX-DIMENSION WEIGHTS" title="六维评分权重与 IC 校准依据（总分 100）" edge="accent" flush>
+            <Panel
+              kicker="ONLINE SCORE BUCKETS · score_eval 分档实证"
+              title="线上分档胜率与期望收益（扣 0.09% 往返费）"
+              edge="info"
+              flush
+            >
               <div className="table-scroll">
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th>维度</th>
-                      <th className="right">权重</th>
-                      <th style={{ width: 120 }}>占比</th>
-                      <th className="right">历史 IC</th>
-                      <th>校准说明</th>
+                      <th>分数分档</th>
+                      <th className="right">样本 n</th>
+                      <th className="right">胜 / 负 / 期满</th>
+                      <th className="right">胜率</th>
+                      <th className="right">毛期望</th>
+                      <th className="right">扣费净 EV</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {Object.entries(calib?.weights || {}).map(([dim, meta]) => (
-                      <tr key={dim}>
-                        <td><strong>{dim}</strong></td>
-                        <td className="right mono"><strong>{meta.weight}</strong></td>
-                        <td><ProgressBar value={meta.weight * 3} tone={meta.ic === null ? "amber" : meta.ic < 0 ? "red" : ""} /></td>
-                        <td className={`right mono ${meta.ic === null ? "muted-text" : meta.ic >= 0 ? "positive" : "negative"}`}>
-                          {meta.ic === null ? "未校准" : `${meta.ic > 0 ? "+" : ""}${meta.ic.toFixed(3)}`}
+                    {(calib?.onlineBuckets || []).map((b) => (
+                      <tr key={b.key}>
+                        <td><strong>{b.label}</strong></td>
+                        <td className="right mono"><strong>{b.count}</strong></td>
+                        <td className="right mono">{b.winCount} / {b.lossCount} / {b.openCount}</td>
+                        <td className="right mono">{b.winRatePct !== null ? `${b.winRatePct.toFixed(1)}%` : "—"}</td>
+                        <td className={`right mono ${(b.avgRetPct ?? 0) >= 0 ? "positive" : "negative"}`}>
+                          {b.avgRetPct !== null ? formatPct(b.avgRetPct, 3) : "—"}
                         </td>
-                        <td style={{ fontSize: 11.5, color: "var(--text-soft)" }}>{meta.note}</td>
+                        <td className={`right mono ${(b.netEvPct ?? 0) >= 0 ? "positive" : "negative"}`}>
+                          <strong>{b.netEvPct !== null ? formatPct(b.netEvPct, 3) : "—"}</strong>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div style={{ padding: "12px 14px", borderTop: "1px solid var(--line)" }}>
+                <div className="kv-row">
+                  <span>强制闸门规则</span>
+                  <strong className="mono">R:R &lt; {calib?.baseline.rrGateMin ?? 1.2} → 压至 ≤{calib?.baseline.rrGateCapScore ?? 55} 分</strong>
+                </div>
+                {(calib?.byDirection || []).length > 0 ? (
+                  <div className="kv-row" style={{ marginTop: 6 }}>
+                    <span>多空分拆（线上实测）</span>
+                    <strong className="mono">
+                      {(calib?.byDirection || [])
+                        .map((d) => `${d.direction.toUpperCase()} n=${d.count} (${d.winRatePct?.toFixed(1)}% · ${formatPct(d.netEvPct ?? 0, 3)})`)
+                        .join(" ｜ ")}
+                    </strong>
+                  </div>
+                ) : null}
+              </div>
+            </Panel>
+
+            <Panel
+              kicker="CUMULATIVE ONLINE EV CURVE"
+              title="线上累计净 EV 走势（全样本 vs ≥70分高分信号）"
+              description="按 6H 滚动汇总，观察样本积累后高分分档是否跑赢全样本基线。"
+              edge="accent"
+            >
+              <EChartBox option={cumCurveOption} height={270} />
+            </Panel>
+          </div>
+
+          {/* Per-Coin Unlocked Breakdown + Score Log Histogram */}
+          <div className="grid-two section-gap">
+            <Panel
+              kicker="BY-COIN ONLINE BREAKDOWN · BTC / ETH / SOL 全解锁"
+              title="分币种线上回看表现（score_eval）"
+              flush
+            >
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>币种</th>
+                      <th className="right">回看样本</th>
+                      <th className="right">胜 / 负</th>
+                      <th className="right">胜率</th>
+                      <th className="right">毛期望</th>
+                      <th className="right">扣费净 EV</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(calib?.byCoin || []).map((c) => (
+                      <tr key={c.coin}>
+                        <td><strong>{c.coin}</strong></td>
+                        <td className="right mono"><strong>{c.count}</strong></td>
+                        <td className="right mono">{c.winCount} / {c.lossCount}</td>
+                        <td className="right mono">{c.winRatePct !== null ? `${c.winRatePct.toFixed(1)}%` : "—"}</td>
+                        <td className={`right mono ${(c.avgRetPct ?? 0) >= 0 ? "positive" : "negative"}`}>
+                          {c.avgRetPct !== null ? formatPct(c.avgRetPct, 3) : "—"}
+                        </td>
+                        <td className={`right mono ${(c.netEvPct ?? 0) >= 0 ? "positive" : "negative"}`}>
+                          <strong>{c.netEvPct !== null ? formatPct(c.netEvPct, 3) : "—"}</strong>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -811,10 +1027,6 @@ export function CalibrationPage() {
 
             <Panel kicker="SCORE DISTRIBUTION" title="线上评分样本分布（calib.db.score_log）" edge="info">
               <EChartBox option={histOption} height={240} />
-              <div className="kv-row" style={{ marginTop: 12 }}>
-                <span>强制闸门规则</span>
-                <strong className="mono">R:R &lt; {calib?.baseline.rrGateMin ?? 1.2} → 压至 ≤{calib?.baseline.rrGateCapScore ?? 55} 分</strong>
-              </div>
             </Panel>
           </div>
         </>

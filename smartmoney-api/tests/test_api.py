@@ -116,3 +116,52 @@ def test_stale_missing_and_method_not_allowed(tmp_path: Path):
     for method in ("post", "put", "delete", "patch"):
         res = getattr(client, method)("/api/smart-money/health")
         assert res.status_code == 405
+
+
+def test_calibration_and_event_study_endpoints(tmp_path: Path):
+    write_fixture(tmp_path, "health.json", {"overall": "healthy", "checks": []})
+    write_fixture(tmp_path, "overview.json", {"timeline": []})
+    write_fixture(
+        tmp_path,
+        "calibration.json",
+        {
+            "available": True,
+            "scoreLogCount": 2962,
+            "scoreEvalCount": 2576,
+            "onlineBuckets": [{"key": "lt60", "count": 2211, "winRatePct": 36.7}],
+            "dimensionOnlineIc": [{"dimension": "聪明钱共识", "onlineIc": 0.042}],
+        },
+    )
+    write_fixture(
+        tmp_path,
+        "event_study.json",
+        {
+            "available": True,
+            "asOf": "2026-12-09T17:00:00Z",
+            "summary": {"eventsScanned": 500, "outcomesComputed": 450, "calibratedCategories": 12, "totalCategories": 14},
+            "categories": [
+                {"category": "CRYPTO_OPEX", "swimlane": "macro", "sampleCount": 34},
+                {"category": "EARNINGS", "swimlane": "us_equity", "sampleCount": 44},
+            ],
+            "recentOutcomes": [
+                {"eventId": "e1", "category": "CRYPTO_OPEX", "swimlane": "macro", "symbol": "BTC", "ret24hPct": 1.2},
+                {"eventId": "e2", "category": "EARNINGS", "swimlane": "us_equity", "symbol": "NVDA", "ret24hPct": -2.4},
+            ],
+        },
+    )
+
+    client = TestClient(create_app(runtime_dir=tmp_path, max_stale_seconds=300), base_url="http://localhost")
+    cal = client.get("/api/smart-money/calibration")
+    assert cal.status_code == 200
+    assert cal.json()["data"]["scoreEvalCount"] == 2576
+    assert cal.json()["safety"]["orderEndpointsExposed"] is False
+
+    es = client.get("/api/smart-money/event-study", params={"category": "CRYPTO_OPEX", "symbol": "BTC"})
+    assert es.status_code == 200
+    body = es.json()["data"]
+    assert len(body["categories"]) == 1
+    assert len(body["recentOutcomes"]) == 1
+    assert body["recentOutcomes"][0]["symbol"] == "BTC"
+
+    assert client.post("/api/smart-money/event-study").status_code == 405
+    assert client.post("/api/smart-money/calibration").status_code == 405

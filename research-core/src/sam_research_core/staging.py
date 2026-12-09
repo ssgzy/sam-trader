@@ -347,6 +347,8 @@ class StagingConsumer:
             self._validate_binance_receipt(receipt, digest)
         elif source == "yahoo_finance_public":
             self._validate_yahoo_equity_receipt(receipt, digest)
+        elif source == "sam_event_study_local":
+            self._validate_event_study_receipt(receipt, digest)
         else:
             raise ManifestError("unexpected v1 source")
 
@@ -570,6 +572,92 @@ class StagingConsumer:
             "trading_capability": "none",
         }:
             raise ManifestError("yahoo receipt provenance violates the public read-only contract")
+
+    def _validate_event_study_receipt(self, receipt: dict[str, Any], digest: str) -> None:
+        if receipt["batch_id"] != f"event-study-local-{digest}":
+            raise ManifestError("batch_id must bind to the staging digest")
+        if receipt["provider"] != "Sam Trader Event Study":
+            raise ManifestError("unexpected event study provider")
+        if receipt["origin"] != "local://sam-trader/market-intel/event-study":
+            raise ManifestError("unexpected event study origin")
+
+        contract = _expect_exact_keys(
+            receipt["normalization_contract"], _CONTRACT_KEYS, "normalization_contract"
+        )
+        if contract != {"name": "sam-research-core", "schema_version": SCHEMA_VERSION}:
+            raise ManifestError("unsupported normalization contract")
+        collected_at = parse_timestamp(receipt["collected_at"], "collected_at")
+        if not isinstance(receipt["collected_at"], str) or not receipt["collected_at"].endswith("Z"):
+            raise ManifestError("collected_at must be a UTC ISO-8601 timestamp ending in Z")
+        if collected_at > utc_now() + timedelta(seconds=self.staging_policy.max_future_seconds):
+            raise ManifestError("collected_at is materially in the future")
+
+        coverage = _expect_exact_keys(receipt["coverage"], _COVERAGE_KEYS, "coverage")
+        symbols = coverage["symbols"]
+        normalized = coverage["normalized_symbols"]
+        symbol_re = re.compile(r"^[A-Z][A-Z0-9./-]{0,19}\Z")
+        if (
+            not isinstance(symbols, list)
+            or not (1 <= len(symbols) <= 80)
+            or any(not isinstance(s, str) or not symbol_re.fullmatch(s) for s in symbols)
+            or len(symbols) != len(set(symbols))
+        ):
+            raise ManifestError("event study coverage.symbols must contain 1..80 unique valid symbols")
+        if not isinstance(normalized, dict) or normalized != {s: s for s in symbols}:
+            raise ManifestError("event study normalized_symbols must map each symbol to itself")
+        if coverage["kline_interval"] != "1h+1d" or coverage["ticker_window"] != "event-study":
+            raise ManifestError("unexpected event study market windows")
+        _positive_int(coverage["lookback_days"], "lookback_days", maximum=365)
+
+        records = _expect_exact_keys(receipt["records"], _RECORD_KEYS, "records")
+        total = _positive_int(records["total"], "records.total", self.staging_policy.max_records)
+        by_dataset = records["by_dataset"]
+        allowed_es_datasets = frozenset({"instruments", "news_events", "historical_outcomes", "source_state"})
+        if not isinstance(by_dataset, dict) or not by_dataset or not set(by_dataset).issubset(allowed_es_datasets):
+            raise ManifestError("event study records.by_dataset contains a non-allowlisted dataset")
+        if "source_state" not in by_dataset:
+            raise ManifestError("event study batch must include source_state")
+        counts = {
+            dataset: _positive_int(count, f"records.by_dataset.{dataset}")
+            for dataset, count in by_dataset.items()
+        }
+        if sum(counts.values()) != total:
+            raise ManifestError("records.by_dataset does not sum to records.total")
+
+        staging = _expect_exact_keys(receipt["staging"], _STAGING_KEYS, "staging")
+        expected_batch = f"batch-{digest}.ndjson"
+        if staging["file"] != expected_batch or staging["sha256"] != digest:
+            raise ManifestError("staging fields must bind to the receipt digest")
+        _positive_int(staging["bytes"], "staging.bytes", self.staging_policy.max_batch_bytes)
+
+        responses = receipt["responses"]
+        if not isinstance(responses, list) or not (1 <= len(responses) <= 20):
+            raise ManifestError("event study responses must contain 1..20 local audit evidence items")
+        for index, response in enumerate(responses):
+            item = _expect_exact_keys(response, _RESPONSE_KEYS, f"responses[{index}]")
+            _nonblank(item["symbol"], f"responses[{index}].symbol")
+            endpoint = _nonblank(item["endpoint"], f"responses[{index}].endpoint")
+            request_path = _nonblank(item["request_path"], f"responses[{index}].request_path")
+            parsed_path = urlsplit(request_path)
+            if (
+                endpoint != "/local/event_study"
+                or parsed_path.scheme
+                or parsed_path.netloc
+                or parsed_path.fragment
+                or parsed_path.path != "/local/event_study"
+            ):
+                raise ManifestError("event study response endpoint/path violates allowlist")
+            if not isinstance(item["sha256"], str) or not re.fullmatch(_DIGEST, item["sha256"]):
+                raise ManifestError("response sha256 must be lowercase 64-hex")
+            _positive_int(item["bytes"], f"responses[{index}].bytes")
+
+        provenance = _expect_exact_keys(receipt["provenance"], _PROVENANCE_KEYS, "provenance")
+        if provenance != {
+            "authority": "local_quantitative_event_study",
+            "authentication": "none",
+            "trading_capability": "none",
+        }:
+            raise ManifestError("event study receipt provenance violates local read-only contract")
 
     def _parse_batch(
         self, raw_batch: bytes, receipt: dict[str, Any]

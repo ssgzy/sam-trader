@@ -610,13 +610,14 @@ class SnapshotMaterializer:
             for item in fact_files:
                 files_by_dataset[item.dataset].append(self.layout.root / item.path)
             for dataset, paths in files_by_dataset.items():
-                for path in paths:
-                    columns = ", ".join(f'"{name}"' for name in SCHEMAS[dataset].column_names)
-                    connection.execute(
-                        f'INSERT INTO "{dataset}" ({columns}) '
-                        f"SELECT {columns} FROM read_parquet(?, hive_partitioning = false)",
-                        [str(path)],
-                    )
+                if not paths:
+                    continue
+                columns = ", ".join(f'"{name}"' for name in SCHEMAS[dataset].column_names)
+                path_list = ", ".join(_sql_path(path) for path in paths)
+                connection.execute(
+                    f'INSERT INTO "{dataset}" ({columns}) '
+                    f"SELECT {columns} FROM read_parquet([{path_list}], hive_partitioning = false)"
+                )
 
             quality_rows = self._run_quality_checks(connection, created_at)
             failures = [row for row in quality_rows if row[3] > 0]

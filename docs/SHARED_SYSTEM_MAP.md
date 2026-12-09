@@ -27,14 +27,16 @@
 
 ## 二、4 层定时任务与后台守护总览（共 36+ 条）
 
-1. **Sam Trader User Timers（7 个，`systemctl --user list-timers`）**
+1. **Sam Trader User Timers（9 个，`systemctl --user list-timers`）**
    - `sam-dashboard-docker-status.timer` (15s)：写入 `dashboard-api/runtime/docker-status.json`
    - `sam-okx-risk-export.timer` (30s)：宿主机只读读取 `~/.hermes/okx.env`，导出 `/run/user/1000/sam-smartmoney/myrisk.json`
    - `sam-hermes-workstreams.timer` (30s)：聚合 4 层工作线与实时租约，导出 `/run/user/1000/sam-smartmoney/hermes_workstreams.json`（严格剔除 TG）
-   - `sam-smartmoney-export.timer` (60s)：只读投影 6 个 SQLite 到 `/run/user/1000/sam-smartmoney/*.json`
-   - `sam-equities-intraday.timer` (15m)：采集 26 美股 + BTC/ETH 1H 曲线入 `market-intel/data/equities.db`
-   - `sam-equities-daily.timer` (02:05)：拉取 6mo 日线、Nasdaq 财报与宏观/Deribit 日程
-   - `sam-research-refresh.timer` (02:17)：Phase 4 不可变 DuckDB/Parquet 冷库刷新与原子切换 `CURRENT.json`
+   - `sam-smartmoney-export.timer` (60s)：只读投影全部 SQLite（含 `intel_hot.sqlite` 与 `event_study.sqlite`）到 `/run/user/1000/sam-smartmoney/*.json`（含 `calibration.json`、`event_study.json`）
+   - `sam-equities-intraday.timer` (15m)：采集 26 美股 + 8 核心加密 1H 曲线入 `market-intel/data/equities.db`
+   - `sam-intel-ingestor.timer` (15m)：采集零密钥公共新闻源（Yahoo 标的快讯 + Fed/SEC/Crypto 官方 RSS）及热插拔商业源入 `market-intel/data/intel_hot.sqlite`
+   - `sam-event-study.timer` (30m，`*:20,50`)：计算全源事件 `T+1h/4h/24h/7d` 收益与 MFE/MAE 入 `market-intel/data/event_study.sqlite`，并于每日 `08:20` 生成 Phase 4 冷批次 (`sam_event_study_local`)
+   - `sam-equities-daily.timer` (08:15 CST，美股收盘后)：拉取 6mo 日线、Nasdaq 财报与宏观/Deribit 日程，并生成 `yahoo_finance_public` 冷批次
+   - `sam-research-refresh.timer` (08:30 CST)：Phase 4 不可变 DuckDB/Parquet 冷库刷新与原子切换 `CURRENT.json`（含周末感知鲜度闸门）
 2. **Hermes Cron（11 条，见 `~/.hermes/cron/jobs.json`）**
    - 启用 8 条：`每日系统健康检查`、`每周系统维护建议`、`daily-arxiv-radar`、`daily-github-radar`、`daily-finance-radar`、`phd-paper-radar`、`熬鹰直推健康检查`、`tg-watch-daily-digest`
    - 暂停 3 条：`ccf-arxiv-daily-radar`、`熬鹰盯盘-日报`、`熬鹰盯盘-实时`
@@ -58,6 +60,7 @@
 
 ## 四、凭据文件存放位置规范（绝不写入明文，绝不提交 Git）
 
+- `/srv/sam-trader/secrets/news-provider.env`（`0600`，可选）：商业实时新闻热插拔密钥（`BENZINGA_API_KEY` / `POLYGON_API_KEY` / `NEWSAPI_API_KEY`，宿主机独占，零容器挂载）
 - `/srv/sam-trader/secrets/agent/deepseek.env`（`0600`）：DeepSeek V4 API Key（热读取）
 - `/srv/sam-trader/secrets/agent/hermes.env`（`0600`）：仅含 `HERMES_API_SERVER_KEY`，供 `sam-agent-api` 访问本机 UDS
 - `~/.hermes/.env`（`0600`）：Hermes 网关各平台与 `API_SERVER_KEY` 凭据（宿主机独占，不挂进任何容器）

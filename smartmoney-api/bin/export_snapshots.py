@@ -130,6 +130,436 @@ def short_addr(addr: str) -> str:
     return f"{text[:6]}…{text[-4:]}"
 
 
+def spearman_corr(xs: list[float], ys: list[float]) -> float | None:
+    n = len(xs)
+    if n < 3 or len(ys) != n or len(set(xs)) < 2 or len(set(ys)) < 2:
+        return None
+
+    def rank(arr: list[float]) -> list[float]:
+        order = sorted(range(n), key=lambda i: arr[i])
+        rk = [0.0] * n
+        i = 0
+        while i < n:
+            j = i
+            while j + 1 < n and arr[order[j + 1]] == arr[order[i]]:
+                j += 1
+            avg = (i + j) / 2.0 + 1.0
+            for k in range(i, j + 1):
+                rk[order[k]] = avg
+            i = j + 1
+        return rk
+
+    rx = rank(xs)
+    ry = rank(ys)
+    mx = sum(rx) / n
+    my = sum(ry) / n
+    num = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    den_x = sum((a - mx) ** 2 for a in rx)
+    den_y = sum((b - my) ** 2 for b in ry)
+    den = math.sqrt(den_x * den_y)
+    if den <= 0:
+        return None
+    return round(max(-1.0, min(1.0, num / den)), 4)
+
+
+def export_calibration_analytics(sm_root: Path) -> dict[str, Any]:
+    """Compute unlocked online score_eval bucket stats, 6-dim Spearman IC, and cumulative curve."""
+    fee = float(CALIBRATION_BASELINE["roundTripFeePct"])
+    con = open_ro_db(sm_root / "calib.db")
+    dim_order = list(SCORE_WEIGHTS.keys())
+    empty_weights = {
+        k: {**v, "onlineIc": None, "onlineSampleCount": 0, "onlineNonZeroCount": 0}
+        for k, v in SCORE_WEIGHTS.items()
+    }
+    if con is None:
+        return {
+            "available": False,
+            "weights": empty_weights,
+            "baseline": CALIBRATION_BASELINE,
+            "scoreLogCount": 0,
+            "scoreEvalCount": 0,
+            "maturedPendingCount": 0,
+            "histogram": {"lt60": 0, "60_69": 0, "70_84": 0, "gte85": 0},
+            "onlineSummary": None,
+            "onlineBuckets": [],
+            "byDirection": [],
+            "byCoin": [],
+            "dimensionOnlineIc": [],
+            "cumulativeCurve": [],
+        }
+
+    now_i = int(now_ts())
+    histogram = {"lt60": 0, "60_69": 0, "70_84": 0, "gte85": 0}
+    try:
+        score_log_count = int(con.execute("SELECT COUNT(*) FROM score_log").fetchone()[0])
+        score_eval_count = int(con.execute("SELECT COUNT(*) FROM score_eval").fetchone()[0])
+        matured_pending = int(
+            con.execute(
+                "SELECT COUNT(*) FROM score_log WHERE ts <= ? "
+                "AND NOT EXISTS (SELECT 1 FROM score_eval e WHERE e.ts=score_log.ts "
+                "AND e.coin=score_log.coin AND e.dir=score_log.dir)",
+                (now_i - 86400,),
+            ).fetchone()[0]
+        )
+        for row in con.execute("SELECT total FROM score_log"):
+            val = safe_float(row["total"])
+            if val >= 85:
+                histogram["gte85"] += 1
+            elif val >= 70:
+                histogram["70_84"] += 1
+            elif val >= 60:
+                histogram["60_69"] += 1
+            else:
+                histogram["lt60"] += 1
+
+        joined_rows = con.execute(
+            """
+            SELECT e.ts, e.coin, e.dir, e.total, e.ret, e.label, l.parts
+            FROM score_eval e
+            LEFT JOIN score_log l ON l.ts = e.ts AND l.coin = e.coin AND l.dir = e.dir
+            ORDER BY e.ts ASC
+            """
+        ).fetchall()
+    finally:
+        con.close()
+
+    eval_items: list[dict[str, Any]] = []
+    for r in joined_rows:
+        ts = normalize_ts(r["ts"])
+        ret = safe_float(r["ret"])
+        total = safe_float(r["total"])
+        parts: dict[str, float] = {}
+        if r["parts"]:
+            try:
+                raw_p = json.loads(r["parts"])
+                if isinstance(raw_p, dict):
+                    parts = {str(k): safe_float(v) for k, v in raw_p.items()}
+            except ValueError:
+                parts = {}
+        eval_items.append(
+            {
+                "ts": ts,
+                "coin": str(r["coin"]).upper(),
+                "dir": str(r["dir"]).lower(),
+                "total": total,
+                "ret": ret,
+                "label": str(r["label"] or "open"),
+                "parts": parts,
+            }
+        )
+
+    def summarize_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        n = len(rows)
+        if n == 0:
+            return {
+                "count": 0,
+                "winCount": 0,
+                "lossCount": 0,
+                "openCount": 0,
+                "winRatePct": None,
+                "avgRetPct": None,
+                "netEvPct": None,
+                "medianRetPct": None,
+            }
+        rets = [x["ret"] for x in rows]
+        wins = sum(1 for x in rows if x["ret"] > 0)
+        win_lbl = sum(1 for x in rows if x["label"] == "win")
+        loss_lbl = sum(1 for x in rows if x["label"] == "loss")
+        open_lbl = n - win_lbl - loss_lbl
+        avg_r = sum(rets) / n
+        sorted_r = sorted(rets)
+        med = sorted_r[n // 2] if n % 2 == 1 else (sorted_r[n // 2 - 1] + sorted_r[n // 2]) / 2.0
+        return {
+            "count": n,
+            "winCount": win_lbl,
+            "lossCount": loss_lbl,
+            "openCount": open_lbl,
+            "winRatePct": round(wins / n * 100.0, 1),
+            "avgRetPct": round(avg_r, 3),
+            "netEvPct": round(avg_r - fee, 3),
+            "medianRetPct": round(med, 3),
+        }
+
+    overall = summarize_group(eval_items)
+    online_summary = (
+        {
+            **overall,
+            "totalEvaluated": len(eval_items),
+            "earliestEvalAt": iso_from_ts(eval_items[0]["ts"]) if eval_items else None,
+            "latestEvalAt": iso_from_ts(eval_items[-1]["ts"]) if eval_items else None,
+        }
+        if eval_items
+        else None
+    )
+
+    bucket_specs = (
+        ("lt60", "<60 不建议", 0, 60),
+        ("60_69", "60-69 观察", 60, 70),
+        ("70_84", "70-84 等触发", 70, 85),
+        ("gte85", "≥85 重点研究", 85, 101),
+    )
+    online_buckets = []
+    for bkey, blabel, lo, hi in bucket_specs:
+        seg = [x for x in eval_items if lo <= x["total"] < hi]
+        online_buckets.append({"key": bkey, "label": blabel, "minScore": lo, "maxScore": hi - 1, **summarize_group(seg)})
+
+    by_direction = []
+    for d in ("long", "short"):
+        seg = [x for x in eval_items if x["dir"] == d]
+        if seg:
+            by_direction.append({"direction": d, **summarize_group(seg)})
+
+    by_coin_map: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for x in eval_items:
+        by_coin_map[x["coin"]].append(x)
+    by_coin = sorted(
+        ({"coin": coin, **summarize_group(rows)} for coin, rows in by_coin_map.items()),
+        key=lambda item: item["count"],
+        reverse=True,
+    )[:16]
+
+    # Per-dimension online Spearman IC across all 6 dimensions
+    with_parts = [x for x in eval_items if x["parts"]]
+    dim_online_ic: list[dict[str, Any]] = []
+    enriched_weights: dict[str, Any] = {}
+    for dim in dim_order:
+        meta = SCORE_WEIGHTS[dim]
+        xs = [safe_float(x["parts"].get(dim), 0.0) for x in with_parts]
+        ys = [x["ret"] for x in with_parts]
+        nz_rows = [x["ret"] for x, v in zip(with_parts, xs) if v > 0]
+        z_rows = [x["ret"] for x, v in zip(with_parts, xs) if v <= 0]
+        ic_val = spearman_corr(xs, ys)
+        if len(with_parts) < 10:
+            st_note = "线上有效样本不足 10 条"
+        elif len(nz_rows) == 0:
+            st_note = "线上样本该维全为 0（待 Phase 3 消息面入分）"
+        elif ic_val is None:
+            st_note = "得分方差不足，无法计算秩相关"
+        elif ic_val >= 0.03:
+            st_note = "线上正相关有效"
+        elif ic_val <= -0.03:
+            st_note = "线上显著负相关（建议降权/反向审视）"
+        else:
+            st_note = "线上接近中性（继续攒样本）"
+
+        dim_online_ic.append(
+            {
+                "dimension": dim,
+                "weight": meta["weight"],
+                "backtestIc": meta["ic"],
+                "onlineIc": ic_val,
+                "sampleCount": len(with_parts),
+                "nonZeroCount": len(nz_rows),
+                "meanScore": round(sum(xs) / len(xs), 2) if xs else 0.0,
+                "avgRetWhenActivePct": round(sum(nz_rows) / len(nz_rows), 3) if nz_rows else None,
+                "avgRetWhenZeroPct": round(sum(z_rows) / len(z_rows), 3) if z_rows else None,
+                "statusNote": st_note,
+            }
+        )
+        enriched_weights[dim] = {
+            **meta,
+            "onlineIc": ic_val,
+            "onlineSampleCount": len(with_parts),
+            "onlineNonZeroCount": len(nz_rows),
+        }
+
+    # Chronological 6-hour cumulative curve (up to 64 points)
+    curve: list[dict[str, Any]] = []
+    if eval_items:
+        buckets_6h: dict[int, list[dict[str, Any]]] = collections.defaultdict(list)
+        for x in eval_items:
+            if x["ts"]:
+                buckets_6h[int(x["ts"] // (6 * 3600)) * (6 * 3600)].append(x)
+        cum_n = 0
+        cum_wins = 0
+        cum_ret_sum = 0.0
+        top70_n = 0
+        top70_ret_sum = 0.0
+        for bts in sorted(buckets_6h.keys()):
+            seg = buckets_6h[bts]
+            seg_n = len(seg)
+            seg_sum = sum(x["ret"] for x in seg)
+            cum_n += seg_n
+            cum_wins += sum(1 for x in seg if x["ret"] > 0)
+            cum_ret_sum += seg_sum
+            seg_top = [x for x in seg if x["total"] >= 70]
+            top70_n += len(seg_top)
+            top70_ret_sum += sum(x["ret"] for x in seg_top)
+            curve.append(
+                {
+                    "ts": bts,
+                    "time": iso_from_ts(float(bts)),
+                    "count": seg_n,
+                    "cumCount": cum_n,
+                    "periodAvgRetPct": round(seg_sum / seg_n, 3),
+                    "cumAvgNetEvPct": round((cum_ret_sum / cum_n) - fee, 3),
+                    "cumWinRatePct": round(cum_wins / cum_n * 100.0, 1),
+                    "top70CumNetEvPct": round((top70_ret_sum / top70_n) - fee, 3) if top70_n > 0 else None,
+                }
+            )
+        curve = curve[-64:]
+
+    return {
+        "available": score_log_count > 0 or score_eval_count > 0,
+        "weights": enriched_weights,
+        "baseline": CALIBRATION_BASELINE,
+        "scoreLogCount": score_log_count,
+        "scoreEvalCount": score_eval_count,
+        "maturedPendingCount": matured_pending,
+        "histogram": histogram,
+        "onlineSummary": online_summary,
+        "onlineBuckets": online_buckets,
+        "byDirection": by_direction,
+        "byCoin": by_coin,
+        "dimensionOnlineIc": dim_online_ic,
+        "cumulativeCurve": curve,
+    }
+
+
+def export_event_study(es_db_path: Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Read precomputed Phase 3B event_study.sqlite (read-only, zero network)."""
+    con = open_ro_db(es_db_path)
+    if con is None:
+        return (
+            {
+                "available": False,
+                "asOf": None,
+                "summary": {
+                    "eventsScanned": 0,
+                    "outcomesComputed": 0,
+                    "calibratedCategories": 0,
+                    "totalCategories": 0,
+                    "phase4LastEmitDate": None,
+                    "phase4LastBatch": None,
+                },
+                "categories": [],
+                "recentOutcomes": [],
+            },
+            {},
+            {},
+        )
+
+    categories_out: list[dict[str, Any]] = []
+    cat_by_key: dict[str, dict[str, Any]] = {}
+    recent_outcomes: list[dict[str, Any]] = []
+    outcome_by_id: dict[str, dict[str, Any]] = {}
+
+    try:
+        meta = {str(r["k"]): str(r["v"]) for r in con.execute("SELECT k, v FROM meta")}
+        cat_rows = con.execute("SELECT * FROM category_stats ORDER BY sample_count DESC, category ASC").fetchall()
+        for r in cat_rows:
+            cat_key = str(r["category"])
+            item = {
+                "category": cat_key,
+                "label": str(r["label"]),
+                "swimlane": str(r["swimlane"]),
+                "sampleCount": int(r["sample_count"]),
+                "horizons": {
+                    "1h": {
+                        "n": int(r["n_1h"]),
+                        "avgRetPct": r["ret_1h_avg"],
+                        "medRetPct": r["ret_1h_med"],
+                        "winRatePct": r["win_rate_1h"],
+                    },
+                    "4h": {
+                        "n": int(r["n_4h"]),
+                        "avgRetPct": r["ret_4h_avg"],
+                        "medRetPct": r["ret_4h_med"],
+                        "winRatePct": r["win_rate_4h"],
+                    },
+                    "24h": {
+                        "n": int(r["n_24h"]),
+                        "avgRetPct": r["ret_24h_avg"],
+                        "medRetPct": r["ret_24h_med"],
+                        "winRatePct": r["win_rate_24h"],
+                    },
+                    "7d": {
+                        "n": int(r["n_7d"]),
+                        "avgRetPct": r["ret_7d_avg"],
+                        "medRetPct": r["ret_7d_med"],
+                        "winRatePct": r["win_rate_7d"],
+                    },
+                },
+                "mfe24hAvgPct": r["mfe_24h_avg"],
+                "mae24hAvgPct": r["mae_24h_avg"],
+                "mfe7dAvgPct": r["mfe_7d_avg"],
+                "mae7dAvgPct": r["mae_7d_avg"],
+                "volAmpRatio": r["vol_amp_ratio"],
+                "medianPeakHours": r["median_peak_hours"],
+                "calibratedLeadMinutes": int(r["calibrated_lead_minutes"]),
+                "calibratedDecayMinutes": int(r["calibrated_decay_minutes"]),
+                "isCalibrated": bool(r["is_calibrated"]),
+            }
+            categories_out.append(item)
+            cat_by_key[cat_key] = item
+
+        label_map = {k: v["label"] for k, v in cat_by_key.items()}
+        out_rows = con.execute("SELECT * FROM event_outcomes ORDER BY event_ts DESC").fetchall()
+        per_cat_count: dict[str, int] = collections.defaultdict(int)
+        recent_seen: set[str] = set()
+        for idx_row, r in enumerate(out_rows):
+            ev_id = str(r["event_id"])
+            cat_key = str(r["category"])
+            rec = {
+                "eventId": ev_id,
+                "category": cat_key,
+                "categoryLabel": label_map.get(cat_key, cat_key),
+                "swimlane": str(r["swimlane"]),
+                "source": str(r["source"]),
+                "title": str(r["title"]),
+                "symbol": str(r["symbol"]),
+                "market": str(r["market"]),
+                "eventAt": str(r["event_at"]),
+                "eventTs": int(r["event_ts"]),
+                "direction": int(r["direction"]),
+                "severity": str(r["severity"]),
+                "anchorPrice": round(safe_float(r["anchor_price"]), 6),
+                "resolution": str(r["resolution"]),
+                "ret1hPct": r["ret_1h"],
+                "ret4hPct": r["ret_4h"],
+                "ret24hPct": r["ret_24h"],
+                "ret7dPct": r["ret_7d"],
+                "mfe24hPct": r["mfe_24h"],
+                "mae24hPct": r["mae_24h"],
+                "mfe7dPct": r["mfe_7d"],
+                "mae7dPct": r["mae_7d"],
+                "volAmpRatio": r["vol_amp_ratio"],
+                "peakHours": r["peak_hours"],
+            }
+            # Include global latest 120 PLUS at least 20 per category so every matrix drill-down has data
+            if (idx_row < 120 or per_cat_count[cat_key] < 20) and ev_id not in recent_seen and len(recent_outcomes) < 300:
+                recent_outcomes.append(rec)
+                recent_seen.add(ev_id)
+                per_cat_count[cat_key] += 1
+            outcome_by_id[ev_id] = rec
+            # Also index by base id (strip trailing :SYM only when suffix is an alphabetic ticker, not a unix ts)
+            if ":" in ev_id:
+                base_id, suffix = ev_id.rsplit(":", 1)
+                if suffix and not suffix.isdigit():
+                    outcome_by_id.setdefault(base_id, rec)
+    finally:
+        con.close()
+
+    return (
+        {
+            "available": bool(recent_outcomes or any(c["sampleCount"] > 0 for c in categories_out)),
+            "asOf": meta.get("as_of_iso"),
+            "summary": {
+                "eventsScanned": int(meta.get("events_scanned") or 0),
+                "outcomesComputed": int(meta.get("outcomes_computed") or 0),
+                "calibratedCategories": int(meta.get("calibrated_categories") or 0),
+                "totalCategories": sum(1 for c in categories_out if c["sampleCount"] > 0),
+                "phase4LastEmitDate": meta.get("phase4_last_emit_date"),
+                "phase4LastBatch": meta.get("phase4_last_batch"),
+            },
+            "categories": categories_out,
+            "recentOutcomes": recent_outcomes,
+        },
+        cat_by_key,
+        outcome_by_id,
+    )
+
+
 def extract_symbols(text: str) -> list[str]:
     upper = text.upper()
     found: list[str] = []
@@ -919,11 +1349,17 @@ def export_traders(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], 
     )
 
 
-def export_intel(sm_root: Path, tg_db_path: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], float | None]:
+def export_intel(
+    sm_root: Path,
+    tg_db_path: Path,
+    cfg: dict[str, Any],
+    intel_db_path: Path | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], float | None]:
     urgent_keywords = [str(k).lower() for k in cfg.get("x_render", {}).get("urgent_keywords", [])]
     items: list[dict[str, Any]] = []
     source_stats: dict[str, dict[str, Any]] = {}
-    latest_x_ts: float | None = None
+    latest_intel_ts: float | None = None
+    adapters_out: list[dict[str, Any]] = []
 
     def register_source(name: str, channel: str, ts: float | None) -> None:
         st = source_stats.setdefault(name, {"source": name, "channel": channel, "count": 0, "latestTs": None, "latestAt": None})
@@ -932,14 +1368,83 @@ def export_intel(sm_root: Path, tg_db_path: Path, cfg: dict[str, Any]) -> tuple[
             st["latestTs"] = ts
             st["latestAt"] = iso_from_ts(ts)
 
+    # 1. Phase 3A intel_hot.sqlite (zero-key public news + hot-plug commercial adapters)
+    if intel_db_path is not None:
+        icon = open_ro_db(intel_db_path)
+        if icon is not None:
+            try:
+                for pr in icon.execute("SELECT * FROM provider_status ORDER BY tier DESC, provider ASC"):
+                    adapters_out.append(
+                        {
+                            "provider": str(pr["provider"]),
+                            "displayName": str(pr["display_name"]),
+                            "tier": str(pr["tier"]),
+                            "envKeyName": str(pr["env_key_name"] or ""),
+                            "configured": bool(pr["configured"]),
+                            "active": bool(pr["active"]),
+                            "status": str(pr["status"]),
+                            "lastRunAt": iso_from_ts(normalize_ts(pr["last_run_ts"])),
+                            "lastSuccessAt": iso_from_ts(normalize_ts(pr["last_success_ts"])),
+                            "itemsFetched": int(pr["items_fetched"] or 0),
+                            "errorMessage": str(pr["error_message"] or ""),
+                        }
+                    )
+                nrows = icon.execute(
+                    "SELECT item_id, provider, provider_tier, source_name, category, market, title, summary, "
+                    "url, published_ts, symbols_json, sentiment, severity, urgent, urgent_matches_json "
+                    "FROM news_items ORDER BY published_ts DESC LIMIT 120"
+                ).fetchall()
+                for r in nrows:
+                    ts = normalize_ts(r["published_ts"])
+                    if ts and (latest_intel_ts is None or ts > latest_intel_ts):
+                        latest_intel_ts = ts
+                    ch = "commercial_news" if str(r["provider_tier"]) == "commercial" else "public_news"
+                    src = str(r["source_name"] or r["provider"])
+                    try:
+                        syms = [str(s) for s in json.loads(r["symbols_json"] or "[]")]
+                    except ValueError:
+                        syms = []
+                    try:
+                        u_matches = [str(m) for m in json.loads(r["urgent_matches_json"] or "[]")]
+                    except ValueError:
+                        u_matches = []
+                    title_txt = str(r["title"] or "").strip()
+                    sum_txt = str(r["summary"] or "").strip()
+                    body_txt = f"{title_txt} — {sum_txt}" if sum_txt and sum_txt.lower() != title_txt.lower() else title_txt
+                    register_source(src, ch, ts)
+                    items.append(
+                        {
+                            "id": f"news:{r['item_id']}",
+                            "channel": ch,
+                            "provider": str(r["provider"]),
+                            "category": str(r["category"]),
+                            "market": str(r["market"]),
+                            "sentiment": str(r["sentiment"]),
+                            "severity": str(r["severity"]),
+                            "source": src,
+                            "handle": str(r["provider"]),
+                            "ts": ts,
+                            "time": iso_from_ts(ts),
+                            "text": body_txt[:600],
+                            "url": str(r["url"] or ""),
+                            "urgent": bool(r["urgent"]),
+                            "urgentMatches": u_matches[:4],
+                            "symbols": syms[:6],
+                            "tradeGate": None,
+                        }
+                    )
+            finally:
+                icon.close()
+
+    # 2. wallets.db x_posts (on-chain X monitors)
     wcon = open_ro_db(sm_root / "wallets.db")
     if wcon is not None:
         try:
-            rows = wcon.execute("SELECT key, source, handle, ts, text, url FROM x_posts ORDER BY ts DESC LIMIT 150").fetchall()
+            rows = wcon.execute("SELECT key, source, handle, ts, text, url FROM x_posts ORDER BY ts DESC LIMIT 120").fetchall()
             for r in rows:
                 ts = normalize_ts(r["ts"])
-                if ts and (latest_x_ts is None or ts > latest_x_ts):
-                    latest_x_ts = ts
+                if ts and (latest_intel_ts is None or ts > latest_intel_ts):
+                    latest_intel_ts = ts
                 text = str(r["text"] or "").strip()
                 lower = text.lower()
                 matched_kw = [kw for kw in urgent_keywords if kw in lower]
@@ -964,6 +1469,7 @@ def export_intel(sm_root: Path, tg_db_path: Path, cfg: dict[str, Any]) -> tuple[
         finally:
             wcon.close()
 
+    # 3. tg-watch public crypto community admin signals
     tg_con = open_ro_db(tg_db_path)
     if tg_con is not None:
         try:
@@ -1012,15 +1518,42 @@ def export_intel(sm_root: Path, tg_db_path: Path, cfg: dict[str, Any]) -> tuple[
         if not ts_val:
             continue
         ib = (item["source"], int(ts_val // (4 * 3600)))
-        if item["urgent"] or (ib not in intel_buckets and len(timeline_events) < 80):
+        if item["urgent"] or (ib not in intel_buckets and len(timeline_events) < 90):
             intel_buckets.add(ib)
+            raw_cat = str(item.get("category") or "")
+            sent_val = str(item.get("sentiment") or "")
+            ev_dir = (
+                "bullish"
+                if sent_val == "positive"
+                else "bearish"
+                if (sent_val == "negative" or item["urgent"])
+                else "neutral"
+            )
+            ev_sev = str(item.get("severity") or ("critical" if item["urgent"] else "low"))
             timeline_events.append(
                 {
                     "eventId": f"intel:{item['id']}",
                     "source": item["channel"],
                     "sourceName": item["source"],
+                    "studyCategory": (
+                        "NEWS_SECURITY"
+                        if raw_cat == "SECURITY"
+                        else "NEWS_REGULATION"
+                        if raw_cat == "REGULATION"
+                        else "EARNINGS"
+                        if raw_cat == "EARNINGS" and item["channel"] in ("public_news", "commercial_news")
+                        else "MACRO_OTHER"
+                        if raw_cat == "MACRO" and item["channel"] in ("public_news", "commercial_news")
+                        else "NEWS_CRYPTO"
+                        if (raw_cat == "CRYPTO_NEWS" or item.get("market") == "crypto") and item["channel"] in ("public_news", "commercial_news")
+                        else "NEWS_EQUITY"
+                        if item["channel"] in ("public_news", "commercial_news")
+                        else "TG_SIGNAL"
+                        if item["channel"] == "tg_watch"
+                        else "ONCHAIN_ALERT"
+                    ),
                     "swimlane": "intel",
-                    "market": "crypto",
+                    "market": str(item.get("market") or "crypto"),
                     "symbols": item["symbols"] or ["CRYPTO"],
                     "title": item["text"][:110] + ("…" if len(item["text"]) > 110 else ""),
                     "summary": f"紧急命中: {', '.join(item['urgentMatches'])}" if item["urgentMatches"] else item["source"],
@@ -1028,35 +1561,52 @@ def export_intel(sm_root: Path, tg_db_path: Path, cfg: dict[str, Any]) -> tuple[
                     "occurredAt": item["time"],
                     "occurredTs": ts_val,
                     "isScheduled": False,
-                    "direction": "bearish" if item["urgent"] else "neutral",
-                    "severity": "critical" if item["urgent"] else "low",
+                    "direction": ev_dir,
+                    "severity": ev_sev,
                     "impactWindow": {"leadMinutes": 0, "decayMinutes": 720 if item["urgent"] else 180, "source": "taxonomy_default"},
                 }
             )
-            if len(timeline_events) >= 80:
+            if len(timeline_events) >= 90:
                 break
 
     sources_list = sorted(source_stats.values(), key=lambda x: x["latestTs"] or 0, reverse=True)
+    active_public = [a["displayName"] for a in adapters_out if a["tier"] == "public" and a["active"]]
+    active_commercial = [a["displayName"] for a in adapters_out if a["tier"] == "commercial" and a["active"]]
+    public_active = bool(active_public)
+    commercial_connected = bool(active_commercial)
+    if commercial_connected:
+        feed_note = f"公共新闻源 ({len(active_public)} 路) + 商业实时源 ({', '.join(active_commercial)}) 均在线运行。"
+    elif public_active:
+        feed_note = "零密钥公共新闻源（Yahoo 标的快讯 + Fed/SEC 官方 RSS + Crypto RSS）已在线采集；Benzinga / Polygon / NewsAPI 商业热插拔接口就绪，配置宿主机 secrets/news-provider.env 即可自动激活。"
+    else:
+        feed_note = "新闻采集器等待首次运行；当前展示真实 xmon 链上源与 tg-watch 群管情报。"
+
     return (
         {
             "available": bool(items),
             "commercialFeedStatus": {
-                "connected": False,
-                "phase": "Phase 3",
+                "connected": commercial_connected,
+                "publicFeedActive": public_active,
+                "phase": "Phase 3 Active",
+                "activePublicAdapters": active_public,
+                "activeCommercialAdapters": active_commercial,
                 "supportedAdapters": ["Benzinga", "Polygon", "NewsAPI"],
-                "note": "商业实时快讯适配器待接入 Key；当前展示真实 xmon 链上 6 源与 tg-watch 群管情报。",
+                "adapters": adapters_out,
+                "secretEnvPath": "/srv/sam-trader/secrets/news-provider.env",
+                "note": feed_note,
             },
             "summary": {
                 "totalItems": len(items),
                 "urgentItems": urgent_count,
                 "activeSources": len(sources_list),
-                "latestAt": iso_from_ts(latest_x_ts),
+                "publicNewsItems": sum(1 for i in items if i["channel"] in ("public_news", "commercial_news")),
+                "latestAt": iso_from_ts(latest_intel_ts),
             },
             "sources": sources_list,
-            "items": items[:150],
+            "items": items[:300],
         },
         timeline_events,
-        latest_x_ts,
+        latest_intel_ts,
     )
 
 
@@ -1156,10 +1706,44 @@ def export_dryrun_portfolio(ft_db_path: Path, ft_config_path: Path) -> dict[str,
     }
 
 
+def _resolve_study_category(event: dict[str, Any]) -> str:
+    explicit = event.get("studyCategory")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    src = str(event.get("source") or "").lower()
+    src_name = str(event.get("sourceName") or "").upper()
+    ev_id = str(event.get("eventId") or "")
+    if src == "hunt_signal" or ev_id.startswith("hunt:score:"):
+        return "QUANT_SCORE"
+    if ev_id.startswith("hl:ledger:"):
+        return "WHALE_LEDGER"
+    if src == "hl_whale" or src == "copy_trader" or ev_id.startswith("hl:fill:"):
+        return "WHALE_FILL"
+    if src == "tg_watch":
+        return "TG_SIGNAL"
+    if src == "xmon":
+        return "ONCHAIN_ALERT"
+    if src_name == "CPI":
+        return "MACRO_CPI"
+    if src_name in ("FOMC", "FOMC_MINUTES"):
+        return "MACRO_FOMC"
+    if src_name == "NFP":
+        return "MACRO_NFP"
+    if src_name == "CRYPTO_OPEX":
+        return "CRYPTO_OPEX"
+    if src_name == "EARNINGS":
+        return "EARNINGS"
+    if event.get("swimlane") == "macro":
+        return "MACRO_OTHER"
+    return "ONCHAIN_ALERT"
+
+
 def export_equities_and_timetable(
     eq_db_path: Path,
     watchlist_path: Path,
     sm_events: list[dict[str, Any]],
+    es_cat_stats: dict[str, dict[str, Any]] | None = None,
+    es_outcomes_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], float | None]:
     wl = load_json_file(watchlist_path, {})
     groups_cfg = wl.get("groups") or []
@@ -1406,6 +1990,50 @@ def export_equities_and_timetable(
     all_tt_events.sort(key=lambda e: e.get("occurredTs") or 0, reverse=True)
     all_tt_events = all_tt_events[:500]
 
+    # Attach Phase 3B Event Study empirical stats + calibrated impactWindow onto matching Timetable events
+    cat_stats_map = es_cat_stats or {}
+    outcomes_map = es_outcomes_by_id or {}
+    calibrated_events_count = 0
+    for ev in all_tt_events:
+        cat_key = _resolve_study_category(ev)
+        cs = cat_stats_map.get(cat_key)
+        if not cs or cs.get("sampleCount", 0) <= 0:
+            continue
+        ev_id = str(ev.get("eventId") or "")
+        matched_oc = outcomes_map.get(ev_id)
+        if matched_oc is None and ev_id.startswith("intel:"):
+            matched_oc = outcomes_map.get(ev_id[len("intel:") :])
+        if matched_oc is None:
+            for sym in ev.get("symbols") or []:
+                matched_oc = outcomes_map.get(f"{ev_id}:{sym}")
+                if matched_oc is not None:
+                    break
+        h = cs.get("horizons") or {}
+        ev["eventStudyRef"] = {
+            "category": cat_key,
+            "categoryLabel": cs["label"],
+            "sampleCount": cs["sampleCount"],
+            "ret1hAvgPct": (h.get("1h") or {}).get("avgRetPct"),
+            "ret4hAvgPct": (h.get("4h") or {}).get("avgRetPct"),
+            "ret24hAvgPct": (h.get("24h") or {}).get("avgRetPct"),
+            "ret7dAvgPct": (h.get("7d") or {}).get("avgRetPct"),
+            "winRate24hPct": (h.get("24h") or {}).get("winRatePct"),
+            "mfe24hAvgPct": cs.get("mfe24hAvgPct"),
+            "mae24hAvgPct": cs.get("mae24hAvgPct"),
+            "volAmpRatio": cs.get("volAmpRatio"),
+            "medianPeakHours": cs.get("medianPeakHours"),
+            "isCalibrated": bool(cs.get("isCalibrated")),
+            "realized24hPct": matched_oc.get("ret24hPct") if matched_oc else None,
+            "realized7dPct": matched_oc.get("ret7dPct") if matched_oc else None,
+        }
+        if cs.get("isCalibrated"):
+            ev["impactWindow"] = {
+                "leadMinutes": int(cs["calibratedLeadMinutes"]),
+                "decayMinutes": int(cs["calibratedDecayMinutes"]),
+                "source": "event_study_calibrated",
+            }
+            calibrated_events_count += 1
+
     ev_ts_vals = [int(e["occurredTs"]) for e in all_tt_events if e.get("occurredTs")]
     earliest_ev_ts = min(ev_ts_vals) if ev_ts_vals else now_i - 90 * 86400
     latest_ev_ts = max(ev_ts_vals) if ev_ts_vals else now_i + 30 * 86400
@@ -1456,6 +2084,7 @@ def export_equities_and_timetable(
         "priceOverlay": dict(price_overlay),
         "priceOverlayDaily": price_overlay_daily,
         "upcomingHighlights": upcoming_highlights,
+        "calibratedEventsCount": calibrated_events_count,
     }
     overview_eq_summary = {
         "available": bool(items_out),
@@ -1477,6 +2106,8 @@ def export_health(
     intel_ts: float | None,
     equities_ts: float | None = None,
     eq_db_path: Path | None = None,
+    intel_db_path: Path | None = None,
+    es_db_path: Path | None = None,
 ) -> dict[str, Any]:
     now = now_ts()
     checks: list[dict[str, Any]] = []
@@ -1571,10 +2202,15 @@ def export_health(
         sz = p.stat().st_size if p.is_file() else 0
         total_db_bytes += sz
         db_sizes.append({"name": name, "sizeMb": round(sz / 1024 / 1024, 2), "exists": p.is_file()})
-    if eq_db_path is not None:
-        sz = eq_db_path.stat().st_size if eq_db_path.is_file() else 0
-        total_db_bytes += sz
-        db_sizes.append({"name": "equities.db", "sizeMb": round(sz / 1024 / 1024, 2), "exists": eq_db_path.is_file()})
+    for extra_name, extra_path in (
+        ("equities.db", eq_db_path),
+        ("intel_hot.sqlite", intel_db_path),
+        ("event_study.sqlite", es_db_path),
+    ):
+        if extra_path is not None:
+            sz = extra_path.stat().st_size if extra_path.is_file() else 0
+            total_db_bytes += sz
+            db_sizes.append({"name": extra_name, "sizeMb": round(sz / 1024 / 1024, 2), "exists": extra_path.is_file()})
 
     error_count = sum(1 for c in checks if c["status"] == "error")
     warn_count = sum(1 for c in checks if c["status"] == "warning")
@@ -1778,22 +2414,40 @@ def run_export(
     eq_db: Path,
     wl_path: Path,
     out_dir: Path,
+    intel_db: Path | None = None,
+    es_db: Path | None = None,
 ) -> dict[str, Any]:
     started = now_ts()
     cfg = load_json_file(sm_root / "config.json", {})
+    resolved_intel_db = intel_db or (eq_db.parent / "intel_hot.sqlite")
+    resolved_es_db = es_db or (eq_db.parent / "event_study.sqlite")
 
     whales_data, whale_events, whale_ts = export_whales(sm_root, cfg)
     opp_data, opp_events, market_ts = export_opportunities(sm_root)
+    calibration_data = export_calibration_analytics(sm_root)
+    # Keep opportunities.calibration enriched with unlocked online analytics for backward compatibility
+    opp_data["calibration"] = {
+        **opp_data["calibration"],
+        "weights": calibration_data["weights"],
+        "maturedPendingCount": calibration_data["maturedPendingCount"],
+        "onlineSummary": calibration_data["onlineSummary"],
+        "onlineBuckets": calibration_data["onlineBuckets"],
+        "byDirection": calibration_data["byDirection"],
+        "byCoin": calibration_data["byCoin"],
+        "dimensionOnlineIc": calibration_data["dimensionOnlineIc"],
+        "cumulativeCurve": calibration_data["cumulativeCurve"],
+    }
     tape_data, tape_ts = export_tape_pool(sm_root)
     traders_data, trader_events, traders_ts = export_traders(sm_root, cfg)
-    intel_data, intel_events, intel_ts = export_intel(sm_root, tg_db, cfg)
+    intel_data, intel_events, intel_ts = export_intel(sm_root, tg_db, cfg, resolved_intel_db)
+    event_study_data, es_cat_stats, es_outcomes_by_id = export_event_study(resolved_es_db)
     portfolio_data = export_dryrun_portfolio(ft_db, ft_cfg)
 
     all_events = whale_events + opp_events + trader_events + intel_events
     all_events.sort(key=lambda e: e.get("occurredTs") or 0, reverse=True)
 
     equities_data, timetable_data, overview_eq_summary, equities_ts = export_equities_and_timetable(
-        eq_db, wl_path, all_events
+        eq_db, wl_path, all_events, es_cat_stats, es_outcomes_by_id
     )
     live_price_map: dict[str, float] = {}
     for c in opp_data.get("coins") or []:
@@ -1803,7 +2457,9 @@ def run_export(
         if eq.get("symbol") and eq.get("price"):
             live_price_map[str(eq["symbol"]).upper()] = float(eq["price"])
     predictions_data = export_predictions(sm_root, live_price_map)
-    health_data = export_health(sm_root, whale_ts, market_ts, tape_ts, traders_ts, intel_ts, equities_ts, eq_db)
+    health_data = export_health(
+        sm_root, whale_ts, market_ts, tape_ts, traders_ts, intel_ts, equities_ts, eq_db, resolved_intel_db, resolved_es_db
+    )
 
     generated_ts = now_ts()
     generated_iso = iso_from_ts(generated_ts)
@@ -1835,6 +2491,7 @@ def run_export(
             "openTradesCount": portfolio_data.get("openTradesCount"),
         },
         "usEquitySummary": overview_eq_summary,
+        "eventStudySummary": event_study_data["summary"],
         "timeline": all_events[:40],
     }
 
@@ -1848,10 +2505,12 @@ def run_export(
     files = {
         "health.json": {"meta": meta, "data": health_data},
         "opportunities.json": {"meta": meta, "data": opp_data},
+        "calibration.json": {"meta": meta, "data": calibration_data},
         "whales.json": {"meta": meta, "data": whales_data},
         "tape_pool.json": {"meta": meta, "data": tape_data},
         "traders.json": {"meta": meta, "data": traders_data},
         "intel.json": {"meta": meta, "data": intel_data},
+        "event_study.json": {"meta": meta, "data": event_study_data},
         "dryrun_portfolio.json": {"meta": meta, "data": portfolio_data},
         "equities.json": {"meta": meta, "data": equities_data},
         "timetable.json": {"meta": meta, "data": timetable_data},
@@ -1871,6 +2530,9 @@ def run_export(
         "health": health_data["overall"],
         "equities": len(equities_data["items"]),
         "timetableEvents": len(timetable_data["events"]),
+        "calibratedEvents": timetable_data.get("calibratedEventsCount", 0),
+        "eventStudyOutcomes": event_study_data["summary"]["outcomesComputed"],
+        "scoreEvalCount": calibration_data["scoreEvalCount"],
     }
 
 
@@ -1882,6 +2544,8 @@ def main() -> None:
     parser.add_argument("--freqtrade-db", type=Path, default=Path("/srv/sam-trader/freqtrade/user_data/tradesv3.dryrun.sqlite"))
     parser.add_argument("--freqtrade-config", type=Path, default=Path("/srv/sam-trader/freqtrade/user_data/config.json"))
     parser.add_argument("--equities-db", type=Path, default=Path("/srv/sam-trader/market-intel/data/equities.db"))
+    parser.add_argument("--intel-db", type=Path, default=Path("/srv/sam-trader/market-intel/data/intel_hot.sqlite"))
+    parser.add_argument("--event-study-db", type=Path, default=Path("/srv/sam-trader/market-intel/data/event_study.sqlite"))
     parser.add_argument("--watchlist", type=Path, default=Path("/srv/sam-trader/market-intel/watchlist.json"))
     parser.add_argument("--out-dir", type=Path, default=Path(f"/run/user/{uid}/sam-smartmoney"))
     args = parser.parse_args()
@@ -1893,6 +2557,8 @@ def main() -> None:
         args.equities_db,
         args.watchlist,
         args.out_dir,
+        args.intel_db,
+        args.event_study_db,
     )
     print(json.dumps(summary, ensure_ascii=False))
 

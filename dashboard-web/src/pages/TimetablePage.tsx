@@ -10,7 +10,7 @@ const LANES: Array<{ key: IntelEvent["swimlane"]; label: string; sub: string }> 
   { key: "macro", label: "宏观 & 期权交割", sub: "FOMC / CPI / NFP / Deribit" },
   { key: "us_equity", label: "美股财报日程", sub: "自选26 + ≥$50B 权重" },
   { key: "whale", label: "链上巨鲸 & 带单", sub: "HL 5巨鲸 / OKX 平仓" },
-  { key: "intel", label: "链上与新闻快讯", sub: "xmon 6源 / TG Watch" },
+  { key: "intel", label: "链上与新闻快讯", sub: "Yahoo/RSS 公共新闻 / xmon" },
   { key: "signal", label: "量化机会信号", sub: "六维评分 ≥65" },
 ];
 
@@ -608,7 +608,7 @@ export function TimetablePage() {
         <MetricItem
           label="全源历史 + 未来事件"
           value={events.length}
-          note={`历史已发生 ${pastCount} 条 · 未来日程 ${futureCount} 条`}
+          note={`历史 ${pastCount} · 未来 ${futureCount} · 实证校准 ${data?.calibratedEventsCount ?? 0} 条`}
         />
         <MetricItem
           label="当前视窗内可见"
@@ -880,7 +880,7 @@ export function TimetablePage() {
                           width: `${widthPct}%`,
                           top: `${8 + row * 28}px`,
                         }}
-                        title={`${event.title} · ${formatLocalTime(event.occurredAt)} · 预热 ${event.impactWindow.leadMinutes}m / 影响 ${Math.round(event.impactWindow.decayMinutes / 60)}h`}
+                        title={`${event.title} · ${formatLocalTime(event.occurredAt)} · 预热 ${event.impactWindow.leadMinutes}m / 影响 ${Math.round(event.impactWindow.decayMinutes / 60)}h (${event.impactWindow.source === "event_study_calibrated" ? "Event Study 实证校准" : "分类先验"})${event.eventStudyRef?.ret24hAvgPct !== null && event.eventStudyRef?.ret24hAvgPct !== undefined ? ` · 同类24h均值 ${formatPct(event.eventStudyRef.ret24hAvgPct, 2)}` : ""}`}
                         onClick={(ev) => {
                           ev.stopPropagation();
                           if (suppressClickRef.current) return;
@@ -891,6 +891,20 @@ export function TimetablePage() {
                           className="tt-event__anchor"
                           style={anchorOffsetPct > 5 ? { marginLeft: `${Math.min(45, anchorOffsetPct)}%` } : undefined}
                         />
+                        {event.impactWindow.source === "event_study_calibrated" ? (
+                          <span
+                            style={{
+                              display: "inline-block",
+                              width: 5,
+                              height: 5,
+                              borderRadius: "50%",
+                              background: "var(--accent)",
+                              marginRight: 4,
+                              flexShrink: 0,
+                            }}
+                            title="Event Study 实证校准窗口"
+                          />
+                        ) : null}
                         <span className="tt-event__text">{event.title}</span>
                       </div>
                     ))
@@ -966,6 +980,10 @@ export function TimetablePage() {
           right={
             <>
               <StatusChip text={selected.isScheduled ? "未来日程" : "历史已发生"} tone={selected.isScheduled ? "warn" : "good"} />
+              <StatusChip
+                text={selected.impactWindow.source === "event_study_calibrated" ? "Event Study 实证校准" : "分类先验窗口"}
+                tone={selected.impactWindow.source === "event_study_calibrated" ? "good" : "warn"}
+              />
               <StatusChip text={`${selected.swimlane} · ${selected.sourceName}`} tone="info" />
               <button
                 className="button"
@@ -984,17 +1002,92 @@ export function TimetablePage() {
               <div className="kv-row"><span>发生 / 预定时间</span><strong className="mono">{formatLocalTime(selected.occurredAt)} ({selected.isScheduled ? "即将到来" : formatRelative(selected.occurredAt)})</strong></div>
               <div className="kv-row"><span>关联标的</span><strong className="mono">{selected.symbols.join(", ")}</strong></div>
               <div className="kv-row"><span>方向 / 影响级别</span><strong className="mono">{selected.direction.toUpperCase()} / {selected.severity.toUpperCase()}</strong></div>
-              <div className="kv-row"><span>影响时域阴影</span><strong className="mono">提前预热 {selected.impactWindow.leadMinutes}m + 持续消化 {selected.impactWindow.decayMinutes}m ({selected.impactWindow.source})</strong></div>
+              <div className="kv-row">
+                <span>影响时域阴影</span>
+                <strong className="mono">
+                  提前预热 {selected.impactWindow.leadMinutes}m + 持续消化 {selected.impactWindow.decayMinutes}m ({selected.impactWindow.source})
+                </strong>
+              </div>
+              {selected.summary ? (
+                <div className="kv-row"><span>事件摘要</span><span style={{ color: "var(--text-soft)", textAlign: "right" }}>{selected.summary}</span></div>
+              ) : null}
+              {selected.url ? (
+                <div style={{ marginTop: 6 }}>
+                  <a className="button" href={selected.url} target="_blank" rel="noreferrer">查看原文 ↗</a>
+                </div>
+              ) : null}
             </div>
             <div>
-              <span className="eyebrow">事件说明与 Phase 3 Event Study 挂钩位</span>
-              <p style={{ marginTop: 8, lineHeight: 1.6, color: "var(--text-soft)" }}>{selected.summary || "无额外摘要。"}</p>
-              {selected.url ? (
-                <a className="button" href={selected.url} target="_blank" rel="noreferrer">查看原文 ↗</a>
-              ) : null}
-              <p className="muted-text" style={{ marginTop: 10, fontSize: 11.5 }}>
-                Phase 3 接入 Event Study 后，此处将展示同类事件在 T+1h/4h/24h/7d 的历史收益分布并用实证衰减替代默认阴影长度。
-              </p>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span className="eyebrow">Event Study 同类历史冲击统计</span>
+                {selected.eventStudyRef ? (
+                  <StatusChip
+                    text={`${selected.eventStudyRef.categoryLabel} · n=${selected.eventStudyRef.sampleCount}`}
+                    tone={selected.eventStudyRef.isCalibrated ? "good" : "warn"}
+                  />
+                ) : null}
+              </div>
+              {selected.eventStudyRef ? (
+                <div className="kv-list" style={{ marginTop: 8 }}>
+                  <div className="kv-row">
+                    <span>多窗口均值收益 (1h / 4h / 24h / 7d)</span>
+                    <strong className="mono">
+                      {[
+                        selected.eventStudyRef.ret1hAvgPct,
+                        selected.eventStudyRef.ret4hAvgPct,
+                        selected.eventStudyRef.ret24hAvgPct,
+                        selected.eventStudyRef.ret7dAvgPct,
+                      ]
+                        .map((v) => (v !== null && v !== undefined ? formatPct(v, 2) : "—"))
+                        .join(" / ")}
+                    </strong>
+                  </div>
+                  <div className="kv-row">
+                    <span>24h 方向胜率 / 波动放大倍数</span>
+                    <strong className="mono">
+                      {selected.eventStudyRef.winRate24hPct !== null ? `${selected.eventStudyRef.winRate24hPct.toFixed(1)}%` : "—"}
+                      {" · "}
+                      {selected.eventStudyRef.volAmpRatio !== null ? `${selected.eventStudyRef.volAmpRatio.toFixed(2)}x` : "—"}
+                    </strong>
+                  </div>
+                  <div className="kv-row">
+                    <span>24h 平均 MFE / MAE</span>
+                    <strong className="mono">
+                      <span className="positive">
+                        {selected.eventStudyRef.mfe24hAvgPct !== null ? `+${selected.eventStudyRef.mfe24hAvgPct.toFixed(2)}%` : "—"}
+                      </span>
+                      {" / "}
+                      <span className="negative">
+                        {selected.eventStudyRef.mae24hAvgPct !== null ? `${selected.eventStudyRef.mae24hAvgPct.toFixed(2)}%` : "—"}
+                      </span>
+                    </strong>
+                  </div>
+                  <div className="kv-row">
+                    <span>冲击峰值中位时刻 (medianPeakHours)</span>
+                    <strong className="mono">
+                      {selected.eventStudyRef.medianPeakHours !== null ? `T+${selected.eventStudyRef.medianPeakHours.toFixed(1)}h` : "—"}
+                    </strong>
+                  </div>
+                  {(selected.eventStudyRef.realized24hPct !== null || selected.eventStudyRef.realized7dPct !== null) ? (
+                    <div className="kv-row">
+                      <span>本事件实际已实现收益 (24h / 7d)</span>
+                      <strong className="mono">
+                        <span className={(selected.eventStudyRef.realized24hPct ?? 0) >= 0 ? "positive" : "negative"}>
+                          {selected.eventStudyRef.realized24hPct !== null ? formatPct(selected.eventStudyRef.realized24hPct, 2) : "—"}
+                        </span>
+                        {" / "}
+                        <span className={(selected.eventStudyRef.realized7dPct ?? 0) >= 0 ? "positive" : "negative"}>
+                          {selected.eventStudyRef.realized7dPct !== null ? formatPct(selected.eventStudyRef.realized7dPct, 2) : "—"}
+                        </span>
+                      </strong>
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <p className="muted-text" style={{ marginTop: 10, fontSize: 12 }}>
+                  该事件类别尚无足够成熟样本，当前沿用分类先验影响窗口。
+                </p>
+              )}
             </div>
           </div>
         </Panel>

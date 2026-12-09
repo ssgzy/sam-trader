@@ -2,7 +2,7 @@
 Description=Refresh Sam Trader research read model daily
 
 [Timer]
-OnCalendar=*-*-* 02:17:00
+OnCalendar=*-*-* 08:30:00
 RandomizedDelaySec=10m
 AccuracySec=1m
 Persistent=true

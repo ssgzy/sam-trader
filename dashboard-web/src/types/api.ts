@@ -152,10 +152,42 @@ export interface ResearchMetric {
   source: string;
 }
 
+export interface ResearchHistoricalCase {
+  caseId: string;
+  eventId: string;
+  symbol: string;
+  eventType: string | null;
+  anchorTime: string;
+  horizonDays: number;
+  outcomeTime: string;
+  returnPct: number;
+  maxDrawdownPct: number;
+  source: string;
+}
+
+export interface EventStudyRef {
+  category: string;
+  categoryLabel: string;
+  sampleCount: number;
+  ret1hAvgPct: number | null;
+  ret4hAvgPct: number | null;
+  ret24hAvgPct: number | null;
+  ret7dAvgPct: number | null;
+  winRate24hPct: number | null;
+  mfe24hAvgPct: number | null;
+  mae24hAvgPct: number | null;
+  volAmpRatio: number | null;
+  medianPeakHours: number | null;
+  isCalibrated: boolean;
+  realized24hPct: number | null;
+  realized7dPct: number | null;
+}
+
 export interface IntelEvent {
   eventId: string;
   source: string;
   sourceName: string;
+  studyCategory?: string;
   swimlane: "macro" | "us_equity" | "whale" | "intel" | "signal";
   market: "crypto" | "us_equity" | "macro";
   symbols: string[];
@@ -172,6 +204,7 @@ export interface IntelEvent {
     decayMinutes: number;
     source: string;
   };
+  eventStudyRef?: EventStudyRef;
 }
 
 export interface SmartMoneyHealthData {
@@ -222,6 +255,91 @@ export interface CoinOpportunity {
   recentHuntPush: Array<{ key: string; pushedAt: string }>;
 }
 
+export interface OnlineGroupStat {
+  count: number;
+  winCount: number;
+  lossCount: number;
+  openCount: number;
+  winRatePct: number | null;
+  avgRetPct: number | null;
+  netEvPct: number | null;
+  medianRetPct: number | null;
+}
+
+export interface OnlineEvalBucket extends OnlineGroupStat {
+  key: string;
+  label: string;
+  minScore: number;
+  maxScore: number;
+}
+
+export interface OnlineDimIc {
+  dimension: string;
+  weight: number;
+  backtestIc: number | null;
+  onlineIc: number | null;
+  sampleCount: number;
+  nonZeroCount: number;
+  meanScore: number;
+  avgRetWhenActivePct: number | null;
+  avgRetWhenZeroPct: number | null;
+  statusNote: string;
+}
+
+export interface OnlineCumPoint {
+  ts: number;
+  time: string | null;
+  count: number;
+  cumCount: number;
+  periodAvgRetPct: number;
+  cumAvgNetEvPct: number;
+  cumWinRatePct: number;
+  top70CumNetEvPct: number | null;
+}
+
+export interface CalibrationData {
+  available: boolean;
+  weights: Record<
+    string,
+    {
+      weight: number;
+      ic: number | null;
+      note: string;
+      onlineIc?: number | null;
+      onlineSampleCount?: number;
+      onlineNonZeroCount?: number;
+    }
+  >;
+  baseline: {
+    windowDays: number;
+    coins: string[];
+    roundTripFeePct: number;
+    unfilteredWinRatePct: number;
+    unfilteredRawEvPct: number;
+    unfilteredNetEvPct: number;
+    topQuintileNetEvPct: number;
+    bottomQuintileNetEvPct: number;
+    rrGateMin: number;
+    rrGateCapScore: number;
+    pushThreshold: number;
+  };
+  scoreLogCount: number;
+  scoreEvalCount: number;
+  maturedPendingCount?: number;
+  marketHourlyRows?: number;
+  histogram: { lt60: number; "60_69": number; "70_84": number; gte85: number };
+  onlineSummary?: (OnlineGroupStat & {
+    totalEvaluated: number;
+    earliestEvalAt: string | null;
+    latestEvalAt: string | null;
+  }) | null;
+  onlineBuckets?: OnlineEvalBucket[];
+  byDirection?: Array<OnlineGroupStat & { direction: "long" | "short" }>;
+  byCoin?: Array<OnlineGroupStat & { coin: string }>;
+  dimensionOnlineIc?: OnlineDimIc[];
+  cumulativeCurve?: OnlineCumPoint[];
+}
+
 export interface OpportunitiesData {
   available: boolean;
   coreCoins: string[];
@@ -250,26 +368,7 @@ export interface OpportunitiesData {
     why: string[];
   }>;
   activeHuntAlerts: Array<{ key: string; pushedAt: string; ts: number }>;
-  calibration: {
-    weights: Record<string, { weight: number; ic: number | null; note: string }>;
-    baseline: {
-      windowDays: number;
-      coins: string[];
-      roundTripFeePct: number;
-      unfilteredWinRatePct: number;
-      unfilteredRawEvPct: number;
-      unfilteredNetEvPct: number;
-      topQuintileNetEvPct: number;
-      bottomQuintileNetEvPct: number;
-      rrGateMin: number;
-      rrGateCapScore: number;
-      pushThreshold: number;
-    };
-    scoreLogCount: number;
-    scoreEvalCount: number;
-    marketHourlyRows: number;
-    histogram: { lt60: number; "60_69": number; "70_84": number; gte85: number };
-  };
+  calibration: CalibrationData;
 }
 
 export interface WhalesData {
@@ -434,19 +533,49 @@ export interface TradersData {
   posts: Array<{ id: string; postedAt: string | null; text: string; url: string }>;
 }
 
+export interface NewsProviderAdapterStatus {
+  provider: string;
+  displayName: string;
+  tier: "public" | "commercial";
+  envKeyName: string;
+  configured: boolean;
+  active: boolean;
+  status: "active" | "awaiting_key" | "degraded" | "error";
+  lastRunAt: string | null;
+  lastSuccessAt: string | null;
+  itemsFetched: number;
+  errorMessage: string;
+}
+
 export interface IntelData {
   available: boolean;
   commercialFeedStatus: {
     connected: boolean;
+    publicFeedActive?: boolean;
     phase: string;
+    activePublicAdapters?: string[];
+    activeCommercialAdapters?: string[];
     supportedAdapters: string[];
+    adapters?: NewsProviderAdapterStatus[];
+    secretEnvPath?: string;
     note: string;
   };
-  summary: { totalItems: number; urgentItems: number; activeSources: number; latestAt: string | null };
+  summary: {
+    totalItems: number;
+    urgentItems: number;
+    activeSources: number;
+    publicNewsItems?: number;
+    latestAt: string | null;
+  };
   sources: Array<{ source: string; channel: string; count: number; latestTs: number | null; latestAt: string | null }>;
   items: Array<{
     id: string;
     channel: string;
+    provider?: string;
+    category?: string;
+    market?: string;
+    sentiment?: string;
+    severity?: string;
     source: string;
     handle: string;
     ts: number | null;
@@ -458,6 +587,77 @@ export interface IntelData {
     symbols: string[];
     tradeGate: { trade: boolean; confidence: number; reason: string } | null;
   }>;
+}
+
+export interface EventStudyHorizonStat {
+  n: number;
+  avgRetPct: number | null;
+  medRetPct: number | null;
+  winRatePct: number | null;
+}
+
+export interface EventStudyCategoryStat {
+  category: string;
+  label: string;
+  swimlane: string;
+  sampleCount: number;
+  horizons: {
+    "1h": EventStudyHorizonStat;
+    "4h": EventStudyHorizonStat;
+    "24h": EventStudyHorizonStat;
+    "7d": EventStudyHorizonStat;
+  };
+  mfe24hAvgPct: number | null;
+  mae24hAvgPct: number | null;
+  mfe7dAvgPct: number | null;
+  mae7dAvgPct: number | null;
+  volAmpRatio: number | null;
+  medianPeakHours: number | null;
+  calibratedLeadMinutes: number;
+  calibratedDecayMinutes: number;
+  isCalibrated: boolean;
+}
+
+export interface EventStudyOutcomeItem {
+  eventId: string;
+  category: string;
+  categoryLabel: string;
+  swimlane: string;
+  source: string;
+  title: string;
+  symbol: string;
+  market: string;
+  eventAt: string;
+  eventTs: number;
+  direction: number;
+  severity: string;
+  anchorPrice: number;
+  resolution: string;
+  ret1hPct: number | null;
+  ret4hPct: number | null;
+  ret24hPct: number | null;
+  ret7dPct: number | null;
+  mfe24hPct: number | null;
+  mae24hPct: number | null;
+  mfe7dPct: number | null;
+  mae7dPct: number | null;
+  volAmpRatio: number | null;
+  peakHours: number | null;
+}
+
+export interface EventStudyData {
+  available: boolean;
+  asOf: string | null;
+  summary: {
+    eventsScanned: number;
+    outcomesComputed: number;
+    calibratedCategories: number;
+    totalCategories: number;
+    phase4LastEmitDate?: string | null;
+    phase4LastBatch?: string | null;
+  };
+  categories: EventStudyCategoryStat[];
+  recentOutcomes: EventStudyOutcomeItem[];
 }
 
 export interface DryRunPortfolioData {
@@ -607,6 +807,7 @@ export interface TimetableData {
   priceOverlay: Record<string, Array<[number, number]>>;
   priceOverlayDaily?: Record<string, Array<[number, number]>>;
   upcomingHighlights: UpcomingHighlight[];
+  calibratedEventsCount?: number;
 }
 
 export interface SmartMoneyOverviewData {

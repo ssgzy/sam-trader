@@ -31,7 +31,15 @@ FREQTRADE_READ_ENDPOINTS = frozenset(
     }
 )
 EXPECTED_CONTAINERS = frozenset(
-    {"sam-freqtrade", "sam-dashboard", "sam-dashboard-api", "sam-freqtrade-read-proxy"}
+    {
+        "sam-freqtrade",
+        "sam-dashboard",
+        "sam-dashboard-api",
+        "sam-freqtrade-read-proxy",
+        "sam-research-api",
+        "sam-smartmoney-api",
+        "sam-agent-api",
+    }
 )
 DOCKER_STATUS_PATH = Path("/runtime/docker-status.json")
 SAFETY = {

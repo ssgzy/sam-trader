@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Iterable, Sequence
+from zoneinfo import ZoneInfo
 
 import duckdb
 
 from .config import Settings
 from .snapshot import SnapshotManifest, utc_now
+
+NY_TZ = ZoneInfo("America/New_York")
+WEEKEND_EXEMPT_EQUITY_DATASETS = frozenset({("yahoo_finance_public", "market_bars")})
 
 
 PUBLIC_DATASETS = (
@@ -84,6 +88,30 @@ def _as_datetime(value: Any) -> datetime | None:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+def _ny_weekend_overlap_seconds(start: datetime, end: datetime) -> int:
+    """Return exact seconds within [start, end] that fall on Sat/Sun in America/New_York."""
+    if end <= start:
+        return 0
+    start_ny = start.astimezone(NY_TZ)
+    end_ny = end.astimezone(NY_TZ)
+    if (end_ny.date() - start_ny.date()).days > 3650:
+        return 0
+    overlap = 0.0
+    cur = start_ny.date()
+    end_date = end_ny.date()
+    while cur <= end_date:
+        if cur.weekday() >= 5:
+            day_start = datetime(cur.year, cur.month, cur.day, 0, 0, tzinfo=NY_TZ)
+            next_day = cur + timedelta(days=1)
+            day_end = datetime(next_day.year, next_day.month, next_day.day, 0, 0, tzinfo=NY_TZ)
+            seg_start = max(start_ny, day_start)
+            seg_end = min(end_ny, day_end)
+            if seg_end > seg_start:
+                overlap += (seg_end - seg_start).total_seconds()
+        cur += timedelta(days=1)
+    return int(overlap)
 
 
 class ResearchReadModel:
@@ -226,6 +254,7 @@ class ResearchReadModel:
         source_rows = self._source_rows()
         provenance: list[dict[str, Any]] = []
         latest_candidates: list[datetime] = []
+        effective_ages: list[int] = []
         unhealthy: set[str] = set()
         observed_sources: set[str] = set()
 
@@ -248,7 +277,20 @@ class ResearchReadModel:
             observed = _as_datetime(row.get("observedAt"))
             candidate = last_event or last_success or observed
             if candidate is not None:
-                latest_candidates.append(min(candidate, self.cutoff))
+                clamped = min(candidate, self.cutoff)
+                latest_candidates.append(clamped)
+                raw_age = max(0, int((generated_at - clamped).total_seconds()))
+                if (source, dataset) in WEEKEND_EXEMPT_EQUITY_DATASETS:
+                    wknd = _ny_weekend_overlap_seconds(clamped, generated_at)
+                    eff_age = max(0, raw_age - wknd)
+                    # Still enforce collector liveness (daily collector runs every day)
+                    obs_ref = last_success or observed
+                    if obs_ref is not None:
+                        obs_age = max(0, int((generated_at - min(obs_ref, self.cutoff)).total_seconds()))
+                        eff_age = max(eff_age, obs_age)
+                    effective_ages.append(eff_age)
+                else:
+                    effective_ages.append(raw_age)
             provenance.append(
                 {
                     "source": source,
@@ -270,9 +312,10 @@ class ResearchReadModel:
                 unhealthy.add(f"dataset:{dataset}")
 
         # Research freshness is bounded by the oldest required observed dataset;
-        # a fresh ticker or instrument record must not mask stale daily bars.
+        # a fresh ticker or instrument record must not mask stale daily bars, while
+        # US equity daily bars exclude non-trading NY weekend hours.
         as_of = min(latest_candidates, default=self.manifest.created_at)
-        age_seconds = max(0, int((generated_at - as_of).total_seconds()))
+        age_seconds = max(effective_ages) if effective_ages else max(0, int((generated_at - as_of).total_seconds()))
         explicit_stale = any(item.get("state") == "partial" for item in provenance)
         stale = explicit_stale or age_seconds > self.settings.max_stale_seconds
         freshness_state = "stale" if stale else "fresh"
@@ -802,46 +845,77 @@ class ResearchReadModel:
             "ingested_at",
         )
         case_key = "outcome_id" if "outcome_id" in self._columns_by_table["historical_outcomes"] else "fact_id"
-        clauses = ["h.available_at <= ?", "h.outcome_time <= ?"]
-        parameters: list[Any] = [self.cutoff, self.cutoff]
+        cte_parts = [
+            f"""
+            ranked_outcomes AS (
+                SELECT *, ROW_NUMBER() OVER (
+                    PARTITION BY {case_key}
+                    ORDER BY available_at DESC, ingested_at DESC, fact_id DESC
+                ) AS revision_rank
+                FROM historical_outcomes
+                WHERE available_at <= ? AND outcome_time <= ?
+            )
+            """
+        ]
+        cte_params: list[Any] = [self.cutoff, self.cutoff]
+        clauses = ["h.revision_rank = 1"]
+        where_params: list[Any] = []
         if symbol is not None:
             clauses.append("UPPER(h.symbol) = UPPER(?)")
-            parameters.append(symbol)
+            where_params.append(symbol)
         if horizon_days is not None:
             clauses.append("h.horizon_days = ?")
-            parameters.append(horizon_days)
+            where_params.append(horizon_days)
 
         join = ""
-        event_type_select = "NULL AS \"eventType\""
+        event_type_select = 'NULL AS "eventType"'
         if "event_type" in self._columns_by_table["historical_outcomes"]:
-            event_type_select = "h.event_type AS \"eventType\""
+            event_type_select = 'h.event_type AS "eventType"'
             if event_type is not None:
                 clauses.append("LOWER(h.event_type) = LOWER(?)")
-                parameters.append(event_type)
+                where_params.append(event_type)
         elif self.has_table("news_events") and {
             "fact_id",
             "event_type",
             "available_at",
+            "ingested_at",
         }.issubset(self._columns_by_table["news_events"]):
-            join = " LEFT JOIN news_events n ON n.fact_id = h.origin_event_id AND n.available_at <= ?"
-            parameters.insert(0, self.cutoff)
-            event_type_select = "n.event_type AS \"eventType\""
+            news_key = "news_id" if "news_id" in self._columns_by_table["news_events"] else "fact_id"
+            cte_parts.append(
+                f"""
+                ranked_news AS (
+                    SELECT {news_key} AS join_event_id, event_type,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY {news_key}
+                               ORDER BY available_at DESC, ingested_at DESC, fact_id DESC
+                           ) AS revision_rank
+                    FROM news_events
+                    WHERE available_at <= ?
+                )
+                """
+            )
+            cte_params.append(self.cutoff)
+            join = " LEFT JOIN ranked_news n ON n.join_event_id = h.origin_event_id AND n.revision_rank = 1"
+            event_type_select = 'n.event_type AS "eventType"'
             if event_type is not None:
                 clauses.append("LOWER(n.event_type) = LOWER(?)")
-                parameters.append(event_type)
+                where_params.append(event_type)
         elif event_type is not None:
             raise DatasetUnavailable("news_events")
 
+        cte_sql = "WITH " + ", ".join(cte_parts)
         where = " AND ".join(clauses)
+        parameters = [*cte_params, *where_params]
         total = int(
             self._scalar(
-                f"SELECT COUNT(*) AS total FROM historical_outcomes h{join} WHERE {where}",
+                f"{cte_sql} SELECT COUNT(*) AS total FROM ranked_outcomes h{join} WHERE {where}",
                 parameters,
             )
             or 0
         )
         items = self._fetch(
             f"""
+            {cte_sql}
             SELECT
                 h.{case_key} AS "caseId",
                 h.origin_event_id AS "eventId",
@@ -853,7 +927,7 @@ class ResearchReadModel:
                 h.return_pct AS "returnPct",
                 h.max_drawdown_pct AS "maxDrawdownPct",
                 h.source
-            FROM historical_outcomes h
+            FROM ranked_outcomes h
             {join}
             WHERE {where}
             ORDER BY h.anchor_time DESC, h.horizon_days, h.fact_id

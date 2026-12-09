@@ -46,10 +46,12 @@ docker run --rm -it --name sam-dashboard-dev \
 | 研究数据 API | `sam-research-api` | 内部 `:8002` | 只读挂载 `/srv/sam-trader-data`，服务 `/api/research/*` |
 | Smart Money API | `sam-smartmoney-api` | 内部 `:8003` | 只读挂载 `/run/user/1000/sam-smartmoney`（内存盘），服务 `/api/smart-money/*`（含美股与 Timetable） |
 | Docker 状态采集 | `sam-dashboard-docker-status.timer` | 每 15s | 写入 `dashboard-api/runtime/docker-status.json` |
-| Smart Money 投影 | `sam-smartmoney-export.timer` | 每 60s | 只读查询 6 个 SQLite（含 `equities.db`）+ TG + Freqtrade 库，写入 tmpfs 零伤卡 |
-| 美股盘中 1h 采集 | `sam-equities-intraday.timer` | 每 15m | 拉取 26 标的美股与 BTC/ETH 1h 曲线写入 `market-intel/data/equities.db`（自选编辑：`market-intel/watchlist.json`） |
-| 美股日线与冷归档 | `sam-equities-daily.timer` | 每日 `02:05` | 拉取 6mo 日线、Nasdaq 财报、宏观/Deribit 日程，并生成 Phase 4 冷批次供 `02:17` 入库 |
-| 研究快照刷新 | `sam-research-refresh.timer` | 每日 `02:17` | 采集 → 离线入库（加密 + 美股）→ DuckDB 物化 → 原子切换 `CURRENT.json` |
+| Smart Money 投影 | `sam-smartmoney-export.timer` | 每 60s | 只读查询全部 SQLite（含 `equities.db`、`intel_hot.sqlite`、`event_study.sqlite`）+ Freqtrade 库，写入 tmpfs 零伤卡 |
+| 美股盘中 1h 采集 | `sam-equities-intraday.timer` | 每 15m | 拉取 26 标的美股与 8 核心加密 1h 曲线写入 `market-intel/data/equities.db`（自选编辑：`market-intel/watchlist.json`） |
+| 可插拔新闻采集 | `sam-intel-ingestor.timer` | 每 15m | 采集零密钥公共新闻（Yahoo 标的快讯 + Fed/SEC/Crypto RSS）及商业热插拔源写入 `market-intel/data/intel_hot.sqlite` |
+| Event Study 引擎 | `sam-event-study.timer` | 每 30m (`*:20,50`) | 回算全源事件多窗口收益与 MFE/MAE 写入 `event_study.sqlite`，并于 `08:20` 生成 Phase 4 冷批次 |
+| 美股日线与冷归档 | `sam-equities-daily.timer` | 每日 `08:15` | 美股收盘后拉取 6mo 日线、Nasdaq 财报、宏观/Deribit 日程，并生成 Phase 4 冷批次供 `08:30` 入库 |
+| 研究快照刷新 | `sam-research-refresh.timer` | 每日 `08:30` | 采集 → 离线入库（加密 + 美股 + Event Study）→ DuckDB 物化 → 原子切换 `CURRENT.json` |
 
 ### 常用排障指令
 ```bash

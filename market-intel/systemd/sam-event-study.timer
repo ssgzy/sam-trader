@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Sam Trader Event Study engine every 30 minutes (at :20 and :50)
+
+[Timer]
+OnCalendar=*-*-* *:20,50:00
+AccuracySec=1min
+Persistent=true
+Unit=sam-event-study.service
+
+[Install]
+WantedBy=timers.target

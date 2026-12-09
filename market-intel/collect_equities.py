@@ -3,8 +3,8 @@
 
 Runs on the host as unprivileged user (pure Python 3.11+ standard library, zero API keys):
   - Hot store: /srv/sam-trader/market-intel/data/equities.db (SQLite WAL, ~3 MB)
-    * intraday mode (every 15m): 1h bars for overlay equities + BTC/ETH + latest quotes
-    * daily mode (daily 02:05): 6mo 1d bars for 26 watchlist equities, technical & cross-market
+    * intraday mode (every 15m): 1h bars for overlay equities + 8 core crypto coins + latest quotes
+    * daily mode (daily 08:15 CST): 6mo 1d bars for 26 watchlist equities, technical & cross-market
       metrics (1D/5D/20D, RSI14, SMA20/50, 20D vol, VolRatio, RS vs SPY, 30D BTC corr),
       Nasdaq earnings calendar (past 7d + next 14d, watchlist + >=$50B), official US macro
       calendar, and Deribit weekly/monthly BTC/ETH options expiries.
@@ -28,6 +28,7 @@ import urllib.request
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -39,6 +40,9 @@ USER_AGENT = "Mozilla/5.0 (X11; Linux aarch64) SamTraderMarketIntel/2.0"
 YAHOO_ORIGIN = "https://query1.finance.yahoo.com"
 NASDAQ_ORIGIN = "https://api.nasdaq.com"
 BINANCE_ORIGIN = "https://data-api.binance.vision"
+HYPERLIQUID_API = "https://api.hyperliquid.xyz/info"
+ET_TZ = ZoneInfo("America/New_York")
+CORE_CRYPTO_COINS = ("BTC", "ETH", "SOL", "HYPE", "ZEC", "DOGE", "SUI", "TRX")
 
 
 def utc_now() -> datetime:
@@ -78,7 +82,7 @@ def http_get_bytes(url: str, timeout: float = 10.0) -> bytes:
 
 
 def canonical_json_bytes(value: Any) -> bytes:
-    return json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
 
 
 def sha256_bytes(raw: bytes) -> str:
@@ -308,30 +312,77 @@ def parse_market_cap(raw: str | None) -> float | None:
     return val
 
 
+def fetch_hyperliquid_candles(coin: str, interval: str, days: int) -> list[dict[str, Any]]:
+    now_ms = int(time.time() * 1000)
+    payload = json.dumps(
+        {
+            "type": "candleSnapshot",
+            "req": {
+                "coin": coin,
+                "interval": interval,
+                "startTime": now_ms - days * 86400_000,
+                "endTime": now_ms,
+            },
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        HYPERLIQUID_API,
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+    )
+    with urllib.request.urlopen(req, timeout=12.0) as resp:
+        data = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
+    return data if isinstance(data, list) else []
+
+
 def collect_crypto_1h(con: sqlite3.Connection) -> int:
     inserted = 0
-    for sym, pair in (("BTC", "BTCUSDT"), ("ETH", "ETHUSDT"), ("SOL", "SOLUSDT")):
+    for sym in CORE_CRYPTO_COINS:
+        pair = f"{sym}USDT"
+        batch = []
         url = f"{BINANCE_ORIGIN}/api/v3/klines?symbol={pair}&interval=1h&limit=1000"
         try:
             raw = http_get_bytes(url, timeout=10.0)
             rows = json.loads(raw.decode("utf-8"))
+            if isinstance(rows, list):
+                for k in rows:
+                    if not isinstance(k, list) or len(k) < 6:
+                        continue
+                    ts = int(k[0]) // 1000
+                    o, h, l, c, v = (safe_float(k[1]), safe_float(k[2]), safe_float(k[3]), safe_float(k[4]), safe_float(k[5]))
+                    if None in (o, h, l, c, v):
+                        continue
+                    batch.append((sym, "crypto", ts, o, h, l, c, v))
         except Exception:
-            continue
-        batch = []
-        for k in rows:
-            if not isinstance(k, list) or len(k) < 6:
+            batch = []
+
+        if not batch:
+            try:
+                hl_rows = fetch_hyperliquid_candles(sym, "1h", days=60)
+                for k in hl_rows:
+                    if not isinstance(k, dict):
+                        continue
+                    ts = int(k.get("t", 0)) // 1000
+                    o, h, l, c, v = (
+                        safe_float(k.get("o")),
+                        safe_float(k.get("h")),
+                        safe_float(k.get("l")),
+                        safe_float(k.get("c")),
+                        safe_float(k.get("v")),
+                    )
+                    if ts <= 0 or None in (o, h, l, c, v):
+                        continue
+                    batch.append((sym, "crypto", ts, o, h, l, c, v))
+            except Exception:
                 continue
-            ts = int(k[0]) // 1000
-            o, h, l, c, v = (safe_float(k[1]), safe_float(k[2]), safe_float(k[3]), safe_float(k[4]), safe_float(k[5]))
-            if None in (o, h, l, c, v):
-                continue
-            batch.append((sym, "crypto", ts, o, h, l, c, v))
-        con.executemany(
-            "INSERT OR REPLACE INTO bars_1h(symbol, market, ts, open, high, low, close, volume) VALUES (?,?,?,?,?,?,?,?)",
-            batch,
-        )
-        inserted += len(batch)
-    # Retain up to 90 days of 1h bars for historical Timetable zooming
+
+        if batch:
+            con.executemany(
+                "INSERT OR REPLACE INTO bars_1h(symbol, market, ts, open, high, low, close, volume) VALUES (?,?,?,?,?,?,?,?)",
+                batch,
+            )
+            inserted += len(batch)
+    # Retain up to 90 days of 1h bars for historical Timetable zooming & Event Study
     cutoff = int(time.time()) - 90 * 86400
     con.execute("DELETE FROM bars_1h WHERE ts < ?", (cutoff,))
     con.commit()
@@ -339,27 +390,53 @@ def collect_crypto_1h(con: sqlite3.Connection) -> int:
 
 
 def collect_crypto_1d(con: sqlite3.Connection) -> dict[str, float]:
-    """Fetch 200d daily candles for BTC/ETH/SOL into bars_1d and return BTC close map."""
+    """Fetch 200d daily candles for all 8 core crypto coins into bars_1d and return BTC close map."""
     now_i = int(time.time())
     btc_out: dict[str, float] = {}
-    for sym, pair in (("BTC", "BTCUSDT"), ("ETH", "ETHUSDT"), ("SOL", "SOLUSDT")):
+    for sym in CORE_CRYPTO_COINS:
+        pair = f"{sym}USDT"
+        batch = []
         url = f"{BINANCE_ORIGIN}/api/v3/klines?symbol={pair}&interval=1d&limit=200"
         try:
             raw = http_get_bytes(url, timeout=10.0)
             rows = json.loads(raw.decode("utf-8"))
+            if isinstance(rows, list):
+                for k in rows:
+                    if not isinstance(k, list) or len(k) < 6:
+                        continue
+                    dt_str = datetime.fromtimestamp(int(k[0]) // 1000, tz=UTC).strftime("%Y-%m-%d")
+                    o, h, l, c, v = (safe_float(k[1]), safe_float(k[2]), safe_float(k[3]), safe_float(k[4]), safe_float(k[5]))
+                    if None in (o, h, l, c, v) or c <= 0:
+                        continue
+                    batch.append((sym, dt_str, o, h, l, c, v, "USD", "Binance", now_i))
+                    if sym == "BTC":
+                        btc_out[dt_str] = c
         except Exception:
-            continue
-        batch = []
-        for k in rows:
-            if not isinstance(k, list) or len(k) < 6:
+            batch = []
+
+        if not batch:
+            try:
+                hl_rows = fetch_hyperliquid_candles(sym, "1d", days=200)
+                for k in hl_rows:
+                    if not isinstance(k, dict):
+                        continue
+                    ts = int(k.get("t", 0)) // 1000
+                    o, h, l, c, v = (
+                        safe_float(k.get("o")),
+                        safe_float(k.get("h")),
+                        safe_float(k.get("l")),
+                        safe_float(k.get("c")),
+                        safe_float(k.get("v")),
+                    )
+                    if ts <= 0 or None in (o, h, l, c, v) or c <= 0:
+                        continue
+                    dt_str = datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
+                    batch.append((sym, dt_str, o, h, l, c, v, "USD", "Hyperliquid", now_i))
+                    if sym == "BTC":
+                        btc_out[dt_str] = c
+            except Exception:
                 continue
-            dt_str = datetime.fromtimestamp(int(k[0]) // 1000, tz=UTC).strftime("%Y-%m-%d")
-            o, h, l, c, v = (safe_float(k[1]), safe_float(k[2]), safe_float(k[3]), safe_float(k[4]), safe_float(k[5]))
-            if None in (o, h, l, c, v) or c <= 0:
-                continue
-            batch.append((sym, dt_str, o, h, l, c, v, "USD", "Binance", now_i))
-            if sym == "BTC":
-                btc_out[dt_str] = c
+
         if batch:
             con.executemany(
                 """
@@ -622,13 +699,20 @@ def emit_phase4_staging_batch(
     today_utc = collected_at.date()
     envelopes: list[dict[str, Any]] = []
     counts = {"instruments": 0, "market_bars": 0, "market_metrics": 0, "source_state": 0}
-    last_bar_close_iso: str | None = None
+    last_bar_close_dt: datetime | None = None
 
     for sym in symbols_ordered:
         meta = meta_by_sym.get(sym, {})
         bars = bars_by_sym.get(sym, [])
-        # Keep only strictly closed daily bars (date < today UTC) up to last 14 trading days for microSD budget
-        closed_bars = [b for b in bars if b["date"] < today_utc.isoformat()][-14:]
+        # Keep strictly closed US regular session daily bars (close_dt <= collected_at) up to last 14 sessions
+        closed_bars: list[tuple[dict[str, Any], datetime, datetime]] = []
+        for b in bars:
+            d = date.fromisoformat(b["date"])
+            open_dt = datetime(d.year, d.month, d.day, 9, 30, tzinfo=ET_TZ).astimezone(UTC)
+            close_dt = datetime(d.year, d.month, d.day, 16, 0, tzinfo=ET_TZ).astimezone(UTC)
+            if close_dt <= collected_at:
+                closed_bars.append((b, open_dt, close_dt))
+        closed_bars = closed_bars[-14:]
         if not closed_bars:
             continue
         exchange = str(meta.get("fullExchangeName") or meta.get("exchangeName") or "US")[:64]
@@ -653,12 +737,12 @@ def emit_phase4_staging_batch(
         envelopes.append({"dataset": "instruments", "record": inst_rec})
         counts["instruments"] += 1
 
-        for b in closed_bars:
-            d = date.fromisoformat(b["date"])
-            open_iso = f"{d.isoformat()}T13:30:00Z"
-            close_iso = f"{d.isoformat()}T20:00:00Z"
-            if last_bar_close_iso is None or close_iso > last_bar_close_iso:
-                last_bar_close_iso = close_iso
+        for b, open_dt, close_dt in closed_bars:
+            d_iso = b["date"]
+            open_iso = iso_z(open_dt)
+            close_iso = iso_z(close_dt)
+            if last_bar_close_dt is None or close_dt > last_bar_close_dt:
+                last_bar_close_dt = close_dt
             bar_rec = {
                 "symbol": sym,
                 "asset_class": "equity",
@@ -675,7 +759,7 @@ def emit_phase4_staging_batch(
                 "close": f"{b['close']:.4f}",
                 "volume": f"{b['volume']:.2f}",
                 "source": "yahoo_finance_public",
-                "source_record_id": f"yahoo-bar-1d:{sym}:{d.isoformat()}",
+                "source_record_id": f"yahoo-bar-1d:{sym}:{d_iso}",
                 "ingested_at": collected_iso,
                 "schema_version": 1,
             }
@@ -715,11 +799,13 @@ def emit_phase4_staging_batch(
     if counts["market_bars"] == 0:
         raise RuntimeError("No closed US equity bars available for Phase 4 emission")
 
-    for ds_name, event_iso in (
-        ("instruments", collected_iso),
-        ("market_bars", last_bar_close_iso or collected_iso),
-        ("market_metrics", collected_iso),
+    for ds_name, event_dt in (
+        ("instruments", collected_at),
+        ("market_bars", last_bar_close_dt or collected_at),
+        ("market_metrics", collected_at),
     ):
+        event_iso = iso_z(event_dt)
+        freshness_s = max(0, int((collected_at - event_dt).total_seconds()))
         ss_rec = {
             "source": "yahoo_finance_public",
             "dataset_name": ds_name,
@@ -729,7 +815,7 @@ def emit_phase4_staging_batch(
             "available_at": collected_iso,
             "last_success_at": collected_iso,
             "last_event_time": event_iso,
-            "freshness_seconds": 0,
+            "freshness_seconds": freshness_s,
             "error_count": 0,
             "message": f"Collected {counts[ds_name]} US equity rows for {ds_name}",
             "source_record_id": f"yahoo-state:{ds_name}:{today_utc.isoformat()}",

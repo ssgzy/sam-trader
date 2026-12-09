@@ -1,0 +1,20 @@
+[Unit]
+Description=Compute Sam Trader Event Study hot SQLite cache and daily Phase 4 archive batch
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/sam-trader/market-intel
+ExecStart=/usr/bin/python3 -I /srv/sam-trader/market-intel/event_study.py --emit-phase4-daily
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/sammier/hermes-work/aoying-tracker /home/sammier/hermes-work/tg-watch /srv/sam-trader/market-intel/data /srv/sam-trader-data/staging/incoming /srv/sam-trader-data/receipts/incoming
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+TimeoutStartSec=90s
+
+[Install]
+WantedBy=default.target
