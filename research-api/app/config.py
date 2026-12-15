@@ -67,7 +67,7 @@ class Settings:
             ),
             verify_sha256=_env_flag("SAM_RESEARCH_VERIFY_SHA256", True),
             max_pointer_bytes=_bounded_int(
-                "SAM_RESEARCH_MAX_POINTER_BYTES", 65_536, 1_024, 1_048_576
+                "SAM_RESEARCH_MAX_POINTER_BYTES", 65_536, 1_024, 8_388_608
             ),
             expected_sources=_csv("SAM_RESEARCH_EXPECTED_SOURCES", ()),
             allowed_hosts=_csv(

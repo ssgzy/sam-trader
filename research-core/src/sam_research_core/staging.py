@@ -349,6 +349,12 @@ class StagingConsumer:
             self._validate_yahoo_equity_receipt(receipt, digest)
         elif source == "sam_event_study_local":
             self._validate_event_study_receipt(receipt, digest)
+        elif source == "sec_edgar_public":
+            self._validate_sec_edgar_receipt(receipt, digest)
+        elif source == "hkex_public":
+            self._validate_hkex_receipt(receipt, digest)
+        elif source == "news_public":
+            self._validate_news_public_receipt(receipt, digest)
         else:
             raise ManifestError("unexpected v1 source")
 
@@ -595,7 +601,7 @@ class StagingConsumer:
         coverage = _expect_exact_keys(receipt["coverage"], _COVERAGE_KEYS, "coverage")
         symbols = coverage["symbols"]
         normalized = coverage["normalized_symbols"]
-        symbol_re = re.compile(r"^[A-Z][A-Z0-9./-]{0,19}\Z")
+        symbol_re = re.compile(r"^[A-Z0-9][A-Z0-9./-]{0,19}\Z")
         if (
             not isinstance(symbols, list)
             or not (1 <= len(symbols) <= 80)
@@ -658,6 +664,281 @@ class StagingConsumer:
             "trading_capability": "none",
         }:
             raise ManifestError("event study receipt provenance violates local read-only contract")
+
+    def _validate_sec_edgar_receipt(self, receipt: dict[str, Any], digest: str) -> None:
+        if receipt["batch_id"] != f"sec-edgar-public-{digest}":
+            raise ManifestError("batch_id must bind to the staging digest")
+        if receipt["provider"] != "SEC EDGAR":
+            raise ManifestError("unexpected sec_edgar provider")
+        if receipt["origin"] != "https://data.sec.gov":
+            raise ManifestError("unexpected sec_edgar origin")
+
+        contract = _expect_exact_keys(
+            receipt["normalization_contract"], _CONTRACT_KEYS, "normalization_contract"
+        )
+        if contract != {"name": "sam-research-core", "schema_version": SCHEMA_VERSION}:
+            raise ManifestError("unsupported normalization contract")
+        collected_at = parse_timestamp(receipt["collected_at"], "collected_at")
+        if not isinstance(receipt["collected_at"], str) or not receipt["collected_at"].endswith("Z"):
+            raise ManifestError("collected_at must be a UTC ISO-8601 timestamp ending in Z")
+        if collected_at > utc_now() + timedelta(seconds=self.staging_policy.max_future_seconds):
+            raise ManifestError("collected_at is materially in the future")
+
+        coverage = _expect_exact_keys(receipt["coverage"], _COVERAGE_KEYS, "coverage")
+        symbols = coverage["symbols"]
+        normalized = coverage["normalized_symbols"]
+        ticker_re = re.compile(r"^[A-Z][A-Z0-9.-]{0,9}\Z")
+        if (
+            not isinstance(symbols, list)
+            or not (1 <= len(symbols) <= 60)
+            or any(not isinstance(s, str) or not ticker_re.fullmatch(s) for s in symbols)
+            or len(symbols) != len(set(symbols))
+        ):
+            raise ManifestError("sec_edgar coverage.symbols must contain 1..60 unique valid US tickers")
+        if not isinstance(normalized, dict) or normalized != {s: s for s in symbols}:
+            raise ManifestError("sec_edgar normalized_symbols must map each ticker to itself")
+        if coverage["kline_interval"] != "filing" or coverage["ticker_window"] != "edgar-xbrl":
+            raise ManifestError("unexpected sec_edgar market windows")
+        _positive_int(coverage["lookback_days"], "lookback_days", maximum=1460)
+
+        records = _expect_exact_keys(receipt["records"], _RECORD_KEYS, "records")
+        total = _positive_int(records["total"], "records.total", self.staging_policy.max_records)
+        by_dataset = records["by_dataset"]
+        allowed_sec_datasets = frozenset({"instruments", "fundamentals", "news_events", "source_state"})
+        if not isinstance(by_dataset, dict) or not by_dataset or not set(by_dataset).issubset(allowed_sec_datasets):
+            raise ManifestError("sec_edgar records.by_dataset contains a non-allowlisted dataset")
+        if "source_state" not in by_dataset:
+            raise ManifestError("sec_edgar batch must include source_state")
+        counts = {
+            dataset: _positive_int(count, f"records.by_dataset.{dataset}")
+            for dataset, count in by_dataset.items()
+        }
+        if sum(counts.values()) != total:
+            raise ManifestError("records.by_dataset does not sum to records.total")
+
+        staging = _expect_exact_keys(receipt["staging"], _STAGING_KEYS, "staging")
+        expected_batch = f"batch-{digest}.ndjson"
+        if staging["file"] != expected_batch or staging["sha256"] != digest:
+            raise ManifestError("staging fields must bind to the receipt digest")
+        _positive_int(staging["bytes"], "staging.bytes", self.staging_policy.max_batch_bytes)
+
+        responses = receipt["responses"]
+        if not isinstance(responses, list) or not (1 <= len(responses) <= 120):
+            raise ManifestError("sec_edgar responses must contain 1..120 SEC API evidence items")
+        sec_path_re = re.compile(r"^/(?:submissions|api/xbrl/companyfacts)/CIK\d{10}\.json\Z")
+        symbol_set = set(symbols)
+        for index, response in enumerate(responses):
+            item = _expect_exact_keys(response, _RESPONSE_KEYS, f"responses[{index}]")
+            symbol = _nonblank(item["symbol"], f"responses[{index}].symbol")
+            endpoint = _nonblank(item["endpoint"], f"responses[{index}].endpoint")
+            request_path = _nonblank(item["request_path"], f"responses[{index}].request_path")
+            if symbol not in symbol_set:
+                raise ManifestError("sec_edgar response symbol is outside coverage")
+            parsed_path = urlsplit(request_path)
+            if (
+                endpoint != request_path
+                or parsed_path.scheme
+                or parsed_path.netloc
+                or parsed_path.query
+                or parsed_path.fragment
+                or not sec_path_re.fullmatch(endpoint)
+            ):
+                raise ManifestError("sec_edgar response endpoint/path violates allowlist")
+            if not isinstance(item["sha256"], str) or not re.fullmatch(_DIGEST, item["sha256"]):
+                raise ManifestError("response sha256 must be lowercase 64-hex")
+            _positive_int(item["bytes"], f"responses[{index}].bytes")
+
+        provenance = _expect_exact_keys(receipt["provenance"], _PROVENANCE_KEYS, "provenance")
+        if provenance != {
+            "authority": "official_sec_edgar_public_api",
+            "authentication": "none",
+            "trading_capability": "none",
+        }:
+            raise ManifestError("sec_edgar receipt provenance violates the public read-only contract")
+
+    def _validate_hkex_receipt(self, receipt: dict[str, Any], digest: str) -> None:
+        if receipt["batch_id"] != f"hkex-public-{digest}":
+            raise ManifestError("batch_id must bind to the staging digest")
+        if receipt["provider"] != "HKEX via Yahoo Finance":
+            raise ManifestError("unexpected hkex provider")
+        if receipt["origin"] != "https://query1.finance.yahoo.com":
+            raise ManifestError("unexpected hkex origin")
+
+        contract = _expect_exact_keys(
+            receipt["normalization_contract"], _CONTRACT_KEYS, "normalization_contract"
+        )
+        if contract != {"name": "sam-research-core", "schema_version": SCHEMA_VERSION}:
+            raise ManifestError("unsupported normalization contract")
+        collected_at = parse_timestamp(receipt["collected_at"], "collected_at")
+        if not isinstance(receipt["collected_at"], str) or not receipt["collected_at"].endswith("Z"):
+            raise ManifestError("collected_at must be a UTC ISO-8601 timestamp ending in Z")
+        if collected_at > utc_now() + timedelta(seconds=self.staging_policy.max_future_seconds):
+            raise ManifestError("collected_at is materially in the future")
+
+        coverage = _expect_exact_keys(receipt["coverage"], _COVERAGE_KEYS, "coverage")
+        symbols = coverage["symbols"]
+        normalized = coverage["normalized_symbols"]
+        hkex_re = re.compile(r"^\d{4}\.HK\Z")
+        if (
+            not isinstance(symbols, list)
+            or not (1 <= len(symbols) <= 40)
+            or any(not isinstance(s, str) or not hkex_re.fullmatch(s) for s in symbols)
+            or len(symbols) != len(set(symbols))
+        ):
+            raise ManifestError("hkex coverage.symbols must contain 1..40 unique valid HKEX tickers")
+        if not isinstance(normalized, dict) or normalized != {s: s for s in symbols}:
+            raise ManifestError("hkex normalized_symbols must map each ticker to itself")
+        if coverage["kline_interval"] != "1d" or coverage["ticker_window"] != "1d-close":
+            raise ManifestError("unexpected hkex market windows")
+        _positive_int(coverage["lookback_days"], "lookback_days", maximum=30)
+
+        records = _expect_exact_keys(receipt["records"], _RECORD_KEYS, "records")
+        total = _positive_int(records["total"], "records.total", self.staging_policy.max_records)
+        by_dataset = records["by_dataset"]
+        allowed_hkex_datasets = frozenset(
+            {"instruments", "market_bars", "market_metrics", "news_events", "source_state"}
+        )
+        if not isinstance(by_dataset, dict) or not by_dataset or not set(by_dataset).issubset(allowed_hkex_datasets):
+            raise ManifestError("hkex records.by_dataset contains a non-allowlisted dataset")
+        if "source_state" not in by_dataset:
+            raise ManifestError("hkex batch must include source_state")
+        counts = {
+            dataset: _positive_int(count, f"records.by_dataset.{dataset}")
+            for dataset, count in by_dataset.items()
+        }
+        if sum(counts.values()) != total:
+            raise ManifestError("records.by_dataset does not sum to records.total")
+
+        staging = _expect_exact_keys(receipt["staging"], _STAGING_KEYS, "staging")
+        expected_batch = f"batch-{digest}.ndjson"
+        if staging["file"] != expected_batch or staging["sha256"] != digest:
+            raise ManifestError("staging fields must bind to the receipt digest")
+        _positive_int(staging["bytes"], "staging.bytes", self.staging_policy.max_batch_bytes)
+
+        responses = receipt["responses"]
+        if not isinstance(responses, list) or not (len(symbols) <= len(responses) <= len(symbols) * 2):
+            raise ManifestError("hkex responses must include chart (and optional RSS) evidence per symbol")
+        chart_symbols: list[str] = []
+        symbol_set = set(symbols)
+        for index, response in enumerate(responses):
+            item = _expect_exact_keys(response, _RESPONSE_KEYS, f"responses[{index}]")
+            symbol = _nonblank(item["symbol"], f"responses[{index}].symbol")
+            endpoint = _nonblank(item["endpoint"], f"responses[{index}].endpoint")
+            request_path = _nonblank(item["request_path"], f"responses[{index}].request_path")
+            if symbol not in symbol_set:
+                raise ManifestError("hkex response symbol is outside coverage")
+            parsed_path = urlsplit(request_path)
+            if parsed_path.scheme or parsed_path.netloc or parsed_path.fragment or parsed_path.path != endpoint:
+                raise ManifestError("hkex response endpoint/path violates allowlist")
+            query = parse_qs(parsed_path.query, keep_blank_values=True, strict_parsing=True)
+            if endpoint == f"/v8/finance/chart/{symbol}":
+                if query.get("interval") != ["1d"]:
+                    raise ManifestError("hkex chart response interval must be 1d")
+                chart_symbols.append(symbol)
+            elif endpoint == "/rss/2.0/headline":
+                if query.get("s") != [symbol] or query.get("region") != ["HK"]:
+                    raise ManifestError("hkex rss response query violates allowlist")
+            else:
+                raise ManifestError("hkex response endpoint violates allowlist")
+            if not isinstance(item["sha256"], str) or not re.fullmatch(_DIGEST, item["sha256"]):
+                raise ManifestError("response sha256 must be lowercase 64-hex")
+            _positive_int(item["bytes"], f"responses[{index}].bytes")
+        if chart_symbols != symbols:
+            raise ManifestError("hkex chart responses must match coverage.symbols in order")
+
+        provenance = _expect_exact_keys(receipt["provenance"], _PROVENANCE_KEYS, "provenance")
+        if provenance != {
+            "authority": "public_hkex_market_data",
+            "authentication": "none",
+            "trading_capability": "none",
+        }:
+            raise ManifestError("hkex receipt provenance violates the public read-only contract")
+
+    def _validate_news_public_receipt(self, receipt: dict[str, Any], digest: str) -> None:
+        if receipt["batch_id"] != f"news-public-{digest}":
+            raise ManifestError("batch_id must bind to the staging digest")
+        if receipt["provider"] != "Sam Trader Public News":
+            raise ManifestError("unexpected news_public provider")
+        if receipt["origin"] != "local://sam-trader/market-intel/intel-hot":
+            raise ManifestError("unexpected news_public origin")
+
+        contract = _expect_exact_keys(
+            receipt["normalization_contract"], _CONTRACT_KEYS, "normalization_contract"
+        )
+        if contract != {"name": "sam-research-core", "schema_version": SCHEMA_VERSION}:
+            raise ManifestError("unsupported normalization contract")
+        collected_at = parse_timestamp(receipt["collected_at"], "collected_at")
+        if not isinstance(receipt["collected_at"], str) or not receipt["collected_at"].endswith("Z"):
+            raise ManifestError("collected_at must be a UTC ISO-8601 timestamp ending in Z")
+        if collected_at > utc_now() + timedelta(seconds=self.staging_policy.max_future_seconds):
+            raise ManifestError("collected_at is materially in the future")
+
+        coverage = _expect_exact_keys(receipt["coverage"], _COVERAGE_KEYS, "coverage")
+        symbols = coverage["symbols"]
+        normalized = coverage["normalized_symbols"]
+        symbol_re = re.compile(r"^[A-Z0-9][A-Z0-9./-]{0,19}\Z")
+        if (
+            not isinstance(symbols, list)
+            or not (1 <= len(symbols) <= 100)
+            or any(not isinstance(s, str) or not symbol_re.fullmatch(s) for s in symbols)
+            or len(symbols) != len(set(symbols))
+        ):
+            raise ManifestError("news_public coverage.symbols must contain 1..100 unique valid symbols")
+        if not isinstance(normalized, dict) or normalized != {s: s for s in symbols}:
+            raise ManifestError("news_public normalized_symbols must map each symbol to itself")
+        if coverage["kline_interval"] != "rss" or coverage["ticker_window"] != "public-news":
+            raise ManifestError("unexpected news_public market windows")
+        _positive_int(coverage["lookback_days"], "lookback_days", maximum=180)
+
+        records = _expect_exact_keys(receipt["records"], _RECORD_KEYS, "records")
+        total = _positive_int(records["total"], "records.total", self.staging_policy.max_records)
+        by_dataset = records["by_dataset"]
+        allowed_news_datasets = frozenset({"instruments", "news_events", "source_state"})
+        if not isinstance(by_dataset, dict) or not by_dataset or not set(by_dataset).issubset(allowed_news_datasets):
+            raise ManifestError("news_public records.by_dataset contains a non-allowlisted dataset")
+        if "source_state" not in by_dataset:
+            raise ManifestError("news_public batch must include source_state")
+        counts = {
+            dataset: _positive_int(count, f"records.by_dataset.{dataset}")
+            for dataset, count in by_dataset.items()
+        }
+        if sum(counts.values()) != total:
+            raise ManifestError("records.by_dataset does not sum to records.total")
+
+        staging = _expect_exact_keys(receipt["staging"], _STAGING_KEYS, "staging")
+        expected_batch = f"batch-{digest}.ndjson"
+        if staging["file"] != expected_batch or staging["sha256"] != digest:
+            raise ManifestError("staging fields must bind to the receipt digest")
+        _positive_int(staging["bytes"], "staging.bytes", self.staging_policy.max_batch_bytes)
+
+        responses = receipt["responses"]
+        if not isinstance(responses, list) or not (1 <= len(responses) <= 20):
+            raise ManifestError("news_public responses must contain 1..20 local audit evidence items")
+        for index, response in enumerate(responses):
+            item = _expect_exact_keys(response, _RESPONSE_KEYS, f"responses[{index}]")
+            _nonblank(item["symbol"], f"responses[{index}].symbol")
+            endpoint = _nonblank(item["endpoint"], f"responses[{index}].endpoint")
+            request_path = _nonblank(item["request_path"], f"responses[{index}].request_path")
+            parsed_path = urlsplit(request_path)
+            if (
+                endpoint != "/local/intel_hot"
+                or parsed_path.scheme
+                or parsed_path.netloc
+                or parsed_path.fragment
+                or parsed_path.path != "/local/intel_hot"
+            ):
+                raise ManifestError("news_public response endpoint/path violates allowlist")
+            if not isinstance(item["sha256"], str) or not re.fullmatch(_DIGEST, item["sha256"]):
+                raise ManifestError("response sha256 must be lowercase 64-hex")
+            _positive_int(item["bytes"], f"responses[{index}].bytes")
+
+        provenance = _expect_exact_keys(receipt["provenance"], _PROVENANCE_KEYS, "provenance")
+        if provenance != {
+            "authority": "public_rss_news_archive",
+            "authentication": "none",
+            "trading_capability": "none",
+        }:
+            raise ManifestError("news_public receipt provenance violates local read-only contract")
 
     def _parse_batch(
         self, raw_batch: bytes, receipt: dict[str, Any]

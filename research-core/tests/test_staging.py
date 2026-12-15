@@ -602,3 +602,456 @@ def test_event_study_local_staging_passes_all_duckdb_quality_gates(tmp_path: Pat
     assert manifest2["quality_summary"]["status"] == "pass"
     assert manifest2["row_counts"]["news_events"] == 1
     assert manifest2["row_counts"]["historical_outcomes"] == 1
+
+
+def test_sec_edgar_public_staging_fundamentals_filings_and_point_in_time(tmp_path: Path) -> None:
+    from sam_research_core.reader import ResearchStore
+
+    (tmp_path / "staging" / "incoming").mkdir(parents=True)
+    (tmp_path / "receipts" / "incoming").mkdir(parents=True)
+    (tmp_path / "receipts" / "processed").mkdir(parents=True)
+    collected_dt = utc_now().replace(microsecond=0)
+    collected = collected_dt.isoformat().replace("+00:00", "Z")
+    filed_dt = collected_dt - timedelta(days=10)
+    filed_iso = filed_dt.isoformat().replace("+00:00", "Z")
+    period_end = (filed_dt - timedelta(days=30)).date().isoformat()
+    period_start = (filed_dt - timedelta(days=120)).date().isoformat()
+
+    envelopes = [
+        {
+            "dataset": "instruments",
+            "record": {
+                "instrument_id": "equity:NVDA",
+                "symbol": "NVDA",
+                "name": "NVIDIA Corp.",
+                "asset_class": "equity",
+                "exchange": "Nasdaq",
+                "currency": "USD",
+                "active": True,
+                "effective_time": "2026-01-01T00:00:00Z",
+                "event_time": "2026-01-01T00:00:00Z",
+                "available_at": "2026-01-01T00:00:00Z",
+                "source": "sec_edgar_public",
+                "source_record_id": "sec-instrument:NVDA",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+        {
+            "dataset": "fundamentals",
+            "record": {
+                "symbol": "NVDA",
+                "asset_class": "equity",
+                "exchange": "Nasdaq",
+                "period_start": period_start,
+                "period_end": period_end,
+                "filed_at": filed_iso,
+                "event_time": filed_iso,
+                "available_at": filed_iso,
+                "fiscal_year": filed_dt.year,
+                "fiscal_quarter": 3,
+                "metric_name": "revenue",
+                "value": "35082000000.0000",
+                "unit": "USD",
+                "currency": "USD",
+                "source": "sec_edgar_public",
+                "source_record_id": f"sec-fund:NVDA:revenue:{period_end}:0001045810-26-000100",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+        {
+            "dataset": "fundamentals",
+            "record": {
+                "symbol": "NVDA",
+                "asset_class": "equity",
+                "exchange": "Nasdaq",
+                "period_start": period_start,
+                "period_end": period_end,
+                "filed_at": filed_iso,
+                "event_time": filed_iso,
+                "available_at": filed_iso,
+                "fiscal_year": filed_dt.year,
+                "fiscal_quarter": 3,
+                "metric_name": "gross_margin",
+                "value": "0.745000",
+                "unit": "ratio",
+                "currency": None,
+                "source": "sec_edgar_public",
+                "source_record_id": f"sec-fund:NVDA:gross_margin:{period_end}:0001045810-26-000100",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+        {
+            "dataset": "news_events",
+            "record": {
+                "news_id": "sec:0001045810-26-000100",
+                "symbol": "NVDA",
+                "entity": "NVIDIA CORP",
+                "title": "NVDA SEC Form 10-Q",
+                "content": "SEC EDGAR Form 10-Q accession=0001045810-26-000100",
+                "published_time": filed_iso,
+                "event_time": filed_iso,
+                "available_at": filed_iso,
+                "event_type": "interim_report",
+                "sentiment": "neutral",
+                "importance": "high",
+                "confidence": 0.95,
+                "language": "en",
+                "canonical_url": "https://www.sec.gov/Archives/edgar/data/1045810/000104581026000100/nvda-10q.htm",
+                "source": "sec_edgar_public",
+                "source_record_id": "sec-filing:NVDA:0001045810-26-000100",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+        {
+            "dataset": "source_state",
+            "record": {
+                "source": "sec_edgar_public",
+                "dataset_name": "fundamentals",
+                "status": "healthy",
+                "observed_at": collected,
+                "event_time": collected,
+                "available_at": collected,
+                "last_success_at": collected,
+                "last_event_time": filed_iso,
+                "freshness_seconds": 864000,
+                "error_count": 0,
+                "message": "Collected 2 SEC fundamentals",
+                "source_record_id": "sec-state:fundamentals:2026-12-15",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+    ]
+    envelopes.sort(key=lambda e: (e["dataset"], e["record"]["source"], e["record"]["source_record_id"]))
+    raw = b"".join(canonical_json_bytes(e) + b"\n" for e in envelopes)
+    digest = sha256_bytes(raw)
+    (tmp_path / "staging" / "incoming" / f"batch-{digest}.ndjson").write_bytes(raw)
+    receipt = {
+        "manifest_version": 1,
+        "batch_id": f"sec-edgar-public-{digest}",
+        "source": "sec_edgar_public",
+        "provider": "SEC EDGAR",
+        "origin": "https://data.sec.gov",
+        "normalization_contract": {"name": "sam-research-core", "schema_version": 1},
+        "collected_at": collected,
+        "coverage": {
+            "symbols": ["NVDA"],
+            "normalized_symbols": {"NVDA": "NVDA"},
+            "kline_interval": "filing",
+            "lookback_days": 730,
+            "ticker_window": "edgar-xbrl",
+        },
+        "records": {
+            "total": 5,
+            "by_dataset": {"instruments": 1, "fundamentals": 2, "news_events": 1, "source_state": 1},
+        },
+        "staging": {"file": f"batch-{digest}.ndjson", "sha256": digest, "bytes": len(raw)},
+        "responses": [
+            {
+                "endpoint": "/submissions/CIK0001045810.json",
+                "symbol": "NVDA",
+                "request_path": "/submissions/CIK0001045810.json",
+                "sha256": "a" * 64,
+                "bytes": 2048,
+            },
+            {
+                "endpoint": "/api/xbrl/companyfacts/CIK0001045810.json",
+                "symbol": "NVDA",
+                "request_path": "/api/xbrl/companyfacts/CIK0001045810.json",
+                "sha256": "b" * 64,
+                "bytes": 8192,
+            },
+        ],
+        "provenance": {
+            "authority": "official_sec_edgar_public_api",
+            "authentication": "none",
+            "trading_capability": "none",
+        },
+    }
+    receipt_path = tmp_path / "receipts" / "incoming" / f"receipt-{digest}.json"
+    receipt_path.write_bytes(canonical_json_bytes(receipt) + b"\n")
+
+    summary = StagingConsumer(tmp_path).consume()
+    assert summary.accepted_rows == 5
+    manifest = SnapshotMaterializer(tmp_path).materialize()
+    assert manifest["quality_summary"]["status"] == "pass"
+    assert manifest["row_counts"]["fundamentals"] == 2
+    assert manifest["row_counts"]["news_events"] == 1
+
+    # Point-in-time query: invisible 1 second before filed_at, visible at filed_at
+    store = ResearchStore(tmp_path)
+    before = (filed_dt - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    assert store.query_as_of("fundamentals", before, symbol="NVDA") == []
+    assert len(store.query_as_of("fundamentals", filed_iso, symbol="NVDA")) == 2
+
+    # Tampered SEC origin must fail closed
+    receipt["origin"] = "https://evil.example"
+    receipt_path.write_bytes(canonical_json_bytes(receipt) + b"\n")
+    with pytest.raises(ManifestError, match="origin"):
+        StagingConsumer(tmp_path).consume()
+
+
+def test_hkex_public_and_news_public_staging_pass_quality_gates(tmp_path: Path) -> None:
+    (tmp_path / "staging" / "incoming").mkdir(parents=True)
+    (tmp_path / "receipts" / "incoming").mkdir(parents=True)
+    (tmp_path / "receipts" / "processed").mkdir(parents=True)
+    collected_dt = utc_now().replace(microsecond=0)
+    collected = collected_dt.isoformat().replace("+00:00", "Z")
+    bar_close_dt = (collected_dt - timedelta(hours=4)).replace(minute=0, second=0)
+    bar_open_dt = bar_close_dt - timedelta(hours=6, minutes=30)
+    bar_open = bar_open_dt.isoformat().replace("+00:00", "Z")
+    bar_close = bar_close_dt.isoformat().replace("+00:00", "Z")
+
+    hk_envelopes = [
+        {
+            "dataset": "instruments",
+            "record": {
+                "instrument_id": "equity:0700.HK",
+                "symbol": "0700.HK",
+                "name": "Tencent Holdings",
+                "asset_class": "equity",
+                "exchange": "HKEX",
+                "currency": "HKD",
+                "active": True,
+                "effective_time": "2026-01-01T00:00:00Z",
+                "event_time": "2026-01-01T00:00:00Z",
+                "available_at": "2026-01-01T00:00:00Z",
+                "source": "hkex_public",
+                "source_record_id": "hkex-instrument:0700.HK",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+        {
+            "dataset": "market_bars",
+            "record": {
+                "symbol": "0700.HK",
+                "asset_class": "equity",
+                "exchange": "HKEX",
+                "interval": "1d",
+                "open_time": bar_open,
+                "close_time": bar_close,
+                "event_time": bar_close,
+                "available_at": bar_close,
+                "currency": "HKD",
+                "open": "350.0000",
+                "high": "355.0000",
+                "low": "344.0000",
+                "close": "345.4000",
+                "volume": "15000000.00",
+                "source": "hkex_public",
+                "source_record_id": "hkex-bar-1d:0700.HK:2026-12-15",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+        {
+            "dataset": "news_events",
+            "record": {
+                "news_id": "hkex:abc123",
+                "symbol": "0700.HK",
+                "entity": "Tencent Holdings",
+                "title": "Tencent announces share repurchase update",
+                "content": "HKEX buyback announcement",
+                "published_time": bar_close,
+                "event_time": bar_close,
+                "available_at": bar_close,
+                "event_type": "buyback",
+                "sentiment": "positive",
+                "importance": "high",
+                "confidence": 0.85,
+                "language": "en",
+                "canonical_url": "https://hk.finance.yahoo.com/news/tencent-buyback",
+                "source": "hkex_public",
+                "source_record_id": "hkex-ann:0700.HK:abc123",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+        {
+            "dataset": "source_state",
+            "record": {
+                "source": "hkex_public",
+                "dataset_name": "market_bars",
+                "status": "healthy",
+                "observed_at": collected,
+                "event_time": collected,
+                "available_at": collected,
+                "last_success_at": collected,
+                "last_event_time": bar_close,
+                "freshness_seconds": 14400,
+                "error_count": 0,
+                "message": "Collected 1 HKEX bar",
+                "source_record_id": "hkex-state:market_bars:2026-12-15",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+    ]
+    hk_envelopes.sort(key=lambda e: (e["dataset"], e["record"]["source"], e["record"]["source_record_id"]))
+    hk_raw = b"".join(canonical_json_bytes(e) + b"\n" for e in hk_envelopes)
+    hk_digest = sha256_bytes(hk_raw)
+    (tmp_path / "staging" / "incoming" / f"batch-{hk_digest}.ndjson").write_bytes(hk_raw)
+    hk_receipt = {
+        "manifest_version": 1,
+        "batch_id": f"hkex-public-{hk_digest}",
+        "source": "hkex_public",
+        "provider": "HKEX via Yahoo Finance",
+        "origin": "https://query1.finance.yahoo.com",
+        "normalization_contract": {"name": "sam-research-core", "schema_version": 1},
+        "collected_at": collected,
+        "coverage": {
+            "symbols": ["0700.HK"],
+            "normalized_symbols": {"0700.HK": "0700.HK"},
+            "kline_interval": "1d",
+            "lookback_days": 14,
+            "ticker_window": "1d-close",
+        },
+        "records": {
+            "total": 4,
+            "by_dataset": {"instruments": 1, "market_bars": 1, "news_events": 1, "source_state": 1},
+        },
+        "staging": {"file": f"batch-{hk_digest}.ndjson", "sha256": hk_digest, "bytes": len(hk_raw)},
+        "responses": [
+            {
+                "endpoint": "/v8/finance/chart/0700.HK",
+                "symbol": "0700.HK",
+                "request_path": "/v8/finance/chart/0700.HK?range=6mo&interval=1d",
+                "sha256": "c" * 64,
+                "bytes": 1024,
+            },
+            {
+                "endpoint": "/rss/2.0/headline",
+                "symbol": "0700.HK",
+                "request_path": "/rss/2.0/headline?s=0700.HK&region=HK&lang=en-US",
+                "sha256": "d" * 64,
+                "bytes": 512,
+            },
+        ],
+        "provenance": {
+            "authority": "public_hkex_market_data",
+            "authentication": "none",
+            "trading_capability": "none",
+        },
+    }
+    (tmp_path / "receipts" / "incoming" / f"receipt-{hk_digest}.json").write_bytes(
+        canonical_json_bytes(hk_receipt) + b"\n"
+    )
+
+    news_envelopes = [
+        {
+            "dataset": "instruments",
+            "record": {
+                "instrument_id": "crypto:BTC-USDT",
+                "symbol": "BTC/USDT",
+                "name": "BTC/USDT",
+                "asset_class": "crypto",
+                "exchange": "Binance",
+                "currency": "USDT",
+                "active": True,
+                "effective_time": "2026-01-01T00:00:00Z",
+                "event_time": "2026-01-01T00:00:00Z",
+                "available_at": "2026-01-01T00:00:00Z",
+                "source": "news_public",
+                "source_record_id": "news-inst:BTC/USDT",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+        {
+            "dataset": "news_events",
+            "record": {
+                "news_id": "np:deadbeef1234",
+                "symbol": "BTC/USDT",
+                "entity": "Cointelegraph",
+                "title": "Bitcoin ETF inflows accelerate",
+                "content": "Public RSS summary",
+                "published_time": bar_close,
+                "event_time": bar_close,
+                "available_at": collected,
+                "event_type": "industry_news",
+                "sentiment": "positive",
+                "importance": "medium",
+                "confidence": 0.75,
+                "language": "en",
+                "canonical_url": "https://cointelegraph.com/news/btc-etf",
+                "source": "news_public",
+                "source_record_id": "news-public:deadbeef1234",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+        {
+            "dataset": "source_state",
+            "record": {
+                "source": "news_public",
+                "dataset_name": "news_events",
+                "status": "healthy",
+                "observed_at": collected,
+                "event_time": collected,
+                "available_at": collected,
+                "last_success_at": collected,
+                "last_event_time": bar_close,
+                "freshness_seconds": 14400,
+                "error_count": 0,
+                "message": "Archived 1 public news item",
+                "source_record_id": "news-public-state:news_events:2026-12-15",
+                "ingested_at": collected,
+                "schema_version": 1,
+            },
+        },
+    ]
+    news_envelopes.sort(key=lambda e: (e["dataset"], e["record"]["source"], e["record"]["source_record_id"]))
+    news_raw = b"".join(canonical_json_bytes(e) + b"\n" for e in news_envelopes)
+    news_digest = sha256_bytes(news_raw)
+    (tmp_path / "staging" / "incoming" / f"batch-{news_digest}.ndjson").write_bytes(news_raw)
+    news_receipt = {
+        "manifest_version": 1,
+        "batch_id": f"news-public-{news_digest}",
+        "source": "news_public",
+        "provider": "Sam Trader Public News",
+        "origin": "local://sam-trader/market-intel/intel-hot",
+        "normalization_contract": {"name": "sam-research-core", "schema_version": 1},
+        "collected_at": collected,
+        "coverage": {
+            "symbols": ["BTC/USDT"],
+            "normalized_symbols": {"BTC/USDT": "BTC/USDT"},
+            "kline_interval": "rss",
+            "lookback_days": 60,
+            "ticker_window": "public-news",
+        },
+        "records": {
+            "total": 3,
+            "by_dataset": {"instruments": 1, "news_events": 1, "source_state": 1},
+        },
+        "staging": {"file": f"batch-{news_digest}.ndjson", "sha256": news_digest, "bytes": len(news_raw)},
+        "responses": [
+            {
+                "endpoint": "/local/intel_hot",
+                "symbol": "ALL",
+                "request_path": "/local/intel_hot?items=1&lookback_days=60",
+                "sha256": news_digest,
+                "bytes": len(news_raw),
+            }
+        ],
+        "provenance": {
+            "authority": "public_rss_news_archive",
+            "authentication": "none",
+            "trading_capability": "none",
+        },
+    }
+    (tmp_path / "receipts" / "incoming" / f"receipt-{news_digest}.json").write_bytes(
+        canonical_json_bytes(news_receipt) + b"\n"
+    )
+
+    summary = StagingConsumer(tmp_path).consume()
+    assert summary.receipts_processed == 2
+    assert summary.accepted_rows == 7
+    manifest = SnapshotMaterializer(tmp_path).materialize()
+    assert manifest["quality_summary"]["status"] == "pass"
+    assert manifest["row_counts"]["market_bars"] == 1
+    assert manifest["row_counts"]["news_events"] == 2

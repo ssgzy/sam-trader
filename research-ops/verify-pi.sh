@@ -146,13 +146,13 @@ assert safety["autoExecution"] is False
 assert safety["humanApprovalRequired"] is True
 assert safety["orderEndpointsExposed"] is False
 assert payload["data"]["service"] == "ready"
-assert payload["sourceState"] == "partial"
-assert {
-    "sec_edgar_public", "hkex_public", "news_public"
-}.issubset(set(payload["missingSources"]))
+assert payload["sourceState"] == "live", f"expected live, got {payload['sourceState']} missing={payload['missingSources']}"
+assert payload["missingSources"] == [], f"expected empty missingSources, got {payload['missingSources']}"
+assert payload["stale"] is False, f"expected fresh snapshot, got stale={payload['stale']} freshness={payload['freshness']}"
+assert int(payload["data"]["rowCounts"].get("fundamentals", 0)) > 0, "expected fundamentals > 0"
 PY
 
-for endpoint in instruments news-events historical-cases provenance; do
+for endpoint in instruments fundamentals news-events historical-cases provenance; do
   curl -fsS --max-time 10 -H 'Host: localhost' \
     "http://127.0.0.1:8088/api/research/${endpoint}" >/dev/null
 done

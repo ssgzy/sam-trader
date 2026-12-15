@@ -1,14 +1,24 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import type { EChartsOption } from "echarts";
-import { RefreshCw } from "lucide-react";
+import { ChevronDown, ChevronRight, ExternalLink, FileText, RefreshCw } from "lucide-react";
 import { useApi } from "../lib/api";
-import { formatPct, formatPrice, formatUsd, scoreTone } from "../lib/format";
+import { formatFundamentalValue, formatLocalTime, formatPct, formatPrice, formatUsd, safeHttpUrl, scoreTone } from "../lib/format";
 import { EChartBox } from "../components/EChartBox";
 import { EmptyState, MetricItem, PageIntro, Panel, ProgressBar, Sparkline, StatusChip } from "../components/Ui";
-import type { EquitiesData, EquityItem, OpportunitiesData, SmartMoneyEnvelope } from "../types/api";
+import type { EquitiesData, EquityItem, OpportunitiesData, SecEdgarData, SmartMoneyEnvelope } from "../types/api";
 
 type EqSortKey = "change1dPct" | "change5dPct" | "change20dPct" | "rsi14" | "volatility20dPct" | "volumeRatio20d" | "rsVsSpy20dPct" | "corrBtc30d";
+type FilingFormFilter = "ALL" | "8-K" | "4" | "10-Q/K" | "6-K";
+
+const SEC_FUNDAMENTAL_METRICS: Array<{ key: string; label: string; sub: string }> = [
+  { key: "revenue", label: "营业收入", sub: "Revenue" },
+  { key: "eps_diluted", label: "稀释每股收益", sub: "EPS Diluted" },
+  { key: "operating_cash_flow", label: "经营现金流", sub: "Operating Cash Flow" },
+  { key: "gross_margin", label: "毛利率", sub: "Gross Margin" },
+  { key: "operating_margin", label: "营业利润率", sub: "Operating Margin" },
+  { key: "debt_total", label: "总负债", sub: "Total Debt" },
+];
 
 export function MarketScanPage() {
   const [searchParams] = useSearchParams();
@@ -24,6 +34,10 @@ export function MarketScanPage() {
   const [selectedEq, setSelectedEq] = useState<string>(() =>
     searchParams.get("tab") === "us" && searchParams.get("symbol") ? searchParams.get("symbol")!.toUpperCase() : "NVDA"
   );
+  const [filingsOpen, setFilingsOpen] = useState<boolean>(true);
+  const [filingsTab, setFilingsTab] = useState<"sec" | "hkex">("sec");
+  const [secFormFilter, setSecFormFilter] = useState<FilingFormFilter>("ALL");
+  const [onlyActiveSymbolFilings, setOnlyActiveSymbolFilings] = useState<boolean>(false);
 
   useEffect(() => {
     const tab = searchParams.get("tab");
@@ -39,6 +53,7 @@ export function MarketScanPage() {
 
   const opp = useApi<SmartMoneyEnvelope<OpportunitiesData>>("/api/smart-money/opportunities", 60000);
   const eqRes = useApi<SmartMoneyEnvelope<EquitiesData>>("/api/smart-money/equities", 60000);
+  const secRes = useApi<SmartMoneyEnvelope<SecEdgarData>>("/api/smart-money/sec-edgar?limit=100", 120000);
 
   const data = opp.data?.data;
   const coins = data?.coins || [];
@@ -89,23 +104,30 @@ export function MarketScanPage() {
 
   const eqPriceChartOption: EChartsOption = useMemo(() => {
     const bars = activeEqSeries?.bars || [];
+    const ccy = activeEquity?.currency || "USD";
+    const pxPrefix = ccy === "HKD" ? "HK$" : "$";
     return {
       tooltip: { trigger: "axis" },
-      legend: { data: ["收盘价", "SMA20", "SMA50", "成交量(M)"], textStyle: { color: "#8a9993", fontSize: 11 } },
-      grid: { left: 54, right: 54, top: 32, bottom: 28 },
+      legend: { data: [`收盘价 (${ccy})`, "SMA20", "SMA50", "成交量(M)"], textStyle: { color: "#8a9993", fontSize: 11 } },
+      grid: { left: 58, right: 54, top: 32, bottom: 28 },
       xAxis: { type: "category", data: bars.map((b) => b.date.slice(5)), axisLabel: { color: "#8a9993", fontSize: 10 } },
       yAxis: [
-        { type: "value", scale: true, axisLabel: { color: "#8a9993", fontSize: 10 }, splitLine: { lineStyle: { color: "rgba(128,128,128,0.15)" } } },
+        {
+          type: "value",
+          scale: true,
+          axisLabel: { color: "#8a9993", fontSize: 10, formatter: (v: number) => `${pxPrefix}${v}` },
+          splitLine: { lineStyle: { color: "rgba(128,128,128,0.15)" } },
+        },
         { type: "value", axisLabel: { color: "#8a9993", fontSize: 10 }, splitLine: { show: false } },
       ],
       series: [
-        { name: "收盘价", type: "line", showSymbol: false, data: bars.map((b) => b.close), lineStyle: { color: "#4fe0a5", width: 2 } },
+        { name: `收盘价 (${ccy})`, type: "line", showSymbol: false, data: bars.map((b) => b.close), lineStyle: { color: "#4fe0a5", width: 2 } },
         { name: "SMA20", type: "line", showSymbol: false, data: bars.map((b) => b.sma20), lineStyle: { color: "#e5b95f", width: 1.4, type: "dashed" } },
         { name: "SMA50", type: "line", showSymbol: false, data: bars.map((b) => b.sma50), lineStyle: { color: "#78a9e8", width: 1.4, type: "dotted" } },
         { name: "成交量(M)", type: "bar", yAxisIndex: 1, data: bars.map((b) => +(b.volume / 1e6).toFixed(2)), itemStyle: { color: "rgba(120,169,232,0.22)" } },
       ],
     };
-  }, [activeEqSeries]);
+  }, [activeEqSeries, activeEquity]);
 
   const eqCompChartOption: EChartsOption = useMemo(() => {
     const comp = activeEqSeries?.comparison;
@@ -139,15 +161,43 @@ export function MarketScanPage() {
 
   const eqAdv = eqItems.filter((i) => (i.change1dPct ?? 0) > 0).length;
   const eqDec = eqItems.filter((i) => (i.change1dPct ?? 0) < 0).length;
+  const hkexSummary = eqData?.hkexSummary ?? null;
+  const hkexAnnouncements = eqData?.hkexAnnouncements || [];
+  const secSummary = secRes.data?.data?.summary ?? eqData?.secEdgar?.summary ?? null;
+  const allSecFilings = useMemo(
+    () => secRes.data?.data?.filings ?? eqData?.secEdgar?.recentFilings ?? [],
+    [secRes.data, eqData]
+  );
+  const filteredSecFilings = useMemo(() => {
+    return allSecFilings.filter((f) => {
+      if (onlyActiveSymbolFilings && activeEquity && f.symbol !== activeEquity.symbol) return false;
+      const form = (f.form || "").toUpperCase();
+      if (secFormFilter === "8-K") return form.startsWith("8-K");
+      if (secFormFilter === "4") return form === "4" || form === "4/A";
+      if (secFormFilter === "10-Q/K") return form.startsWith("10-Q") || form.startsWith("10-K") || form.startsWith("20-F");
+      if (secFormFilter === "6-K") return form.startsWith("6-K");
+      return true;
+    });
+  }, [allSecFilings, secFormFilter, onlyActiveSymbolFilings, activeEquity]);
+
+  const filteredHkexAnnouncements = useMemo(() => {
+    if (onlyActiveSymbolFilings && activeEquity?.market === "hk_equity") {
+      return hkexAnnouncements.filter((a) => a.symbol === activeEquity.symbol);
+    }
+    return hkexAnnouncements;
+  }, [hkexAnnouncements, onlyActiveSymbolFilings, activeEquity]);
+
   const strongestRs = [...eqItems].filter((i) => i.rsVsSpy20dPct !== null).sort((a, b) => (b.rsVsSpy20dPct ?? -999) - (a.rsVsSpy20dPct ?? -999))[0];
   const highestBtcCorr = [...eqItems].filter((i) => i.corrBtc30d !== null).sort((a, b) => (b.corrBtc30d ?? -1) - (a.corrBtc30d ?? -1))[0];
+  const usCount = eqItems.filter((i) => i.market !== "hk_equity" && i.currency !== "HKD").length;
+  const hkCount = eqItems.length - usCount;
 
   return (
     <div>
       <PageIntro
         kicker="MARKET & SMART MONEY / MARKET SCAN"
-        title="Dual-Market Opportunity Radar · 加密 & 美股自选"
-        description="加密 8 币实时接入 Smart Money CoinGlass 衍生品与六维评分；美股 26 核心标的（含 Anthropic ANT 与 SK 海力士 SKHY）提供趋势、RSI14、量比、相对 SPY 强弱与 BTC 30D 相关性分析。"
+        title="Dual-Market Opportunity Radar · 加密 & 美股 / 港股科技"
+        description="加密 8 币实时接入 Smart Money CoinGlass 衍生品与六维评分；股票自选覆盖 26 支美股核心标的（含 SEC EDGAR 8-K/Form4/XBRL 财报）与 8 支港股科技 (HKEX · HKD) 标的及公告。"
         actions={
           <>
             <Link
@@ -156,7 +206,7 @@ export function MarketScanPage() {
             >
               AI 开仓把关 ({marketTab === "us" ? (activeEquity?.symbol || "NVDA") : (activeCoin?.symbol || "BTC")}) →
             </Link>
-            <button className="button" onClick={() => { opp.refresh(); eqRes.refresh(); }}>
+            <button className="button" onClick={() => { opp.refresh(); eqRes.refresh(); secRes.refresh(); }}>
               <RefreshCw size={12} /> 刷新双市场
             </button>
           </>
@@ -168,7 +218,7 @@ export function MarketScanPage() {
           区块链 · 8 币衍生品与六维评分（LIVE）
         </button>
         <button className={`tab-btn ${marketTab === "us" ? "active" : ""}`} onClick={() => setMarketTab("us")}>
-          美股自选 · {eqItems.length || 26} 核心标的（含 ANT / SKHY · LIVE）
+          美股 & 港股科技 · {eqItems.length || 34} 标的（US {usCount || 26} + HKEX {hkCount || 8} · SEC & 公告）
         </button>
       </div>
 
@@ -314,23 +364,41 @@ export function MarketScanPage() {
       ) : (
         <>
           <section className="metrics-strip">
-            <MetricItem label="WATCHLIST BREADTH" value={`${eqAdv} 涨 / ${eqDec} 跌`} note={`共 ${eqItems.length} 标的 · Yahoo 15m/日频`} tone={eqAdv >= eqDec ? "positive" : "negative"} />
             <MetricItem
-              label="TOP 20D RS vs SPY"
+              label="WATCHLIST BREADTH (US + HKEX)"
+              value={`${eqAdv} 涨 / ${eqDec} 跌`}
+              note={`共 ${eqItems.length} 标的 (美股 ${usCount} · 港股 ${hkCount}) · Yahoo 15m/日频`}
+              tone={eqAdv >= eqDec ? "positive" : "negative"}
+            />
+            <MetricItem
+              label={`HKEX 港股科技 (${hkexSummary?.count ?? hkCount})`}
+              value={
+                hkexSummary
+                  ? `${hkexSummary.advancing}↑ / ${hkexSummary.declining}↓ · ${formatPct(hkexSummary.avg1dPct, 2)}`
+                  : `${hkCount} 港股 (HKD)`
+              }
+              note={`HKD 计价 · 港股公告 ${hkexSummary?.announcementsCount ?? hkexAnnouncements.length} 条`}
+              tone={(hkexSummary?.avg1dPct ?? 0) >= 0 ? "positive" : "negative"}
+            />
+            <MetricItem
+              label="TOP 20D RS vs SPY / BTC CORR"
               value={strongestRs ? `${strongestRs.symbol} ${formatPct(strongestRs.rsVsSpy20dPct)}` : "—"}
-              note={strongestRs ? `20D 涨跌 ${formatPct(strongestRs.change20dPct)}` : "—"}
+              note={
+                highestBtcCorr
+                  ? `最高 BTC 30D 相关: ${highestBtcCorr.symbol} (${highestBtcCorr.corrBtc30d?.toFixed(2)})`
+                  : "与 BTC 30 日收益 Pearson 相关性"
+              }
               tone="positive"
             />
             <MetricItem
-              label="HIGHEST BTC CORR (30D)"
-              value={highestBtcCorr ? `${highestBtcCorr.symbol} (${highestBtcCorr.corrBtc30d?.toFixed(2)})` : "—"}
-              note="与 BTC 30 日收益 Pearson 相关性"
-              tone="warning-text"
-            />
-            <MetricItem
-              label="UPCOMING EARNINGS"
-              value={eqData?.upcomingEarnings.length ?? 0}
-              note="未来 14 天自选 + ≥$50B 权重股财报"
+              label="SEC EDGAR & EARNINGS"
+              value={secSummary ? `${secSummary.totalFilings} 披露 / ${eqData?.upcomingEarnings.length ?? 0} 财报` : `${eqData?.upcomingEarnings.length ?? 0} 财报`}
+              note={
+                secSummary
+                  ? `已同步 ${secSummary.okSymbols} 美股 · ${secSummary.totalFundamentals} 条 PIT XBRL 指标`
+                  : "未来 14 天自选 + ≥$50B 权重股财报"
+              }
+              tone={secSummary && secSummary.totalFilings > 0 ? "positive" : ""}
             />
           </section>
 
@@ -341,7 +409,7 @@ export function MarketScanPage() {
             {(eqData?.groups || []).map((g) => (
               <button
                 key={g.id}
-                className={`button ${eqGroup === g.id ? "active" : ""}`}
+                className={`button ${eqGroup === g.id ? (g.id === "hkex_tech" ? "amber-active" : "active") : ""}`}
                 onClick={() => setEqGroup(g.id)}
               >
                 {g.label} ({g.advancing}↑/{g.declining}↓ · {formatPct(g.avg1dPct, 1)})
@@ -350,8 +418,8 @@ export function MarketScanPage() {
           </div>
 
           <Panel
-            kicker="US EQUITIES QUANT SCANNER"
-            title="26 标的趋势、相对强弱与跨市场相关性矩阵（点击列头排序 · 点击行看双图拆解）"
+            kicker="US & HKEX EQUITIES QUANT SCANNER"
+            title={`${eqItems.length || 34} 跨市场股票趋势、相对强弱与跨市场相关性矩阵（点击列头排序 · 点击行看双图与 SEC 财报）`}
             edge="accent"
             flush
             right={<StatusChip text={eqRes.data?.sourceState || "LOADING"} tone={eqRes.data?.sourceState === "live" ? "good" : "warn"} />}
@@ -362,7 +430,7 @@ export function MarketScanPage() {
                   <tr>
                     <th>标的</th>
                     <th>走势</th>
-                    <th className="right">现价 (USD)</th>
+                    <th className="right">现价 (USD/HKD)</th>
                     <th className="right th-sort" onClick={() => toggleEqSort("change1dPct")}>1D{sortArrow("change1dPct")}</th>
                     <th className="right th-sort" onClick={() => toggleEqSort("change5dPct")}>5D{sortArrow("change5dPct")}</th>
                     <th className="right th-sort" onClick={() => toggleEqSort("change20dPct")}>20D{sortArrow("change20dPct")}</th>
@@ -371,7 +439,7 @@ export function MarketScanPage() {
                     <th className="right th-sort" onClick={() => toggleEqSort("volumeRatio20d")}>量比{sortArrow("volumeRatio20d")}</th>
                     <th className="right th-sort" onClick={() => toggleEqSort("rsVsSpy20dPct")}>RS(SPY){sortArrow("rsVsSpy20dPct")}</th>
                     <th className="right th-sort" onClick={() => toggleEqSort("corrBtc30d")}>BTC相关{sortArrow("corrBtc30d")}</th>
-                    <th>财报</th>
+                    <th>财报 / 披露</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -382,11 +450,23 @@ export function MarketScanPage() {
                       onClick={() => setSelectedEq(row.symbol)}
                     >
                       <td>
-                        <strong>{row.symbol}</strong>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <strong>{row.symbol}</strong>
+                          {row.currency === "HKD" || row.market === "hk_equity" ? (
+                            <span className="tag warn" style={{ fontSize: 10 }}>HKEX · HKD</span>
+                          ) : row.secFundamentals ? (
+                            <span className="tag good" style={{ fontSize: 10 }}>SEC</span>
+                          ) : null}
+                        </div>
                         <div className="muted-text" style={{ fontSize: 10.5 }}>{row.name}</div>
                       </td>
                       <td><Sparkline values={row.spark} negative={(row.change20dPct ?? row.change5dPct ?? 0) < 0} /></td>
-                      <td className="right mono"><strong>{formatPrice(row.price)}</strong></td>
+                      <td className="right mono">
+                        <strong>{formatPrice(row.price, row.currency)}</strong>
+                        {row.currency && row.currency !== "USD" ? (
+                          <div className="muted-text" style={{ fontSize: 10 }}>{row.currency}</div>
+                        ) : null}
+                      </td>
                       <td className={`right mono ${(row.change1dPct ?? 0) >= 0 ? "positive" : "negative"}`}>{formatPct(row.change1dPct)}</td>
                       <td className={`right mono ${(row.change5dPct ?? 0) >= 0 ? "positive" : "negative"}`}>{formatPct(row.change5dPct)}</td>
                       <td className={`right mono ${(row.change20dPct ?? 0) >= 0 ? "positive" : "negative"}`}>{formatPct(row.change20dPct)}</td>
@@ -404,6 +484,10 @@ export function MarketScanPage() {
                       <td>
                         {row.nextEarnings ? (
                           <StatusChip text={`${row.nextEarnings.daysAway}d · ${row.nextEarnings.reportDate.slice(5)}`} tone="warn" />
+                        ) : row.secFundamentals?.latestPeriodEnd ? (
+                          <span className="muted-text mono" style={{ fontSize: 11 }}>
+                            XBRL {row.secFundamentals.latestPeriodEnd.slice(0, 7)}
+                          </span>
                         ) : (
                           <span className="muted-text mono">—</span>
                         )}
@@ -416,25 +500,334 @@ export function MarketScanPage() {
           </Panel>
 
           {activeEquity ? (
-            <div className="grid-equal section-gap">
-              <Panel
-                kicker={`DAILY TECHNICALS · ${activeEquity.exchange}`}
-                title={`${activeEquity.symbol} · ${activeEquity.name}（60 日线 + SMA20/50 + 量能）`}
-                description={`${activeEquity.note} · 已有 ${activeEquity.barCount} 根日线（截至 ${activeEquity.asOfDate}）`}
-                edge="accent"
-              >
-                <EChartBox option={eqPriceChartOption} height={260} />
-              </Panel>
-              <Panel
-                kicker="CROSS-MARKET RELATIVE PERFORMANCE"
-                title={`${activeEquity.symbol} vs SPY vs BTC（近 30 交易日归一化 %）`}
-                description={`相对 SPY 20D 超额 ${formatPct(activeEquity.rsVsSpy20dPct)} · 与 BTC 30D 相关性 ${activeEquity.corrBtc30d !== null ? activeEquity.corrBtc30d.toFixed(3) : "样本不足（新股）"}`}
-                edge="info"
-              >
-                <EChartBox option={eqCompChartOption} height={260} />
-              </Panel>
-            </div>
+            <>
+              <div className="grid-equal section-gap">
+                <Panel
+                  kicker={`DAILY TECHNICALS · ${activeEquity.exchange} · ${activeEquity.currency || "USD"}`}
+                  title={`${activeEquity.symbol} · ${activeEquity.name}（60 日线 + SMA20/50 + 量能）`}
+                  description={`${activeEquity.note} · 最新 ${formatPrice(activeEquity.price, activeEquity.currency)} · 已有 ${activeEquity.barCount} 根日线（截至 ${activeEquity.asOfDate}）`}
+                  edge="accent"
+                >
+                  <EChartBox option={eqPriceChartOption} height={260} />
+                </Panel>
+                <Panel
+                  kicker="CROSS-MARKET RELATIVE PERFORMANCE"
+                  title={`${activeEquity.symbol} vs SPY vs BTC（近 30 交易日归一化 %）`}
+                  description={`相对 SPY 20D 超额 ${formatPct(activeEquity.rsVsSpy20dPct)} · 与 BTC 30D 相关性 ${activeEquity.corrBtc30d !== null ? activeEquity.corrBtc30d.toFixed(3) : "样本不足（新股）"}`}
+                  edge="info"
+                >
+                  <EChartBox option={eqCompChartOption} height={260} />
+                </Panel>
+              </div>
+
+              {/* Per-Symbol SEC EDGAR Fundamental Metrics (for US operating companies) */}
+              {activeEquity.secFundamentals && Object.keys(activeEquity.secFundamentals.latest || {}).length > 0 ? (
+                <Panel
+                  className="section-gap"
+                  kicker="SEC EDGAR XBRL FUNDAMENTALS · POINT-IN-TIME (filed_at <= as_of)"
+                  title={`${activeEquity.symbol} · SEC EDGAR 最新财报基本面指标`}
+                  description={`累计同步 ${activeEquity.secFundamentals.filingsCount} 份 SEC 披露 · ${activeEquity.secFundamentals.fundamentalsCount} 条 PIT 财务数据 · 最新报告期 ${activeEquity.secFundamentals.latestPeriodEnd || "—"}`}
+                  edge="info"
+                  right={
+                    <Link className="button" style={{ minHeight: 26, padding: "0 9px", fontSize: 11 }} to="/research">
+                      查看完整历史财报库 →
+                    </Link>
+                  }
+                >
+                  <div className="grid-three" style={{ gap: 10 }}>
+                    {SEC_FUNDAMENTAL_METRICS.map((meta) => {
+                      const pt = activeEquity.secFundamentals?.latest?.[meta.key];
+                      if (!pt) return null;
+                      return (
+                        <div
+                          key={meta.key}
+                          style={{
+                            padding: "10px 12px",
+                            borderRadius: 6,
+                            border: "1px solid var(--line)",
+                            background: "var(--surface-2)",
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                            <span className="eyebrow">{meta.label} · {meta.sub}</span>
+                            <span className="tag mono" style={{ fontSize: 10 }}>{pt.form}</span>
+                          </div>
+                          <div
+                            className={`mono ${pt.value < 0 ? "negative" : ""}`}
+                            style={{ fontSize: 20, fontWeight: 500, marginTop: 6 }}
+                          >
+                            {formatFundamentalValue(pt.value, pt.unit, pt.currency)}
+                          </div>
+                          <div className="mono muted-text" style={{ fontSize: 11, marginTop: 4 }}>
+                            FY{pt.fiscalYear}{pt.fiscalQuarter ? ` Q${pt.fiscalQuarter}` : ""} · 期末 {pt.periodEnd} · 披露 {pt.filedDate}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </Panel>
+              ) : (
+                <div
+                  className="section-gap muted-text"
+                  style={{
+                    padding: "9px 14px",
+                    borderRadius: 6,
+                    border: "1px solid var(--line)",
+                    background: "var(--surface-2)",
+                    fontSize: 12,
+                  }}
+                >
+                  {activeEquity.market === "hk_equity" || activeEquity.currency === "HKD"
+                    ? `${activeEquity.symbol} (${activeEquity.name}) 为港股科技 (HKEX · HKD) 标的，公告与新闻流请切换下方「港股科技公告 (HKEX)」标签查看。`
+                    : `${activeEquity.symbol} (${activeEquity.name}) 当前无 SEC 公司级 XBRL 财报记录（指数 ETF / 新上市尚未提交 10-Q/10-K）。`}
+                </div>
+              )}
+            </>
           ) : null}
+
+          {/* Collapsible / Tabbed SEC EDGAR Filings & HKEX Announcements Panel */}
+          <Panel
+            className="section-gap"
+            kicker="DISCLOSURE & CORPORATE EVENTS FEED · SEC EDGAR & HKEX"
+            title="SEC EDGAR 公告与内部人交易 (8-K / Form 4 / 10-Q/K) & 港股科技公告"
+            description="严格 Point-in-Time 披露时间（accepted_ts / published_ts <= now），零 API Key 公开数据源直采"
+            edge="accent"
+            flush
+            right={
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <button
+                  type="button"
+                  className={`button ${filingsTab === "sec" ? "amber-active" : ""}`}
+                  style={{ minHeight: 26, padding: "0 9px", fontSize: 11 }}
+                  onClick={() => {
+                    setFilingsTab("sec");
+                    setFilingsOpen(true);
+                  }}
+                >
+                  <FileText size={12} /> SEC EDGAR ({allSecFilings.length})
+                </button>
+                <button
+                  type="button"
+                  className={`button ${filingsTab === "hkex" ? "amber-active" : ""}`}
+                  style={{ minHeight: 26, padding: "0 9px", fontSize: 11 }}
+                  onClick={() => {
+                    setFilingsTab("hkex");
+                    setFilingsOpen(true);
+                  }}
+                >
+                  港股公告 HKEX ({hkexAnnouncements.length})
+                </button>
+                <button
+                  type="button"
+                  className="button"
+                  style={{ minHeight: 26, padding: "0 8px", fontSize: 11 }}
+                  onClick={() => setFilingsOpen((v) => !v)}
+                >
+                  {filingsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  {filingsOpen ? "收起" : "展开"}
+                </button>
+              </div>
+            }
+          >
+            {filingsOpen ? (
+              <div>
+                {/* Sub-filter bar */}
+                <div
+                  style={{
+                    padding: "10px 14px",
+                    borderBottom: "1px solid var(--line)",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  {filingsTab === "sec" ? (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                      {(
+                        [
+                          ["ALL", "全部表单"],
+                          ["8-K", "8-K 重大事项"],
+                          ["4", "Form 4 内部人交易"],
+                          ["10-Q/K", "10-Q / 10-K 财报"],
+                          ["6-K", "6-K 外资披露"],
+                        ] as const
+                      ).map(([k, lbl]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          className={`button ${secFormFilter === k ? "active" : ""}`}
+                          style={{ minHeight: 24, padding: "0 8px", fontSize: 11 }}
+                          onClick={() => setSecFormFilter(k)}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="muted-text" style={{ fontSize: 12 }}>
+                      覆盖 8 支港股科技 (0700.HK / 9988.HK / 3690.HK / 1810.HK / 0981.HK / 9888.HK / 9618.HK / 0992.HK)
+                    </span>
+                  )}
+
+                  {activeEquity ? (
+                    <button
+                      type="button"
+                      className={`button ${onlyActiveSymbolFilings ? "amber-active" : ""}`}
+                      style={{ minHeight: 24, padding: "0 8px", fontSize: 11 }}
+                      onClick={() => setOnlyActiveSymbolFilings((v) => !v)}
+                    >
+                      {onlyActiveSymbolFilings ? `仅看 ${activeEquity.symbol} ✓` : `筛选当前标的 (${activeEquity.symbol})`}
+                    </button>
+                  ) : null}
+                </div>
+
+                {filingsTab === "sec" ? (
+                  <div className="table-scroll" style={{ maxHeight: 360, overflowY: "auto" }}>
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>披露时间 (PIT)</th>
+                          <th>标的 / 公司</th>
+                          <th>表单 Form</th>
+                          <th>披露标题与事项</th>
+                          <th>级别</th>
+                          <th className="right">原文</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredSecFilings.slice(0, 80).map((f) => {
+                          const formU = (f.form || "").toUpperCase();
+                          const formTone =
+                            formU.startsWith("8-K") || formU.startsWith("10-K") || formU.startsWith("10-Q")
+                              ? "warn"
+                              : formU === "4" || formU === "4/A"
+                              ? "info"
+                              : "neutral";
+                          return (
+                            <tr key={`${f.accessionNumber}-${f.symbol}`}>
+                              <td className="mono" style={{ whiteSpace: "nowrap", fontSize: 11 }}>
+                                {formatLocalTime(f.acceptanceAt || f.filingDate)}
+                              </td>
+                              <td style={{ whiteSpace: "nowrap" }}>
+                                <strong>{f.symbol}</strong>
+                                <div className="muted-text" style={{ fontSize: 10.5 }}>{f.companyName}</div>
+                              </td>
+                              <td><StatusChip text={f.form} tone={formTone} /></td>
+                              <td style={{ fontSize: 12 }}>
+                                <div>{f.title}</div>
+                                {f.items ? (
+                                  <div className="mono muted-text" style={{ fontSize: 10.5 }}>Items: {f.items}</div>
+                                ) : null}
+                              </td>
+                              <td>
+                                <StatusChip
+                                  text={f.importance || "medium"}
+                                  tone={f.importance === "high" ? "bad" : f.importance === "medium" ? "warn" : "neutral"}
+                                />
+                              </td>
+                              <td className="right">
+                                {(() => {
+                                  const href = safeHttpUrl(f.url);
+                                  return href ? (
+                                    <a
+                                      className="button"
+                                      style={{ minHeight: 24, padding: "0 7px", fontSize: 11 }}
+                                      href={href}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                    >
+                                      SEC <ExternalLink size={11} />
+                                    </a>
+                                  ) : (
+                                    <span className="muted-text">—</span>
+                                  );
+                                })()}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {filteredSecFilings.length === 0 ? (
+                          <tr>
+                            <td colSpan={6} className="muted-text" style={{ textAlign: "center", padding: 20 }}>
+                              当前筛选条件下暂无 SEC EDGAR 披露记录。
+                            </td>
+                          </tr>
+                        ) : null}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="table-scroll" style={{ maxHeight: 360, overflowY: "auto" }}>
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>发布时间</th>
+                          <th>标的 / 公司</th>
+                          <th>港股公告与资讯摘要</th>
+                          <th>情绪 / 级别</th>
+                          <th className="right">原文</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredHkexAnnouncements.slice(0, 60).map((a) => (
+                          <tr key={a.id}>
+                            <td className="mono" style={{ whiteSpace: "nowrap", fontSize: 11 }}>
+                              {formatLocalTime(a.publishedAt)}
+                            </td>
+                            <td style={{ whiteSpace: "nowrap" }}>
+                              <strong>{a.symbol}</strong>
+                              <div className="muted-text" style={{ fontSize: 10.5 }}>{a.companyName}</div>
+                            </td>
+                            <td style={{ fontSize: 12 }}>
+                              <strong>{a.title}</strong>
+                              {a.summary ? (
+                                <div className="muted-text" style={{ fontSize: 11.5, marginTop: 2 }}>
+                                  {a.summary.length > 140 ? `${a.summary.slice(0, 140)}…` : a.summary}
+                                </div>
+                              ) : null}
+                            </td>
+                            <td style={{ whiteSpace: "nowrap" }}>
+                              <StatusChip
+                                text={a.sentiment || "neutral"}
+                                tone={a.sentiment === "positive" ? "good" : a.sentiment === "negative" ? "bad" : "info"}
+                              />
+                            </td>
+                            <td className="right">
+                              {(() => {
+                                const href = safeHttpUrl(a.url);
+                                return href ? (
+                                  <a
+                                    className="button"
+                                    style={{ minHeight: 24, padding: "0 7px", fontSize: 11 }}
+                                    href={href}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                  >
+                                    原文 <ExternalLink size={11} />
+                                  </a>
+                                ) : (
+                                  <span className="muted-text">—</span>
+                                );
+                              })()}
+                            </td>
+                          </tr>
+                        ))}
+                        {filteredHkexAnnouncements.length === 0 ? (
+                          <tr>
+                            <td colSpan={5} className="muted-text" style={{ textAlign: "center", padding: 20 }}>
+                              当前筛选条件下暂无港股科技公告。
+                            </td>
+                          </tr>
+                        ) : null}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </Panel>
         </>
       )}
     </div>

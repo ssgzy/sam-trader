@@ -718,6 +718,15 @@ class SnapshotMaterializer:
                     "OHLCV bars must be closed, ordered, and internally consistent",
                 ),
                 (
+                    "fundamentals_filing_order",
+                    "fundamentals",
+                    "error",
+                    "SELECT count(*) FROM fundamentals WHERE event_time <> filed_at "
+                    "OR (period_start IS NOT NULL AND period_start > period_end) "
+                    "OR CAST(filed_at AT TIME ZONE 'UTC' AS DATE) < period_end",
+                    "fundamentals must have valid period ordering and cannot be filed before period end",
+                ),
+                (
                     "news_confidence_range",
                     "news_events",
                     "error",

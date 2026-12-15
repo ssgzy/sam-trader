@@ -2,17 +2,35 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Link, useSearchParams } from "react-router-dom";
 import { BookOpen, Calendar, ChevronLeft, ChevronRight, LocateFixed, RefreshCw, RotateCcw, Save, SlidersHorizontal, ZoomIn, ZoomOut } from "lucide-react";
 import { useApi } from "../lib/api";
-import { formatLocalTime, formatPct, formatPrice, formatRelative } from "../lib/format";
+import { formatLocalTime, formatPct, formatPrice, formatRelative, safeHttpUrl } from "../lib/format";
 import { MetricItem, PageIntro, Panel, StatusChip } from "../components/Ui";
 import type { EventOverridesData, IntelEvent, JournalEnvelope, SmartMoneyEnvelope, TimetableData, TimetableEventOverride } from "../types/api";
 
 const LANES: Array<{ key: IntelEvent["swimlane"]; label: string; sub: string }> = [
   { key: "macro", label: "宏观 & 期权交割", sub: "FOMC / CPI / NFP / Deribit" },
-  { key: "us_equity", label: "美股财报日程", sub: "自选26 + ≥$50B 权重" },
+  { key: "us_equity", label: "美股 / 港股 & SEC", sub: "美股财报 · SEC 8-K/Form4 · HKEX 公告" },
   { key: "whale", label: "链上巨鲸 & 带单", sub: "HL 5巨鲸 / OKX 平仓" },
   { key: "intel", label: "链上与新闻快讯", sub: "Yahoo/RSS 公共新闻 / xmon" },
   { key: "signal", label: "量化机会信号", sub: "六维评分 ≥65" },
 ];
+
+function symbolCurrency(sym: string | null | undefined): string {
+  return sym && sym.toUpperCase().endsWith(".HK") ? "HKD" : "USD";
+}
+
+function marketMeta(market: IntelEvent["market"]): { label: string; short: string; tone: "good" | "warn" | "info" | "neutral"; currency: string } {
+  if (market === "hk_equity") return { label: "港股 HKEX · HKD", short: "HKEX", tone: "warn", currency: "HKD" };
+  if (market === "us_equity") return { label: "美股 US · USD", short: "US", tone: "info", currency: "USD" };
+  if (market === "crypto") return { label: "加密 CRYPTO", short: "CRYPTO", tone: "good", currency: "USD" };
+  return { label: "宏观 MACRO", short: "MACRO", tone: "neutral", currency: "USD" };
+}
+
+function studyCategoryMeta(cat?: string): { pill: string; badge: string; tone: "warn" | "info" | "good" | "neutral" } | null {
+  if (cat === "SEC_8K") return { pill: "8-K", badge: "SEC 8-K", tone: "warn" };
+  if (cat === "SEC_FORM4") return { pill: "F4", badge: "SEC Form 4", tone: "info" };
+  if (cat === "HKEX_EVENT") return { pill: "HKEX", badge: "HKEX 公告", tone: "warn" };
+  return null;
+}
 
 const HOUR_MS = 3600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -327,7 +345,7 @@ export function TimetablePage() {
   const symbols = useMemo(() => {
     const s = new Set<string>();
     events.forEach((e) => e.symbols.forEach((sym) => s.add(sym)));
-    return ["ALL", ...Array.from(s).sort().slice(0, 32)];
+    return ["ALL", ...Array.from(s).sort().slice(0, 64)];
   }, [events]);
 
   const filteredEvents = useMemo(() => {
@@ -837,7 +855,7 @@ export function TimetablePage() {
             <span style={{ color: "var(--accent)", fontWeight: 500 }}>● {overlayCalc.symA}</span>
             {overlayCalc.symB ? <span style={{ color: "var(--blue)", fontWeight: 500, marginLeft: 14 }}>● {overlayCalc.symB}</span> : null}
             <span className="tag" style={{ marginLeft: 12 }}>
-              {overlayCalc.resolution} · {overlayCalc.isSingle ? "绝对价 USD" : "窗口起点归一化 %"}
+              {overlayCalc.resolution} · {overlayCalc.isSingle ? `绝对价 ${symbolCurrency(overlayCalc.symA)}` : "窗口起点归一化 %"}
             </span>
           </div>
           <div>
@@ -850,12 +868,12 @@ export function TimetablePage() {
                   <>
                     {hoverInfo.ptA ? (
                       <span style={{ color: "var(--accent)", marginLeft: 12 }}>
-                        {overlayCalc.symA}: {formatPrice(hoverInfo.ptA[1])} ({formatPct(hoverInfo.pctA)})
+                        {overlayCalc.symA}: {formatPrice(hoverInfo.ptA[1], symbolCurrency(overlayCalc.symA))} ({formatPct(hoverInfo.pctA)})
                       </span>
                     ) : null}
                     {overlayCalc.symB && hoverInfo.ptB ? (
                       <span style={{ color: "var(--blue)", marginLeft: 12 }}>
-                        {overlayCalc.symB}: {formatPrice(hoverInfo.ptB[1])} ({formatPct(hoverInfo.pctB)})
+                        {overlayCalc.symB}: {formatPrice(hoverInfo.ptB[1], symbolCurrency(overlayCalc.symB))} ({formatPct(hoverInfo.pctB)})
                       </span>
                     ) : null}
                   </>
@@ -900,7 +918,7 @@ export function TimetablePage() {
               <small>{overlayCalc.resolution} · {overlayCalc.isSingle ? "绝对价" : "归一化 %"}</small>
               <small className="mono">
                 {overlayCalc.pathA
-                  ? `${overlayCalc.isSingle ? formatPrice(overlayCalc.maxV) : formatPct(overlayCalc.maxV, 1)} / ${overlayCalc.isSingle ? formatPrice(overlayCalc.minV) : formatPct(overlayCalc.minV, 1)}`
+                  ? `${overlayCalc.isSingle ? formatPrice(overlayCalc.maxV, symbolCurrency(overlayCalc.symA)) : formatPct(overlayCalc.maxV, 1)} / ${overlayCalc.isSingle ? formatPrice(overlayCalc.minV, symbolCurrency(overlayCalc.symA)) : formatPct(overlayCalc.minV, 1)}`
                   : "该视窗无行情点"}
               </small>
             </div>
@@ -1015,6 +1033,30 @@ export function TimetablePage() {
                             title="Event Study 实证校准窗口"
                           />
                         ) : null}
+                        {(() => {
+                          const cat = studyCategoryMeta(event.studyCategory);
+                          const isHk = event.market === "hk_equity";
+                          const pillText = cat?.pill || (isHk ? "HKEX" : null);
+                          return pillText ? (
+                            <span
+                              className="mono"
+                              style={{
+                                fontSize: 9.5,
+                                fontWeight: 600,
+                                padding: "0 4px",
+                                marginRight: 4,
+                                borderRadius: 3,
+                                background: isHk || event.studyCategory === "SEC_8K"
+                                  ? "color-mix(in srgb, var(--amber) 24%, transparent)"
+                                  : "color-mix(in srgb, var(--blue) 22%, transparent)",
+                                color: isHk || event.studyCategory === "SEC_8K" ? "var(--amber)" : "var(--blue)",
+                                flexShrink: 0,
+                              }}
+                            >
+                              {pillText}
+                            </span>
+                          ) : null;
+                        })()}
                         <span className="tt-event__text">{event.title}</span>
                       </div>
                     ))
@@ -1107,12 +1149,29 @@ export function TimetablePage() {
                 }
               />
               <StatusChip text={`${effectiveSelected.swimlane} · ${effectiveSelected.sourceName}`} tone="info" />
-              <Link
-                className="button primary"
-                to={`/portfolio?tab=journal&symbol=${encodeURIComponent(effectiveSelected.symbols[0] || "BTC")}&market=${encodeURIComponent(effectiveSelected.market === "us_equity" ? "us_equity" : "crypto")}&eventId=${encodeURIComponent(effectiveSelected.eventId)}&eventTitle=${encodeURIComponent(effectiveSelected.title.slice(0, 80))}`}
-              >
-                <BookOpen size={12} /> 关联事件记入虚拟账本
-              </Link>
+              {(() => {
+                const mk = marketMeta(effectiveSelected.market);
+                const cat = studyCategoryMeta(effectiveSelected.studyCategory);
+                const isEqMarket = effectiveSelected.market === "us_equity" || effectiveSelected.market === "hk_equity";
+                const journalMarket = isEqMarket ? "us_equity" : "crypto";
+                const journalSym = effectiveSelected.symbols[0] || (effectiveSelected.market === "hk_equity" ? "0700.HK" : isEqMarket ? "NVDA" : "BTC");
+                const tagList: string[] = [];
+                if (effectiveSelected.market === "hk_equity") tagList.push("HKEX");
+                if (effectiveSelected.studyCategory) tagList.push(effectiveSelected.studyCategory);
+                const tagsParam = tagList.length ? `&tags=${encodeURIComponent(tagList.join(","))}` : "";
+                return (
+                  <>
+                    <StatusChip text={mk.label} tone={mk.tone} />
+                    {cat ? <StatusChip text={cat.badge} tone={cat.tone} /> : null}
+                    <Link
+                      className="button primary"
+                      to={`/portfolio?tab=journal&symbol=${encodeURIComponent(journalSym)}&market=${encodeURIComponent(journalMarket)}&eventId=${encodeURIComponent(effectiveSelected.eventId)}&eventTitle=${encodeURIComponent(effectiveSelected.title.slice(0, 80))}${tagsParam}`}
+                    >
+                      <BookOpen size={12} /> 关联事件记入虚拟账本
+                    </Link>
+                  </>
+                );
+              })()}
               <button
                 className="button"
                 onClick={() => {
@@ -1129,6 +1188,13 @@ export function TimetablePage() {
             <div className="kv-list">
               <div className="kv-row"><span>发生 / 预定时间</span><strong className="mono">{formatLocalTime(effectiveSelected.occurredAt)} ({effectiveSelected.isScheduled ? "即将到来" : formatRelative(effectiveSelected.occurredAt)})</strong></div>
               <div className="kv-row"><span>关联标的</span><strong className="mono">{effectiveSelected.symbols.join(", ")}</strong></div>
+              <div className="kv-row">
+                <span>市场 / 计价 / 分类</span>
+                <strong className="mono">
+                  {marketMeta(effectiveSelected.market).label}
+                  {effectiveSelected.studyCategory ? ` · ${effectiveSelected.studyCategory}` : ""}
+                </strong>
+              </div>
               <div className="kv-row"><span>方向 / 影响级别</span><strong className="mono">{effectiveSelected.direction.toUpperCase()} / {effectiveSelected.severity.toUpperCase()}</strong></div>
               <div className="kv-row">
                 <span>影响时域阴影</span>
@@ -1139,11 +1205,14 @@ export function TimetablePage() {
               {effectiveSelected.summary ? (
                 <div className="kv-row"><span>事件摘要</span><span style={{ color: "var(--text-soft)", textAlign: "right" }}>{effectiveSelected.summary}</span></div>
               ) : null}
-              {effectiveSelected.url ? (
-                <div style={{ marginTop: 6 }}>
-                  <a className="button" href={effectiveSelected.url} target="_blank" rel="noreferrer">查看原文 ↗</a>
-                </div>
-              ) : null}
+              {(() => {
+                const href = safeHttpUrl(effectiveSelected.url);
+                return href ? (
+                  <div style={{ marginTop: 6 }}>
+                    <a className="button" href={href} target="_blank" rel="noopener noreferrer">查看原文 ↗</a>
+                  </div>
+                ) : null;
+              })()}
             </div>
             <div>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -1375,7 +1444,18 @@ export function TimetablePage() {
                     <td>
                       <StatusChip text={ev.isScheduled ? "未来" : "历史"} tone={ev.isScheduled ? "warn" : "info"} />
                     </td>
-                    <td><span className="tag">{ev.swimlane} · {ev.sourceName}</span></td>
+                    <td>
+                      <div className="tag-row">
+                        <span className="tag">{ev.swimlane} · {ev.sourceName}</span>
+                        {ev.market === "hk_equity" ? <span className="tag warn">HKEX · HKD</span> : null}
+                        {(() => {
+                          const cat = studyCategoryMeta(ev.studyCategory);
+                          return cat ? (
+                            <span className={`tag ${cat.tone === "warn" ? "warn" : ""}`}>{cat.badge}</span>
+                          ) : null;
+                        })()}
+                      </div>
+                    </td>
                     <td>
                       <strong>{ev.title}</strong>
                       {ev.summary ? <div className="muted-text" style={{ fontSize: 11.5 }}>{ev.summary}</div> : null}

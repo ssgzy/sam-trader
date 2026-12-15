@@ -165,6 +165,21 @@ export interface ResearchHistoricalCase {
   source: string;
 }
 
+export interface ResearchFundamentalItem {
+  fundamentalId: string;
+  symbol: string;
+  periodStart: string | null;
+  periodEnd: string;
+  filedAt: string;
+  fiscalYear: number;
+  fiscalQuarter: number | null;
+  metricName: string;
+  value: number;
+  unit: string;
+  currency: string | null;
+  source: string;
+}
+
 export interface EventStudyRef {
   category: string;
   categoryLabel: string;
@@ -189,7 +204,7 @@ export interface IntelEvent {
   sourceName: string;
   studyCategory?: string;
   swimlane: "macro" | "us_equity" | "whale" | "intel" | "signal";
-  market: "crypto" | "us_equity" | "macro";
+  market: "crypto" | "us_equity" | "hk_equity" | "macro";
   symbols: string[];
   title: string;
   summary?: string;
@@ -297,6 +312,125 @@ export interface OnlineCumPoint {
   top70CumNetEvPct: number | null;
 }
 
+export interface ScoreInversionNegativeDim {
+  dimension: string;
+  trainIc: number | null;
+  oosIc: number | null;
+  fullIc: number | null;
+  v1Weight: number;
+  v2Weight: number;
+}
+
+export interface ScoreInversionAlert {
+  active: boolean;
+  severity: string;
+  v1Gte70Count: number;
+  v1Gte70WinRatePct: number | null;
+  v1Gte70NetEvPct: number | null;
+  v1Lt60Count: number;
+  v1Lt60WinRatePct: number | null;
+  v1Lt60NetEvPct: number | null;
+  v1SpreadPct: number | null;
+  v2Gte70Count: number;
+  v2Gte70WinRatePct: number | null;
+  v2Gte70NetEvPct: number | null;
+  v2Lt60Count: number;
+  v2Lt60WinRatePct: number | null;
+  v2Lt60NetEvPct: number | null;
+  v2SpreadPct: number | null;
+  v2InversionResolved: boolean;
+  oosV2Gte70NetEvPct: number | null;
+  oosV2Lt60NetEvPct: number | null;
+  oosV2SpreadPct: number | null;
+  negativeIcDimensions: ScoreInversionNegativeDim[];
+  message: string;
+}
+
+export interface V2CalibrationDimension {
+  dimension: string;
+  v1Weight: number;
+  v2Weight: number;
+  weightDelta: number;
+  trainIc: number | null;
+  oosIc: number | null;
+  purgedOosIc: number | null;
+  fullIc: number | null;
+  action: string;
+  reason: string;
+}
+
+export interface V2CalibrationMetricSet {
+  trainIc: number | null;
+  oosIc: number | null;
+  purgedOosIc: number | null;
+  fullIc: number | null;
+  trainBuckets: OnlineEvalBucket[];
+  oosBuckets: OnlineEvalBucket[];
+  purgedOosBuckets: OnlineEvalBucket[];
+  fullBuckets: OnlineEvalBucket[];
+}
+
+export interface V2RrGateDiagnostic {
+  cappedCount: number;
+  cappedWinRatePct: number | null;
+  cappedAvgRetPct: number | null;
+  cappedNetEvPct: number | null;
+  uncappedCount: number;
+  uncappedWinRatePct: number | null;
+  uncappedAvgRetPct: number | null;
+  uncappedNetEvPct: number | null;
+  note: string;
+}
+
+export interface V2CalibrationData {
+  available: boolean;
+  version: string;
+  shadowOnly: boolean;
+  liveScorePyModified: boolean;
+  roundTripFeePct: number;
+  split: {
+    method: string;
+    trainRatio: number;
+    totalEvaluated: number;
+    trainCount: number;
+    oosCount: number;
+    embargoHours: number;
+    purgedOosCount: number;
+    cutoffTs: number | null;
+    cutoffAt: string | null;
+    trainStartAt: string | null;
+    trainEndAt: string | null;
+    oosStartAt: string | null;
+    oosEndAt: string | null;
+    sameTimestampSplitFallback: boolean;
+    zeroLookahead: boolean;
+  } | null;
+  weightFitting: {
+    minIcThreshold: number;
+    maxDimensionWeight: number;
+    sumWeights: number;
+    fallbackToV1: boolean;
+    v1Weights: Record<string, number>;
+    v2Weights: Record<string, number>;
+    dimensions: V2CalibrationDimension[];
+  } | null;
+  metrics: {
+    v1: V2CalibrationMetricSet;
+    v2: V2CalibrationMetricSet;
+    deltas: {
+      trainIcDelta: number | null;
+      oosIcDelta: number | null;
+      purgedOosIcDelta: number | null;
+      fullIcDelta: number | null;
+      oosGte70NetEvDeltaPct: number | null;
+      fullGte70NetEvDeltaPct: number | null;
+    };
+  } | null;
+  inversionAlert: ScoreInversionAlert | null;
+  rrGateDiagnostic: V2RrGateDiagnostic | null;
+  methodologyNote?: string;
+}
+
 export interface CalibrationData {
   available: boolean;
   weights: Record<
@@ -338,6 +472,8 @@ export interface CalibrationData {
   byCoin?: Array<OnlineGroupStat & { coin: string }>;
   dimensionOnlineIc?: OnlineDimIc[];
   cumulativeCurve?: OnlineCumPoint[];
+  inversionAlert?: ScoreInversionAlert | null;
+  v2Calibration?: V2CalibrationData | null;
 }
 
 export interface OpportunitiesData {
@@ -713,11 +849,124 @@ export interface EquityEarningsRef {
   daysAway: number;
 }
 
+export interface SecFundamentalMetricPoint {
+  value: number;
+  unit: string;
+  currency: string | null;
+  periodEnd: string;
+  periodStart: string | null;
+  fiscalYear: number;
+  fiscalQuarter: number | null;
+  form: string;
+  filedDate: string;
+  filedAt: string;
+  filedTs: number;
+  accessionNumber: string;
+}
+
+export interface SecFundamentalPeriod {
+  periodEnd: string;
+  form: string;
+  fiscalYear: number;
+  fiscalQuarter: number | null;
+  filedDate: string;
+  filedAt: string;
+  filedTs: number;
+  metrics: Record<string, number>;
+}
+
+export interface SecSymbolFundamentals {
+  symbol?: string;
+  cik?: string;
+  companyName?: string;
+  filingsCount: number;
+  fundamentalsCount: number;
+  latestFilingAt: string | null;
+  latestPeriodEnd: string | null;
+  latest: Record<string, SecFundamentalMetricPoint>;
+  recentPeriods?: SecFundamentalPeriod[];
+}
+
+export interface SecFilingItem {
+  accessionNumber: string;
+  symbol: string;
+  cik: string;
+  companyName: string;
+  form: string;
+  filingDate: string;
+  acceptanceAt: string | null;
+  acceptedTs: number | null;
+  reportDate: string | null;
+  items: string;
+  eventType: string;
+  importance: string;
+  title: string;
+  url: string;
+}
+
+export interface SecEdgarSummary {
+  totalFilings: number;
+  totalFundamentals: number;
+  syncedSymbols: number;
+  okSymbols: number;
+  formCounts: Record<string, number>;
+  latestFilingAt: string | null;
+  phase4LastEmitDate?: string | null;
+  phase4LastBatch?: string | null;
+}
+
+export interface SecSyncStateItem {
+  symbol: string;
+  cik: string;
+  companyName: string;
+  status: string;
+  filingsCount: number;
+  fundamentalsCount: number;
+  latestFilingAt: string | null;
+  latestPeriodEnd: string | null;
+  errorMessage: string;
+  updatedAt: string | null;
+}
+
+export interface SecEdgarData {
+  available: boolean;
+  updatedAt: string | null;
+  summary: SecEdgarSummary;
+  filings: SecFilingItem[];
+  fundamentalsBySymbol: Record<string, SecSymbolFundamentals>;
+  syncState?: SecSyncStateItem[];
+}
+
+export interface HkexAnnouncement {
+  id: string;
+  symbol: string;
+  companyName: string;
+  title: string;
+  summary: string;
+  url: string;
+  publishedTs: number | null;
+  publishedAt: string | null;
+  eventType: string;
+  sentiment: string;
+  importance: string;
+  source: string;
+}
+
+export interface HkexSummary {
+  count: number;
+  advancing: number;
+  declining: number;
+  avg1dPct: number | null;
+  announcementsCount?: number;
+  anchors?: EquityItem[];
+}
+
 export interface EquityItem {
   symbol: string;
   name: string;
   group: string;
   groupLabel: string;
+  market?: "us_equity" | "hk_equity";
   note: string;
   exchange: string;
   currency: string;
@@ -736,6 +985,7 @@ export interface EquityItem {
   asOfDate: string;
   spark: number[];
   nextEarnings: EquityEarningsRef | null;
+  secFundamentals?: SecSymbolFundamentals | null;
 }
 
 export interface EquityGroup {
@@ -775,6 +1025,14 @@ export interface EquitiesData {
   items: EquityItem[];
   seriesBySymbol: Record<string, EquitySeries>;
   upcomingEarnings: EquityEarningsRef[];
+  hkexSummary?: HkexSummary | null;
+  hkexAnnouncements?: HkexAnnouncement[];
+  secEdgar?: {
+    available: boolean;
+    updatedAt: string | null;
+    summary: SecEdgarSummary;
+    recentFilings: SecFilingItem[];
+  } | null;
 }
 
 export interface UpcomingHighlight {
@@ -838,6 +1096,8 @@ export interface SmartMoneyOverviewData {
     declining: number;
     anchors: EquityItem[];
     upcomingMacro: UpcomingHighlight[];
+    hkexSummary?: HkexSummary | null;
+    secSummary?: SecEdgarSummary | null;
   };
   timeline: IntelEvent[];
 }
@@ -856,6 +1116,175 @@ export interface AgentStatusData {
   supportedModels: Array<"deepseek-v4-pro" | "deepseek-flash">;
   defaultModel: "deepseek-v4-pro" | "deepseek-flash";
   historyCount: number;
+}
+
+export interface EventStudyAgentCatalyst {
+  eventId: string;
+  title: string;
+  swimlane: string;
+  severity: string;
+  timing: "upcoming" | "recent";
+  hoursAway: number;
+  occurredAt: string | null;
+  matchScope: "symbol" | "macro" | "macro_btc" | "macro_spy";
+  category: string;
+  categoryLabel: string;
+  sampleCount: number;
+  ret1hAvgPct: number | null;
+  ret4hAvgPct: number | null;
+  ret24hAvgPct: number | null;
+  winRate24hPct: number | null;
+  mfe24hAvgPct: number | null;
+  mae24hAvgPct: number | null;
+  volAmpRatio: number | null;
+  isCalibrated: boolean;
+}
+
+export interface EventStudyAgentContext {
+  available: boolean;
+  asOf: string | null;
+  eventsScanned: number;
+  outcomesComputed: number;
+  calibratedCategories: number;
+  matchedCount: number;
+  maxVolAmpRatio: number | null;
+  matchedCatalysts: EventStudyAgentCatalyst[];
+}
+
+export interface CalibrationAgentDimIc {
+  dimension: string;
+  weight: number;
+  backtestIc: number | null;
+  onlineIc: number | null;
+  sampleCount: number;
+  nonZeroCount: number;
+  statusNote: string;
+}
+
+export interface CalibrationAgentV2Summary {
+  available: boolean;
+  version?: string | null;
+  shadowOnly?: boolean;
+  split?: {
+    method?: string | null;
+    totalEvaluated?: number | null;
+    trainCount?: number | null;
+    oosCount?: number | null;
+    purgedOosCount?: number | null;
+    zeroLookahead?: boolean | null;
+  } | null;
+  v2Weights?: Record<string, number> | null;
+  metricsSummary?: {
+    v1TrainIc: number | null;
+    v1OosIc: number | null;
+    v1PurgedOosIc: number | null;
+    v2TrainIc: number | null;
+    v2OosIc: number | null;
+    v2PurgedOosIc: number | null;
+    deltas?: Record<string, number | null> | null;
+  } | null;
+  inversionAlert?: {
+    active: boolean;
+    severity?: string | null;
+    v1SpreadPct: number | null;
+    v2SpreadPct: number | null;
+    oosV2SpreadPct: number | null;
+    v2Gte70WinRatePct: number | null;
+    v2Gte70NetEvPct: number | null;
+    v2InversionResolved: boolean;
+    message?: string | null;
+  } | null;
+  rrGateDiagnostic?: {
+    cappedCount?: number | null;
+    cappedWinRatePct: number | null;
+    cappedNetEvPct: number | null;
+    uncappedWinRatePct: number | null;
+    uncappedNetEvPct: number | null;
+    note?: string | null;
+  } | null;
+}
+
+export interface CalibrationAgentContext {
+  available: boolean;
+  scoreEvalCount: number;
+  scoreLogCount: number;
+  onlineSummary: {
+    count: number;
+    winRatePct: number | null;
+    avgRetPct: number | null;
+    netEvPct: number | null;
+    earliestEvalAt: string | null;
+    latestEvalAt: string | null;
+  } | null;
+  onlineBuckets: Array<{
+    key: string;
+    label: string;
+    count: number;
+    winRatePct: number | null;
+    avgRetPct: number | null;
+    netEvPct: number | null;
+    medianRetPct: number | null;
+  }>;
+  dimensionOnlineIc: CalibrationAgentDimIc[];
+  positiveIcDimensions: CalibrationAgentDimIc[];
+  negativeIcDimensions: CalibrationAgentDimIc[];
+  symbolOnlineStats: {
+    coin: string;
+    count: number;
+    winRatePct: number | null;
+    avgRetPct: number | null;
+    netEvPct: number | null;
+  } | null;
+  scoreInverted: boolean;
+  scoreInversionWarning: string | null;
+  hasV2Calibration: boolean;
+  v2Calibration: CalibrationAgentV2Summary | null;
+}
+
+export interface PersonalJournalSymbolStats {
+  symbol: string;
+  totalTrades: number;
+  openTrades: number;
+  closedTrades: number;
+  winCount: number;
+  lossCount: number;
+  winRatePct: number | null;
+  avgRealizedR: number | null;
+  totalRealizedR: number;
+  realizedPnlUsd: number;
+  lowRrCount: number;
+  lowRrLossCount: number;
+}
+
+export interface PersonalJournalLesson {
+  tradeId: string;
+  symbol: string;
+  side: string;
+  status: string;
+  exitReason: string | null;
+  rrRatio: number | null;
+  realizedR: number | null;
+  realizedPnlUsd: number | null;
+  exitAt: string;
+  lesson: string;
+}
+
+export interface PersonalJournalAgentContext {
+  available: boolean;
+  hasHistory: boolean;
+  totalTrades: number;
+  openTrades: number;
+  closedTrades: number;
+  winCount: number;
+  lossCount: number;
+  winRatePct: number | null;
+  avgRealizedR: number | null;
+  totalRealizedR: number;
+  realizedPnlUsd: number;
+  lowRrCount: number;
+  lowRrLossCount: number;
+  symbolStats: PersonalJournalSymbolStats;
+  recentLessons: PersonalJournalLesson[];
 }
 
 export interface AgentQuantGate {
@@ -893,6 +1322,9 @@ export interface AgentQuantGate {
     invalidateBreachedNow: boolean;
     note: string;
   }>;
+  eventStudyContext?: EventStudyAgentContext | null;
+  calibrationContext?: CalibrationAgentContext | null;
+  personalJournalContext?: PersonalJournalAgentContext | null;
   levels: {
     currentPrice: number;
     recommendedEntry: number;
@@ -1146,6 +1578,90 @@ export interface ShadowTradeItem {
   why: string;
 }
 
+export interface ShadowSummaryStats {
+  startingEquityUsd: number;
+  realizedEquityUsd: number;
+  currentEquityUsd: number;
+  realizedPnlUsd: number;
+  unrealizedPnlUsd: number;
+  totalPnlUsd: number;
+  totalReturnPct: number;
+  rawSignalCount: number;
+  dedupedSignalCount: number;
+  totalTrades: number;
+  openTrades: number;
+  closedTrades: number;
+  winCount: number;
+  lossCount: number;
+  winRatePct: number | null;
+  profitFactor: number | null;
+  avgNetRetPct: number | null;
+  expectancyUsd: number | null;
+  maxDrawdownPct: number;
+}
+
+export interface V2ShadowCurvePoint {
+  ts: number;
+  time: string | null;
+  equityUsd: number;
+  realizedEquityUsd: number;
+  tradeId: string | null;
+  split?: "in_sample" | "out_of_sample" | string;
+  label: string;
+}
+
+export interface V2ShadowTradeItem extends ShadowTradeItem {
+  v1Score?: number | null;
+  split?: "in_sample" | "out_of_sample" | string;
+}
+
+export interface V2ShadowComparison {
+  v1CurrentEquityUsd: number | null;
+  v2CurrentEquityUsd: number | null;
+  equityDeltaUsd: number | null;
+  v1TotalReturnPct: number | null;
+  v2TotalReturnPct: number | null;
+  returnDeltaPct: number | null;
+  v1WinRatePct: number | null;
+  v2WinRatePct: number | null;
+  winRateDeltaPct: number | null;
+  v1ProfitFactor: number | null;
+  v2ProfitFactor: number | null;
+  v1MaxDrawdownPct: number | null;
+  v2MaxDrawdownPct: number | null;
+  v1TotalTrades: number | null;
+  v2TotalTrades: number | null;
+  oosV1CurrentEquityUsd: number | null;
+  oosV2CurrentEquityUsd: number | null;
+  oosEquityDeltaUsd: number | null;
+  oosV1ReturnPct: number | null;
+  oosV2ReturnPct: number | null;
+  oosReturnDeltaPct: number | null;
+  oosV1ClosedTrades: number | null;
+  oosV2ClosedTrades: number | null;
+  oosV1WinRatePct: number | null;
+  oosV2WinRatePct: number | null;
+  oosV1ProfitFactor: number | null;
+  oosV2ProfitFactor: number | null;
+  note?: string;
+}
+
+export interface V2ShadowData {
+  available: boolean;
+  shadowOnly: boolean;
+  weights?: Record<string, number>;
+  splitCutoffTs: number | null;
+  splitCutoffAt: string | null;
+  assumptions: ShadowPortfolioData["assumptions"];
+  summary: ShadowSummaryStats | null;
+  oosSummary: ShadowSummaryStats | null;
+  equityCurve: V2ShadowCurvePoint[];
+  oosEquityCurve: V2ShadowCurvePoint[];
+  byCoin: ShadowPortfolioData["byCoin"];
+  trades: V2ShadowTradeItem[];
+  comparison: V2ShadowComparison | null;
+}
+
 export interface ShadowPortfolioData {
   available: boolean;
   assumptions: {
@@ -1160,27 +1676,7 @@ export interface ShadowPortfolioData {
     horizonHours?: number;
     note?: string;
   };
-  summary: {
-    startingEquityUsd: number;
-    realizedEquityUsd: number;
-    currentEquityUsd: number;
-    realizedPnlUsd: number;
-    unrealizedPnlUsd: number;
-    totalPnlUsd: number;
-    totalReturnPct: number;
-    rawSignalCount: number;
-    dedupedSignalCount: number;
-    totalTrades: number;
-    openTrades: number;
-    closedTrades: number;
-    winCount: number;
-    lossCount: number;
-    winRatePct: number | null;
-    profitFactor: number | null;
-    avgNetRetPct: number | null;
-    expectancyUsd: number | null;
-    maxDrawdownPct: number;
-  };
+  summary: ShadowSummaryStats;
   equityCurve: Array<{
     ts: number;
     time: string | null;
@@ -1202,6 +1698,7 @@ export interface ShadowPortfolioData {
     avgNetRetPct: number | null;
   }>;
   trades: ShadowTradeItem[];
+  v2Shadow?: V2ShadowData | null;
 }
 
 export interface VirtualTradeItem {

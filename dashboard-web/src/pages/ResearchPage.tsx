@@ -2,13 +2,14 @@ import { useEffect, useMemo, useState } from "react";
 import type { EChartsOption } from "echarts";
 import { RefreshCw } from "lucide-react";
 import { useApi } from "../lib/api";
-import { formatLocalTime, formatNumber, formatPct, formatPrice } from "../lib/format";
+import { formatFundamentalValue, formatLocalTime, formatNumber, formatPct, formatPrice } from "../lib/format";
 import { EChartBox } from "../components/EChartBox";
 import { MetricItem, PageIntro, Panel, StatusChip } from "../components/Ui";
 import type {
   EventStudyData,
   ResearchBar,
   ResearchEnvelope,
+  ResearchFundamentalItem,
   ResearchHistoricalCase,
   ResearchInstrument,
   ResearchMetric,
@@ -16,10 +17,27 @@ import type {
   SmartMoneyEnvelope,
 } from "../types/api";
 
+const FUNDAMENTAL_METRIC_LABELS: Record<string, string> = {
+  revenue: "营业收入 (revenue)",
+  eps_diluted: "稀释每股收益 (eps_diluted)",
+  operating_cash_flow: "经营现金流 (operating_cash_flow)",
+  gross_margin: "毛利率 (gross_margin)",
+  operating_margin: "营业利润率 (operating_margin)",
+  debt_total: "总负债 (debt_total)",
+};
+
+const KNOWN_SEC_SYMBOLS = [
+  "AAPL", "AMD", "AMZN", "AVGO", "COIN", "GOOGL", "HOOD",
+  "MARA", "META", "MSFT", "MSTR", "MU", "NVDA", "PLTR", "TSLA",
+];
+
 export function ResearchPage() {
   const [assetClass, setAssetClass] = useState<"equity" | "crypto">("equity");
   const [selectedId, setSelectedId] = useState<string>("equity:NVDA");
   const [selectedCategory, setSelectedCategory] = useState<string>("ALL");
+  const [fundSymbol, setFundSymbol] = useState<string>("ALL");
+  const [fundMetric, setFundMetric] = useState<string>("ALL");
+  const [seenFundSymbols, setSeenFundSymbols] = useState<string[]>(KNOWN_SEC_SYMBOLS);
 
   const statusRes = useApi<ResearchEnvelope<ResearchStatusData>>("/api/research/status", 120000);
   const instRes = useApi<ResearchEnvelope<{ items: ResearchInstrument[] }>>(
@@ -31,8 +49,31 @@ export function ResearchPage() {
     "/api/research/historical-cases?limit=40",
     120000
   );
+  const fundUrl = useMemo(() => {
+    const params = new URLSearchParams({ limit: "150" });
+    if (fundSymbol !== "ALL") params.set("symbol", fundSymbol);
+    if (fundMetric !== "ALL") params.set("metric", fundMetric);
+    return `/api/research/fundamentals?${params.toString()}`;
+  }, [fundSymbol, fundMetric]);
+  const fundRes = useApi<ResearchEnvelope<{ items: ResearchFundamentalItem[]; page: { total: number; returned: number } }>>(
+    fundUrl,
+    120000
+  );
 
   const instruments = instRes.data?.data?.items || [];
+  const selectedInstrument = useMemo(
+    () => instruments.find((i) => i.instrumentId === selectedId) || null,
+    [instruments, selectedId]
+  );
+
+  useEffect(() => {
+    const items = fundRes.data?.data?.items || [];
+    if (!items.length) return;
+    setSeenFundSymbols((prev) => {
+      const merged = new Set([...prev, ...items.map((x) => x.symbol)]);
+      return merged.size === prev.length ? prev : Array.from(merged).sort();
+    });
+  }, [fundRes.data]);
 
   useEffect(() => {
     if (instruments.length > 0 && !instruments.some((i) => i.instrumentId === selectedId)) {
@@ -54,6 +95,10 @@ export function ResearchPage() {
   const es = esRes.data?.data;
   const historicalCases = casesRes.data?.data?.items || [];
   const historicalTotal = casesRes.data?.data?.page?.total ?? status?.data?.rowCounts?.historical_outcomes ?? 0;
+  const fundamentals = fundRes.data?.data?.items || [];
+  const fundamentalsTotal = fundRes.data?.data?.page?.total ?? status?.data?.rowCounts?.fundamentals ?? 0;
+  const missingSources = status?.missingSources || [];
+  const allSourcesLive = Boolean(status && status.sourceState === "live" && !status.stale && missingSources.length === 0);
 
   const activeCategories = useMemo(
     () => (es?.categories || []).filter((c) => c.sampleCount > 0),
@@ -142,27 +187,54 @@ export function ResearchPage() {
     metricsRes.refresh();
     esRes.refresh();
     casesRes.refresh();
+    fundRes.refresh();
   };
 
   return (
     <div>
       <PageIntro
         kicker="INTELLIGENCE & RESEARCH / RESEARCH & EVENT STUDY"
-        title="Quantitative Event Study & Phase 4 不可变研究数据层"
-        description="热冷双层研究架构：宿主机 Event Study 引擎按 available_at <= as_of 严格回算全源事件的 T+1h/4h/24h/7d 收益、MFE/MAE 与波动放大率，并同步归档至 /srv/sam-trader-data 不可变 DuckDB/Parquet 冷库。"
+        title="Quantitative Event Study & 不可变研究数据湖 (LIVE)"
+        description="热冷双层研究架构：宿主机 Event Study 引擎按 available_at <= as_of 严格回算全源事件（含 SEC 8-K/Form4 与 HKEX 公告）的 T+1h/4h/24h/7d 收益、MFE/MAE 与波动放大率，并归档至 /srv/sam-trader-data 不可变 DuckDB/Parquet 冷库。"
         actions={
-          <button className="button" onClick={refreshAll}>
-            <RefreshCw size={12} /> 刷新研究快照
-          </button>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            {status ? (
+              <StatusChip
+                text={
+                  allSourcesLive
+                    ? "DATA LAKE LIVE · 0 MISSING"
+                    : `${status.sourceState.toUpperCase()}${missingSources.length ? ` · ${missingSources.length} MISSING` : ""}`
+                }
+                tone={allSourcesLive ? "good" : "warn"}
+              />
+            ) : null}
+            <button className="button" onClick={refreshAll}>
+              <RefreshCw size={12} /> 刷新研究快照
+            </button>
+          </div>
         }
       />
 
       <section className="metrics-strip">
         <MetricItem
-          label="SNAPSHOT STATE"
-          value={status ? (status.stale ? "STALE" : "FRESH") : "—"}
-          note={status ? (status.stale ? "已超过鲜度阈值" : "鲜度闸门通过（每日 08:30 刷新 · 周末感知）") : "读取中…"}
-          tone={status && !status.stale ? "positive" : "warning-text"}
+          label="DATA LAKE STATE"
+          value={
+            status
+              ? allSourcesLive
+                ? "LIVE · FRESH"
+                : `${status.sourceState.toUpperCase()} · ${status.stale ? "STALE" : "FRESH"}`
+              : "—"
+          }
+          note={
+            status
+              ? allSourcesLive
+                ? "全部零密钥公开源已上线 (0 missing · 周末/节假日感知)"
+                : status.stale
+                ? "已超过鲜度阈值"
+                : `待接入 ${missingSources.length} 项数据源`
+              : "读取中…"
+          }
+          tone={allSourcesLive ? "positive" : status && !status.stale ? "positive" : "warning-text"}
         />
         <MetricItem
           label="EVENT STUDY (HOT)"
@@ -171,15 +243,15 @@ export function ResearchPage() {
           tone={es && es.summary.outcomesComputed > 0 ? "positive" : "warning-text"}
         />
         <MetricItem
-          label="DUCKDB HISTORICAL OUTCOMES"
-          value={`${historicalTotal} / ${status?.data?.rowCounts?.news_events ?? 0}`}
-          note="冷库归档 historical_outcomes / news_events"
-          tone={historicalTotal > 0 ? "positive" : "warning-text"}
+          label="SEC EDGAR FUNDAMENTALS"
+          value={`${status?.data?.rowCounts?.fundamentals ?? fundamentalsTotal} 条`}
+          note={`PIT XBRL 财报指标 · 历史结果 ${historicalTotal} / 新闻事件 ${status?.data?.rowCounts?.news_events ?? 0}`}
+          tone={(status?.data?.rowCounts?.fundamentals ?? fundamentalsTotal) > 0 ? "positive" : "warning-text"}
         />
         <MetricItem
           label="DUCKDB INSTRUMENTS / BARS"
           value={`${status?.data?.rowCounts?.instruments ?? 0} / ${status?.data?.rowCounts?.market_bars ?? 0}`}
-          note={`指标行 ${status?.data?.rowCounts?.market_metrics ?? 0} · 美股 + 核心加密`}
+          note={`指标行 ${status?.data?.rowCounts?.market_metrics ?? 0} · 美股 + 港股科技 + 加密`}
           tone="positive"
         />
       </section>
@@ -372,11 +444,108 @@ export function ResearchPage() {
         </div>
       </Panel>
 
+      {/* Phase 5B: SEC EDGAR Point-in-Time Fundamentals (GET /api/research/fundamentals) */}
+      <Panel
+        className="section-gap"
+        kicker="SEC EDGAR POINT-IN-TIME FUNDAMENTALS · GET /api/research/fundamentals"
+        title={`SEC EDGAR 基本面财报数据库（当前展示 ${fundamentals.length} / 匹配 ${fundamentalsTotal} 条）`}
+        description="直接查询 DuckDB 不可变冷库 fundamentals 表；严格保留原始 acceptanceDateTime 作为 filedAt，杜绝前视泄漏与 6M/9M YTD 混叠。"
+        edge="accent"
+        flush
+        right={
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <select
+              className="select-field mono"
+              value={fundSymbol}
+              onChange={(e) => setFundSymbol(e.target.value)}
+              aria-label="筛选财报标的"
+            >
+              <option value="ALL">全部美股 ({seenFundSymbols.length})</option>
+              {seenFundSymbols.map((sym) => (
+                <option key={sym} value={sym}>{sym}</option>
+              ))}
+            </select>
+            <select
+              className="select-field"
+              value={fundMetric}
+              onChange={(e) => setFundMetric(e.target.value)}
+              aria-label="筛选财务指标"
+            >
+              <option value="ALL">全部指标 (6)</option>
+              {Object.entries(FUNDAMENTAL_METRIC_LABELS).map(([k, lbl]) => (
+                <option key={k} value={k}>{lbl}</option>
+              ))}
+            </select>
+            {(fundSymbol !== "ALL" || fundMetric !== "ALL") ? (
+              <button
+                type="button"
+                className="button"
+                style={{ minHeight: 28, padding: "0 8px", fontSize: 11 }}
+                onClick={() => {
+                  setFundSymbol("ALL");
+                  setFundMetric("ALL");
+                }}
+              >
+                重置
+              </button>
+            ) : null}
+          </div>
+        }
+      >
+        <div className="table-scroll" style={{ maxHeight: 380, overflowY: "auto" }}>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>标的</th>
+                <th>报告期 (periodEnd)</th>
+                <th>财年 / 季度</th>
+                <th>披露时间 (filedAt · PIT)</th>
+                <th>财务指标 (metricName)</th>
+                <th className="right">数值</th>
+                <th>单位</th>
+                <th>数据源</th>
+              </tr>
+            </thead>
+            <tbody>
+              {fundamentals.map((f) => (
+                <tr key={f.fundamentalId}>
+                  <td><strong>{f.symbol}</strong></td>
+                  <td className="mono">{f.periodEnd}</td>
+                  <td className="mono">
+                    <span className="tag">
+                      FY{f.fiscalYear}{f.fiscalQuarter ? ` Q${f.fiscalQuarter}` : " FY"}
+                    </span>
+                  </td>
+                  <td className="mono" style={{ whiteSpace: "nowrap", fontSize: 11 }}>
+                    {formatLocalTime(f.filedAt)}
+                  </td>
+                  <td>
+                    <strong>{FUNDAMENTAL_METRIC_LABELS[f.metricName] || f.metricName}</strong>
+                  </td>
+                  <td className={`right mono ${f.value < 0 ? "negative" : "positive"}`}>
+                    <strong>{formatFundamentalValue(f.value, f.unit, f.currency)}</strong>
+                  </td>
+                  <td className="mono muted-text" style={{ fontSize: 11 }}>{f.unit}</td>
+                  <td><span className="tag good mono" style={{ fontSize: 10.5 }}>{f.source}</span></td>
+                </tr>
+              ))}
+              {fundamentals.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="muted-text" style={{ textAlign: "center", padding: 20 }}>
+                    当前筛选条件下暂无 SEC EDGAR 基本面财报记录。
+                  </td>
+                </tr>
+              ) : null}
+            </tbody>
+          </table>
+        </div>
+      </Panel>
+
       {/* Immutable DuckDB Market Bars & Provenance */}
       <div className="grid-two section-gap">
         <Panel
           kicker="DUCKDB IMMUTABLE READ MODEL"
-          title="已归档不可变市场日线（Crypto + US Equity）"
+          title="已归档不可变市场日线（Crypto + US & HKEX Equity）"
           edge="accent"
           right={
             <>
@@ -384,7 +553,7 @@ export function ResearchPage() {
                 className={`button ${assetClass === "equity" ? "active" : ""}`}
                 onClick={() => { setAssetClass("equity"); setSelectedId("equity:NVDA"); }}
               >
-                US Equity
+                US / HKEX Equity
               </button>
               <button
                 className={`button ${assetClass === "crypto" ? "active" : ""}`}
@@ -395,7 +564,7 @@ export function ResearchPage() {
               <select className="select-field" value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
                 {instruments.map((item) => (
                   <option key={item.instrumentId} value={item.instrumentId}>
-                    {item.symbol} · {item.name}
+                    {item.symbol} · {item.name} ({item.currency})
                   </option>
                 ))}
               </select>
@@ -403,7 +572,12 @@ export function ResearchPage() {
           }
         >
           <div className="grid-three" style={{ marginBottom: 14 }}>
-            <div className="kv-row"><span>最新价</span><strong className="mono">{formatPrice(findMetric("last_price") ?? bars.at(-1)?.close)}</strong></div>
+            <div className="kv-row">
+              <span>最新价 ({selectedInstrument?.currency || "USD"})</span>
+              <strong className="mono">
+                {formatPrice(findMetric("last_price") ?? bars.at(-1)?.close, selectedInstrument?.currency || bars.at(-1)?.currency)}
+              </strong>
+            </div>
             <div className="kv-row"><span>日涨跌</span><strong className="mono">{formatPct(findMetric("price_change_pct_24h"))}</strong></div>
             <div className="kv-row">
               <span>{assetClass === "equity" ? "20D波动 / RSI14" : "24H 成交额"}</span>
@@ -443,7 +617,7 @@ export function ResearchPage() {
                 {bars.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="muted-text" style={{ textAlign: "center", padding: 18 }}>
-                      该标的当前在 DuckDB 冷库仅归档事件研究记录，日线 OHLCV 覆盖 BTC/USDT、ETH/USDT 与 26 支美股。
+                      该标的当前在 DuckDB 冷库仅归档事件研究记录，日线 OHLCV 覆盖 BTC/USDT、ETH/USDT、26 支美股与 8 支港股科技 (HKEX)。
                     </td>
                   </tr>
                 ) : null}
@@ -456,25 +630,61 @@ export function ResearchPage() {
           kicker="COVERAGE & PROVENANCE"
           title="数据覆盖度与溯源凭证"
           description={status?.data?.snapshotId ? `Snapshot ${status.data.snapshotId.slice(0, 22)}…` : "读取中…"}
-          edge="warn"
+          edge={allSourcesLive ? "accent" : "warn"}
+          right={
+            status ? (
+              <StatusChip
+                text={allSourcesLive ? "ALL SOURCES LIVE · 0 MISSING" : `${status.sourceState.toUpperCase()} · ${missingSources.length} MISSING`}
+                tone={allSourcesLive ? "good" : "warn"}
+              />
+            ) : undefined
+          }
         >
-          <span className="eyebrow">已观测指标（含美股技术面与加密日线）</span>
+          <span className="eyebrow">已观测指标（含美股/港股技术面与加密日线）</span>
           <div className="tag-row" style={{ margin: "8px 0 14px" }}>
             {(status?.data?.coverage?.marketMetrics?.observedMetrics || []).map((m) => (
               <span className="tag good" key={m}>{m}</span>
             ))}
           </div>
 
-          <span className="eyebrow">尚未接入的数据源（诚实标示，不伪造）</span>
-          <div className="tag-row" style={{ margin: "8px 0 14px" }}>
-            {(status?.missingSources || []).map((s) => (
-              <span className="tag warn" key={s}>{s}</span>
-            ))}
+          <span className="eyebrow">数据源完备状态（零密钥全公开源闭环）</span>
+          <div style={{ margin: "8px 0 14px" }}>
+            {missingSources.length === 0 ? (
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 6,
+                  border: "1px solid color-mix(in srgb, var(--accent) 45%, var(--line))",
+                  background: "color-mix(in srgb, var(--accent) 9%, var(--surface-2))",
+                  fontSize: 12,
+                }}
+              >
+                <strong className="positive">✓ 全部零密钥公开数据源已 LIVE（missingSources = 0）</strong>
+                {(status?.data?.coverage?.implementedNow || []).length > 0 ? (
+                  <div className="tag-row" style={{ marginTop: 6 }}>
+                    {(status?.data?.coverage?.implementedNow || []).map((item) => (
+                      <span className="tag good" key={item} style={{ fontSize: 10.5 }}>{item}</span>
+                    ))}
+                  </div>
+                ) : null}
+                {(status?.data?.coverage?.notYetImplemented || []).length > 0 ? (
+                  <div className="muted-text" style={{ fontSize: 11, marginTop: 6 }}>
+                    可选扩展：{status?.data?.coverage?.notYetImplemented.join(" · ")}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div className="tag-row">
+                {missingSources.map((s) => (
+                  <span className="tag warn" key={s}>{s}</span>
+                ))}
+              </div>
+            )}
           </div>
 
           <span className="eyebrow">来源凭证 (PROVENANCE)</span>
           <div className="kv-list" style={{ marginTop: 8 }}>
-            {(status?.provenance || []).slice(0, 12).map((p, idx) => (
+            {(status?.provenance || []).slice(0, 14).map((p, idx) => (
               <div className="kv-row" key={`${p.source}-${p.dataset}-${idx}`}>
                 <div>
                   <strong>{p.dataset}</strong>

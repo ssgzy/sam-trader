@@ -1,11 +1,12 @@
 {
-  "version": 2,
-  "updatedAt": "2026-12-04",
+  "version": 3,
+  "updatedAt": "2026-12-15",
   "groups": [
     { "id": "macro_etf", "label": "大盘 / 宏观 ETF" },
     { "id": "ai_semi", "label": "AI / 半导体" },
     { "id": "big_tech", "label": "科技巨头" },
-    { "id": "crypto_beta", "label": "加密概念 / 高弹性" }
+    { "id": "crypto_beta", "label": "加密概念 / 高弹性" },
+    { "id": "hkex_tech", "label": "港股科技 (HKEX)" }
   ],
   "overlaySymbols": ["SPY", "QQQ", "NVDA", "ANT", "SKHY", "TSLA", "MSTR", "COIN", "GLD"],
   "symbols": [
@@ -37,6 +38,15 @@
     { "symbol": "MARA", "name": "MARA Holdings", "group": "crypto_beta", "note": "BTC 矿企算力弹性" },
     { "symbol": "IBIT", "name": "iShares Bitcoin Trust", "group": "crypto_beta", "note": "美股现货 BTC ETF 主力" },
     { "symbol": "HOOD", "name": "Robinhood Markets", "group": "crypto_beta", "note": "散户加密与期权活跃度" },
-    { "symbol": "PLTR", "name": "Palantir Technologies", "group": "crypto_beta", "note": "AI 软件高动量标杆" }
+    { "symbol": "PLTR", "name": "Palantir Technologies", "group": "crypto_beta", "note": "AI 软件高动量标杆" },
+
+    { "symbol": "0700.HK", "name": "Tencent Holdings", "group": "hkex_tech", "note": "腾讯控股 · 港股互联网与 AI 生态龙头" },
+    { "symbol": "9988.HK", "name": "Alibaba Group", "group": "hkex_tech", "note": "阿里巴巴-W · 阿里云与大模型核心" },
+    { "symbol": "3690.HK", "name": "Meituan", "group": "hkex_tech", "note": "美团-W · 本地生活与即时零售龙头" },
+    { "symbol": "1810.HK", "name": "Xiaomi Corp.", "group": "hkex_tech", "note": "小米集团-W · 人车家全生态与端侧硬件" },
+    { "symbol": "0981.HK", "name": "SMIC", "group": "hkex_tech", "note": "中芯国际 · 晶圆代工国产替代核心" },
+    { "symbol": "9888.HK", "name": "Baidu Inc.", "group": "hkex_tech", "note": "百度集团-SW · 自动驾驶与大模型" },
+    { "symbol": "9618.HK", "name": "JD.com Inc.", "group": "hkex_tech", "note": "京东集团-SW · 供应链电商与物流" },
+    { "symbol": "0992.HK", "name": "Lenovo Group", "group": "hkex_tech", "note": "联想集团 · AI PC 与算力服务器龙头" }
   ]
 }

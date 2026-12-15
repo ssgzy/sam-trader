@@ -24,6 +24,7 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -31,7 +32,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,7 @@ BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB = BASE_DIR / "data" / "intel_hot.sqlite"
 DEFAULT_WATCHLIST = BASE_DIR / "watchlist.json"
 DEFAULT_SECRET_ENV = Path("/srv/sam-trader/secrets/news-provider.env")
+DEFAULT_DATA_ROOT = Path("/srv/sam-trader-data")
 USER_AGENT = "SamTraderMarketIntel/3.0 (RaspberryPi; ResearchOnly; contact=local@sam-trader)"
 
 CORE_CRYPTO = ("BTC", "ETH", "SOL", "HYPE", "ZEC", "DOGE", "SUI", "TRX", "XRP", "BNB")
@@ -82,6 +84,14 @@ ENTITY_ALIASES: tuple[tuple[str, str], ...] = (
     ("federal reserve", "SPY"),
     ("fomc", "SPY"),
     ("treasury", "TLT"),
+    ("tencent", "0700.HK"),
+    ("alibaba", "9988.HK"),
+    ("meituan", "3690.HK"),
+    ("xiaomi", "1810.HK"),
+    ("smic", "0981.HK"),
+    ("baidu", "9888.HK"),
+    ("jd.com", "9618.HK"),
+    ("lenovo", "0992.HK"),
 )
 
 URGENT_KEYWORDS = (
@@ -847,21 +857,293 @@ def load_watchlist_symbols(path: Path) -> set[str]:
         return {"SPY", "QQQ", "NVDA", "TSLA", "AAPL", "MSFT", "MSTR", "COIN", "IBIT"}
 
 
+def canonical_json_bytes(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
+
+
+def sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o640) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def _map_news_event_type(category: str, duck_sym: str) -> str:
+    cat = str(category or "").upper().strip()
+    if cat in ("SECURITY", "REGULATION"):
+        return "regulation"
+    if cat == "MACRO":
+        return "macro_event"
+    if cat == "EARNINGS":
+        return "earnings"
+    if cat == "CRYPTO_NEWS":
+        return "industry_news"
+    if duck_sym.endswith(".HK"):
+        return "hkex_announcement"
+    if cat == "EQUITY_NEWS":
+        return "company_news"
+    return "industry_news"
+
+
+def emit_phase4_news_batch(
+    *,
+    con: sqlite3.Connection,
+    data_root: Path,
+    collected_at: datetime,
+    watchlist_symbols: set[str],
+    lookback_days: int = 60,
+    max_items: int = 250,
+) -> dict[str, Any] | None:
+    """Emit canonical Phase 4 staging NDJSON + audited receipt for news_public."""
+    staging_dir = data_root / "staging" / "incoming"
+    receipts_dir = data_root / "receipts" / "incoming"
+    if not staging_dir.is_dir() or not receipts_dir.is_dir():
+        raise RuntimeError(f"Phase 4 incoming dirs missing under {data_root}")
+
+    collected_ts = int(collected_at.timestamp())
+    collected_iso = iso_from_ts(collected_ts)
+    today_utc = collected_at.date().isoformat()
+    min_ts = collected_ts - lookback_days * 86400
+
+    rows = [
+        dict(r)
+        for r in con.execute(
+            """
+            SELECT item_id, provider, provider_tier, source_name, category, market,
+                   title, summary, url, published_ts, fetched_ts, symbols_json,
+                   sentiment, severity, dedup_hash
+            FROM news_items
+            WHERE provider_tier = 'public' AND published_ts BETWEEN ? AND ?
+            ORDER BY published_ts DESC, item_id ASC
+            LIMIT ?
+            """,
+            (min_ts, collected_ts, max_items),
+        )
+    ]
+    if not rows:
+        return None
+
+    core_crypto_set = set(CORE_CRYPTO)
+
+    def map_symbol(raw_syms: list[str], market: str) -> tuple[str, str, str, str, str]:
+        for s in raw_syms:
+            sym = str(s).upper().strip()
+            if sym in core_crypto_set:
+                return (f"{sym}/USDT", f"crypto:{sym}-USDT", "crypto", "Binance", "USDT")
+            if sym.endswith(".HK"):
+                return (sym, f"equity:{sym}", "equity", "HKEX", "HKD")
+            if sym in watchlist_symbols:
+                return (sym, f"equity:{sym}", "equity", "US", "USD")
+        if market == "crypto":
+            return ("BTC/USDT", "crypto:BTC-USDT", "crypto", "Binance", "USDT")
+        return ("SPY", "equity:SPY", "equity", "US", "USD")
+
+    envelopes: list[dict[str, Any]] = []
+    counts = {"instruments": 0, "news_events": 0, "source_state": 0}
+    emitted_instruments: dict[str, tuple[str, str, str, str]] = {}
+    seen_news_ids: set[str] = set()
+    latest_pub_ts = 0
+
+    for row in rows:
+        dedup_hash = str(row["dedup_hash"] or "").strip()
+        if not dedup_hash:
+            continue
+        news_id = f"np:{dedup_hash}"
+        if news_id in seen_news_ids:
+            continue
+        try:
+            raw_syms = [str(s) for s in json.loads(row["symbols_json"] or "[]")]
+        except ValueError:
+            raw_syms = []
+        duck_sym, inst_id, asset_class, exchange, currency = map_symbol(raw_syms, str(row["market"] or ""))
+        pub_ts = min(int(row["published_ts"]), collected_ts)
+        fetched_ts = int(row["fetched_ts"]) if row["fetched_ts"] else pub_ts
+        avail_ts = min(collected_ts, max(pub_ts, fetched_ts))
+        pub_iso = iso_from_ts(pub_ts)
+        avail_iso = iso_from_ts(avail_ts)
+        if pub_ts > latest_pub_ts:
+            latest_pub_ts = pub_ts
+
+        sent = str(row["sentiment"] or "neutral").lower()
+        if sent not in ("positive", "negative", "neutral"):
+            sent = "neutral"
+        imp = str(row["severity"] or "low").lower()
+        if imp not in ("low", "medium", "high", "critical"):
+            imp = "low"
+
+        seen_news_ids.add(news_id)
+        emitted_instruments[duck_sym] = (inst_id, asset_class, exchange, currency)
+        news_rec = {
+            "news_id": news_id,
+            "symbol": duck_sym,
+            "entity": str(row["source_name"] or row["provider"] or "Public News")[:120],
+            "title": str(row["title"])[:200],
+            "content": str(row["summary"] or row["title"])[:500],
+            "published_time": pub_iso,
+            "event_time": pub_iso,
+            "available_at": avail_iso,
+            "event_type": _map_news_event_type(str(row["category"] or ""), duck_sym),
+            "sentiment": sent,
+            "importance": imp,
+            "confidence": 0.85 if row["provider"] == "official_rss" else 0.75,
+            "language": "en",
+            "canonical_url": str(row["url"] or "") or None,
+            "source": "news_public",
+            "source_record_id": f"news-public:{dedup_hash}",
+            "ingested_at": collected_iso,
+            "schema_version": 1,
+        }
+        envelopes.append({"dataset": "news_events", "record": news_rec})
+        counts["news_events"] += 1
+
+    if counts["news_events"] == 0:
+        return None
+
+    # Stable baseline instruments so fact_symbols_have_instruments always holds and unchanged rows deduplicate 100%
+    eff_iso = "2026-01-01T00:00:00Z"
+    for duck_sym in sorted(emitted_instruments):
+        inst_id, asset_class, exchange, currency = emitted_instruments[duck_sym]
+        inst_rec = {
+            "instrument_id": inst_id,
+            "symbol": duck_sym,
+            "name": duck_sym,
+            "asset_class": asset_class,
+            "exchange": exchange,
+            "currency": currency,
+            "active": True,
+            "effective_time": eff_iso,
+            "event_time": eff_iso,
+            "available_at": eff_iso,
+            "source": "news_public",
+            "source_record_id": f"news-inst:{duck_sym}",
+            "ingested_at": collected_iso,
+            "schema_version": 1,
+        }
+        envelopes.append({"dataset": "instruments", "record": inst_rec})
+        counts["instruments"] += 1
+
+    latest_pub_iso = iso_from_ts(latest_pub_ts) if latest_pub_ts > 0 else collected_iso
+    latest_pub_fresh = max(0, collected_ts - latest_pub_ts) if latest_pub_ts > 0 else 0
+    for ds_name, last_ev_iso, fresh_s in (
+        ("instruments", collected_iso, 0),
+        ("news_events", latest_pub_iso, latest_pub_fresh),
+    ):
+        ss_rec = {
+            "source": "news_public",
+            "dataset_name": ds_name,
+            "status": "healthy",
+            "observed_at": collected_iso,
+            "event_time": collected_iso,
+            "available_at": collected_iso,
+            "last_success_at": collected_iso,
+            "last_event_time": last_ev_iso,
+            "freshness_seconds": fresh_s,
+            "error_count": 0,
+            "message": f"Archived {counts[ds_name]} public news rows for {ds_name}",
+            "source_record_id": f"news-public-state:{ds_name}:{today_utc}",
+            "ingested_at": collected_iso,
+            "schema_version": 1,
+        }
+        envelopes.append({"dataset": "source_state", "record": ss_rec})
+        counts["source_state"] += 1
+
+    envelopes.sort(key=lambda env: (env["dataset"], env["record"]["source"], env["record"]["source_record_id"]))
+    batch_bytes = b"".join(canonical_json_bytes(env) + b"\n" for env in envelopes)
+    digest = sha256_bytes(batch_bytes)
+    batch_name = f"batch-{digest}.ndjson"
+    receipt_name = f"receipt-{digest}.json"
+    symbols_ordered = sorted(emitted_instruments.keys())
+
+    receipt = {
+        "manifest_version": 1,
+        "batch_id": f"news-public-{digest}",
+        "source": "news_public",
+        "provider": "Sam Trader Public News",
+        "origin": "local://sam-trader/market-intel/intel-hot",
+        "normalization_contract": {"name": "sam-research-core", "schema_version": 1},
+        "collected_at": collected_iso,
+        "coverage": {
+            "symbols": symbols_ordered,
+            "normalized_symbols": {s: s for s in symbols_ordered},
+            "kline_interval": "rss",
+            "lookback_days": lookback_days,
+            "ticker_window": "public-news",
+        },
+        "records": {
+            "total": sum(counts.values()),
+            "by_dataset": counts,
+        },
+        "staging": {
+            "file": batch_name,
+            "sha256": digest,
+            "bytes": len(batch_bytes),
+        },
+        "responses": [
+            {
+                "endpoint": "/local/intel_hot",
+                "symbol": "ALL",
+                "request_path": f"/local/intel_hot?items={counts['news_events']}&lookback_days={lookback_days}",
+                "sha256": digest,
+                "bytes": len(batch_bytes),
+            }
+        ],
+        "provenance": {
+            "authority": "public_rss_news_archive",
+            "authentication": "none",
+            "trading_capability": "none",
+        },
+    }
+    receipt_bytes = canonical_json_bytes(receipt) + b"\n"
+
+    # Commit batch first, receipt last
+    atomic_write_bytes(staging_dir / batch_name, batch_bytes, mode=0o640)
+    atomic_write_bytes(receipts_dir / receipt_name, receipt_bytes, mode=0o640)
+    return {
+        "batch": batch_name,
+        "receipt": receipt_name,
+        "totalRows": sum(counts.values()),
+        "byDataset": counts,
+        "symbols": len(symbols_ordered),
+    }
+
+
 def run_ingest(
     db_path: Path,
     watchlist_path: Path,
     secret_env_path: Path,
     providers: tuple[NewsProvider, ...] = ALL_PROVIDERS,
+    *,
+    emit_phase4: bool = False,
+    emit_phase4_daily: bool = False,
+    data_root: Path = DEFAULT_DATA_ROOT,
 ) -> dict[str, Any]:
-    now_i = int(time.time())
+    now_dt = datetime.now(UTC).replace(microsecond=0)
+    now_i = int(now_dt.timestamp())
+    today_utc = now_dt.date().isoformat()
     watchlist_symbols = load_watchlist_symbols(watchlist_path)
     secret_env = load_secret_env(secret_env_path)
     con = init_db(db_path)
 
     total_upserted = 0
     provider_results: dict[str, dict[str, Any]] = {}
+    phase4_res: dict[str, Any] | None = None
 
     try:
+        prev_meta = {str(r["k"]): str(r["v"]) for r in con.execute("SELECT k, v FROM meta")}
         prev_success = {
             str(r["provider"]): r["last_success_ts"]
             for r in con.execute("SELECT provider, last_success_ts FROM provider_status")
@@ -994,6 +1276,23 @@ def run_ingest(
         con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('last_ingest_ts', ?)", (str(now_i),))
         con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('total_stored', ?)", (str(total_stored),))
         con.commit()
+
+        should_emit = emit_phase4 or (
+            emit_phase4_daily
+            and prev_meta.get("phase4_last_emit_date") != today_utc
+            and (now_dt.hour > 0 or now_dt.minute >= 12)
+        )
+        if should_emit and total_stored > 0:
+            phase4_res = emit_phase4_news_batch(
+                con=con,
+                data_root=data_root,
+                collected_at=now_dt,
+                watchlist_symbols=watchlist_symbols,
+            )
+            if phase4_res is not None:
+                con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('phase4_last_emit_date', ?)", (today_utc,))
+                con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('phase4_last_batch', ?)", (phase4_res["batch"],))
+                con.commit()
     finally:
         con.close()
 
@@ -1003,6 +1302,7 @@ def run_ingest(
         "upserted": total_upserted,
         "totalStored": total_stored,
         "providers": provider_results,
+        "phase4": phase4_res,
     }
 
 
@@ -1011,8 +1311,18 @@ def main() -> None:
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     parser.add_argument("--watchlist", type=Path, default=DEFAULT_WATCHLIST)
     parser.add_argument("--secret-env", type=Path, default=DEFAULT_SECRET_ENV)
+    parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
+    parser.add_argument("--emit-phase4", action="store_true")
+    parser.add_argument("--emit-phase4-daily", action="store_true")
     args = parser.parse_args()
-    summary = run_ingest(args.db, args.watchlist, args.secret_env)
+    summary = run_ingest(
+        args.db,
+        args.watchlist,
+        args.secret_env,
+        emit_phase4=args.emit_phase4,
+        emit_phase4_daily=args.emit_phase4_daily,
+        data_root=args.data_root,
+    )
     print(json.dumps(summary, ensure_ascii=False))
 
 

@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh Sam Trader SEC EDGAR filings & XBRL fundamentals daily before Phase 4 materialization
+
+[Timer]
+OnCalendar=*-*-* 08:10:00
+RandomizedDelaySec=2m
+AccuracySec=1m
+Persistent=true
+Unit=sam-sec-edgar.service
+
+[Install]
+WantedBy=timers.target

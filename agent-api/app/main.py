@@ -114,6 +114,7 @@ def create_app(
         openapi_url=None,
     )
     application.state.runtime_dir = resolved_runtime
+    application.state.data_dir = resolved_data
     application.state.secret_file = resolved_secret
     application.state.store = AgentHistoryStore(resolved_data / "agent_history.db")
     application.state.active_streams = set()
@@ -236,6 +237,7 @@ def create_app(
                 req.positionSide,
                 req.positionSliderPct,
                 req.contractLeverage,
+                data_dir=application.state.data_dir,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -369,6 +371,7 @@ def create_app(
                 pos_side_val,
                 pos_slider,
                 contract_lev,
+                data_dir=application.state.data_dir,
             )
         except Exception:
             fresh_quant = None

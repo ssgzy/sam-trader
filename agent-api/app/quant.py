@@ -14,8 +14,10 @@ from __future__ import annotations
 import json
 import math
 import re
+import sqlite3
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,6 +33,596 @@ USER_AGENT = "Mozilla/5.0 (X11; Linux aarch64) SamTraderRiskAgent/1.0"
 # 交易摩擦与维持保证金常量（如需微调滑块测算严格度，可修改此处）
 ROUND_TRIP_FEE_PCT = 0.12  # 开平仓双边吃单手续费 (~0.05% x 2) + 止损触发滑点缓冲 = 0.12%
 CROSS_MAINT_MARGIN_PCT = 0.50  # OKX 100x 主流合约第一档维持保证金率约 0.50%
+JOURNAL_MIN_RECOMMENDED_RR = 1.2  # 与 journal.py 保持一致的低盈亏比告警线
+
+
+def _normalize_event_study_category_entry(cat_entry: dict[str, Any]) -> dict[str, Any] | None:
+    cat_key = str(cat_entry.get("category") or "").upper().strip()
+    if not cat_key:
+        return None
+    horizons = cat_entry.get("horizons") if isinstance(cat_entry.get("horizons"), dict) else {}
+    h1 = horizons.get("1h") if isinstance(horizons.get("1h"), dict) else {}
+    h4 = horizons.get("4h") if isinstance(horizons.get("4h"), dict) else {}
+    h24 = horizons.get("24h") if isinstance(horizons.get("24h"), dict) else {}
+    return {
+        "category": cat_key,
+        "categoryLabel": str(cat_entry.get("label") or cat_entry.get("categoryLabel") or cat_key),
+        "sampleCount": int(cat_entry.get("sampleCount") or 0),
+        "ret1hAvgPct": safe_float(h1.get("avgRetPct") if h1 else cat_entry.get("ret1hAvgPct")),
+        "ret4hAvgPct": safe_float(h4.get("avgRetPct") if h4 else cat_entry.get("ret4hAvgPct")),
+        "ret24hAvgPct": safe_float(h24.get("avgRetPct") if h24 else cat_entry.get("ret24hAvgPct")),
+        "winRate24hPct": safe_float(h24.get("winRatePct") if h24 else cat_entry.get("winRate24hPct")),
+        "mfe24hAvgPct": safe_float(cat_entry.get("mfe24hAvgPct")),
+        "mae24hAvgPct": safe_float(cat_entry.get("mae24hAvgPct")),
+        "volAmpRatio": safe_float(cat_entry.get("volAmpRatio")),
+        "isCalibrated": bool(cat_entry.get("isCalibrated", False)),
+    }
+
+
+def _resolve_event_study_category(
+    ev: dict[str, Any],
+    full_ev: dict[str, Any] | None,
+    cat_stats_by_key: dict[str, dict[str, Any]],
+    market_type: str,
+) -> str:
+    for src in (full_ev, ev):
+        if isinstance(src, dict):
+            ref = src.get("eventStudyRef")
+            if isinstance(ref, dict) and ref.get("category"):
+                return str(ref["category"]).upper().strip()
+
+    raw_cat = str(ev.get("category") or ev.get("sourceName") or "").upper().strip()
+    if raw_cat in cat_stats_by_key:
+        return raw_cat
+    alias_map = {
+        "CPI": "MACRO_CPI",
+        "FOMC": "MACRO_FOMC",
+        "FOMC_MINUTES": "MACRO_FOMC",
+        "NFP": "MACRO_NFP",
+        "CRYPTO_OPEX": "CRYPTO_OPEX",
+        "EARNINGS": "EARNINGS",
+        "PCE": "MACRO_OTHER",
+        "GDP": "MACRO_OTHER",
+        "PPI": "MACRO_OTHER",
+        "OPEX": "MACRO_OTHER",
+        "QUAD_WITCH": "MACRO_OTHER",
+        "MACRO": "MACRO_OTHER",
+        "MACRO_OTHER": "MACRO_OTHER",
+        "SECURITY": "NEWS_SECURITY",
+        "REGULATION": "NEWS_REGULATION",
+        "CRYPTO_NEWS": "NEWS_CRYPTO",
+        "EQUITY_NEWS": "NEWS_EQUITY",
+    }
+    if raw_cat in alias_map:
+        return alias_map[raw_cat]
+
+    hay = f"{ev.get('eventId', '')} {ev.get('title', '')}".upper()
+    if "FOMC" in hay or "议息" in hay:
+        return "MACRO_FOMC"
+    if "CPI" in hay:
+        return "MACRO_CPI"
+    if "NFP" in hay or "非农" in hay:
+        return "MACRO_NFP"
+    if "DERIBIT" in hay or "CRYPTO_OPEX" in hay or "期权交割" in hay:
+        return "CRYPTO_OPEX"
+    if "EARNINGS" in hay or "财报" in hay:
+        return "EARNINGS"
+
+    swim = str(ev.get("swimlane") or "").lower().strip()
+    if swim == "macro":
+        return "MACRO_OTHER"
+    if swim == "us_equity":
+        return "EARNINGS"
+    if swim == "whale":
+        return "WHALE_FILL"
+    if swim == "signal":
+        return "QUANT_SCORE"
+    if swim == "intel":
+        ev_id = str(ev.get("eventId") or "").lower()
+        if ev_id.startswith("intel:x:"):
+            return "ONCHAIN_ALERT"
+        return "NEWS_CRYPTO" if market_type == "crypto" else "NEWS_EQUITY"
+    return ""
+
+
+def build_event_study_context(
+    tt_snap: dict[str, Any],
+    es_snap: dict[str, Any],
+    sym: str,
+    market_type: str,
+) -> dict[str, Any]:
+    """将 Timetable 近期/即将到来的标的或宏观催化事件与 event_study.json 历史实证收益/波动统计匹配。"""
+    cat_stats_by_key: dict[str, dict[str, Any]] = {}
+    for entry in es_snap.get("categories") or []:
+        if isinstance(entry, dict):
+            norm = _normalize_event_study_category_entry(entry)
+            if norm:
+                cat_stats_by_key[norm["category"]] = norm
+
+    summary = es_snap.get("summary") if isinstance(es_snap.get("summary"), dict) else {}
+    events_by_id: dict[str, dict[str, Any]] = {}
+    for ev in tt_snap.get("events") or []:
+        if isinstance(ev, dict) and ev.get("eventId"):
+            events_by_id[str(ev["eventId"])] = ev
+
+    ref_now_ts = safe_float(tt_snap.get("nowTs")) or time.time()
+    candidates: list[tuple[dict[str, Any], float, dict[str, Any] | None]] = []
+    seen_ids: set[str] = set()
+
+    for hl in tt_snap.get("upcomingHighlights") or []:
+        if not isinstance(hl, dict):
+            continue
+        ev_id = str(hl.get("eventId") or f"hl:{hl.get('title', '')}")
+        hours_away = safe_float(hl.get("hoursAway"))
+        if hours_away is None or not (-24.0 <= hours_away <= 168.0):
+            continue
+        seen_ids.add(ev_id)
+        candidates.append((hl, hours_away, events_by_id.get(ev_id)))
+
+    for ev in tt_snap.get("events") or []:
+        if not isinstance(ev, dict):
+            continue
+        ev_id = str(ev.get("eventId") or "")
+        if not ev_id or ev_id in seen_ids:
+            continue
+        occ_ts = safe_float(ev.get("occurredTs"))
+        if occ_ts is None:
+            continue
+        hours_away = round((occ_ts - ref_now_ts) / 3600.0, 1)
+        if not (-24.0 <= hours_away <= 168.0):
+            continue
+        seen_ids.add(ev_id)
+        candidates.append((ev, hours_away, ev))
+
+    sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    matched: list[dict[str, Any]] = []
+
+    for ev, hours_away, full_ev in candidates:
+        syms_u = [str(s).upper() for s in (ev.get("symbols") or [])]
+        swim = str(ev.get("swimlane") or (full_ev.get("swimlane") if full_ev else "") or "").lower()
+        sev = str(ev.get("severity") or (full_ev.get("severity") if full_ev else "") or "medium").lower()
+        cat_key = _resolve_event_study_category(ev, full_ev, cat_stats_by_key, market_type)
+
+        match_scope: str | None = None
+        if sym in syms_u:
+            match_scope = "symbol"
+        elif cat_key == "CRYPTO_OPEX":
+            if market_type == "crypto":
+                match_scope = "macro_btc"
+        elif swim == "macro" or cat_key.startswith("MACRO_"):
+            match_scope = "macro"
+        elif swim in ("intel", "whale", "signal"):
+            if market_type == "crypto" and "BTC" in syms_u and sev in ("high", "critical"):
+                match_scope = "macro_btc"
+            elif market_type == "us_equity" and any(x in syms_u for x in ("SPY", "QQQ")) and sev in ("high", "critical"):
+                match_scope = "macro_spy"
+
+        if match_scope is None:
+            continue
+
+        stats = cat_stats_by_key.get(cat_key) if cat_key else None
+        if stats is None:
+            raw_ref = (full_ev.get("eventStudyRef") if isinstance(full_ev, dict) else None) or ev.get("eventStudyRef")
+            if isinstance(raw_ref, dict):
+                stats = _normalize_event_study_category_entry(raw_ref)
+        if stats is None:
+            continue
+
+        timing = "upcoming" if hours_away >= 0.0 else "recent"
+        matched.append(
+            {
+                "eventId": str(ev.get("eventId") or ""),
+                "title": str(ev.get("title") or ""),
+                "swimlane": swim or "macro",
+                "severity": sev,
+                "timing": timing,
+                "hoursAway": round(hours_away, 1),
+                "occurredAt": ev.get("occurredAt") or (full_ev.get("occurredAt") if full_ev else None),
+                "matchScope": match_scope,
+                "category": stats["category"],
+                "categoryLabel": stats["categoryLabel"],
+                "sampleCount": stats["sampleCount"],
+                "ret1hAvgPct": stats["ret1hAvgPct"],
+                "ret4hAvgPct": stats["ret4hAvgPct"],
+                "ret24hAvgPct": stats["ret24hAvgPct"],
+                "winRate24hPct": stats["winRate24hPct"],
+                "mfe24hAvgPct": stats["mfe24hAvgPct"],
+                "mae24hAvgPct": stats["mae24hAvgPct"],
+                "volAmpRatio": stats["volAmpRatio"],
+                "isCalibrated": stats["isCalibrated"],
+            }
+        )
+
+    matched.sort(
+        key=lambda item: (
+            0 if item["timing"] == "upcoming" else 1,
+            0 if item["matchScope"] == "symbol" else 1,
+            sev_rank.get(item["severity"], 4),
+            abs(float(item["hoursAway"])),
+        )
+    )
+    top_matched = matched[:6]
+    vol_amps = [float(m["volAmpRatio"]) for m in top_matched if m.get("volAmpRatio") is not None]
+
+    return {
+        "available": bool(es_snap) or bool(top_matched),
+        "asOf": es_snap.get("asOf") if isinstance(es_snap, dict) else None,
+        "eventsScanned": int(summary.get("eventsScanned") or 0),
+        "outcomesComputed": int(summary.get("outcomesComputed") or 0),
+        "calibratedCategories": int(summary.get("calibratedCategories") or 0),
+        "matchedCount": len(top_matched),
+        "maxVolAmpRatio": round(max(vol_amps), 3) if vol_amps else None,
+        "matchedCatalysts": top_matched,
+    }
+
+
+def _sanitize_v2_calibration(raw_v2: Any) -> dict[str, Any] | None:
+    """将 alpha-calib 写入的可选 v2Calibration 压缩为高信噪比摘要，避免 18KB 冗余分桶表撑爆 LLM 上下文。"""
+    if not isinstance(raw_v2, dict) or not raw_v2:
+        return None
+    if raw_v2.get("available") is False:
+        return None
+
+    # 若符合 alpha-calib V2 Walk-Forward 完整结构，提取核心摘要字段（~1.5KB）
+    if any(k in raw_v2 for k in ("weightFitting", "metrics", "inversionAlert", "split")):
+        split = raw_v2.get("split") if isinstance(raw_v2.get("split"), dict) else {}
+        wf = raw_v2.get("weightFitting") if isinstance(raw_v2.get("weightFitting"), dict) else {}
+        metrics = raw_v2.get("metrics") if isinstance(raw_v2.get("metrics"), dict) else {}
+        m_v1 = metrics.get("v1") if isinstance(metrics.get("v1"), dict) else {}
+        m_v2 = metrics.get("v2") if isinstance(metrics.get("v2"), dict) else {}
+        deltas = metrics.get("deltas") if isinstance(metrics.get("deltas"), dict) else {}
+        inv = raw_v2.get("inversionAlert") if isinstance(raw_v2.get("inversionAlert"), dict) else None
+        rr_diag = raw_v2.get("rrGateDiagnostic") if isinstance(raw_v2.get("rrGateDiagnostic"), dict) else None
+        return {
+            "available": bool(raw_v2.get("available", True)),
+            "version": raw_v2.get("version"),
+            "shadowOnly": bool(raw_v2.get("shadowOnly", True)),
+            "split": {
+                "method": split.get("method"),
+                "totalEvaluated": split.get("totalEvaluated"),
+                "trainCount": split.get("trainCount"),
+                "oosCount": split.get("oosCount"),
+                "purgedOosCount": split.get("purgedOosCount"),
+                "zeroLookahead": split.get("zeroLookahead"),
+            }
+            if split
+            else None,
+            "v2Weights": wf.get("v2Weights") if isinstance(wf.get("v2Weights"), dict) else None,
+            "metricsSummary": {
+                "v1TrainIc": safe_float(m_v1.get("trainIc")),
+                "v1OosIc": safe_float(m_v1.get("oosIc")),
+                "v1PurgedOosIc": safe_float(m_v1.get("purgedOosIc")),
+                "v2TrainIc": safe_float(m_v2.get("trainIc")),
+                "v2OosIc": safe_float(m_v2.get("oosIc")),
+                "v2PurgedOosIc": safe_float(m_v2.get("purgedOosIc")),
+                "deltas": deltas or None,
+            }
+            if (m_v1 or m_v2 or deltas)
+            else None,
+            "inversionAlert": {
+                "active": bool(inv.get("active", False)),
+                "severity": inv.get("severity"),
+                "v1SpreadPct": safe_float(inv.get("v1SpreadPct")),
+                "v2SpreadPct": safe_float(inv.get("v2SpreadPct")),
+                "oosV2SpreadPct": safe_float(inv.get("oosV2SpreadPct")),
+                "v2Gte70WinRatePct": safe_float(inv.get("v2Gte70WinRatePct")),
+                "v2Gte70NetEvPct": safe_float(inv.get("v2Gte70NetEvPct")),
+                "v2InversionResolved": bool(inv.get("v2InversionResolved", False)),
+                "message": inv.get("message"),
+            }
+            if inv
+            else None,
+            "rrGateDiagnostic": {
+                "cappedCount": rr_diag.get("cappedCount"),
+                "cappedWinRatePct": safe_float(rr_diag.get("cappedWinRatePct")),
+                "cappedNetEvPct": safe_float(rr_diag.get("cappedNetEvPct")),
+                "uncappedWinRatePct": safe_float(rr_diag.get("uncappedWinRatePct")),
+                "uncappedNetEvPct": safe_float(rr_diag.get("uncappedNetEvPct")),
+                "note": rr_diag.get("note"),
+            }
+            if rr_diag
+            else None,
+        }
+
+    # 兼容精简结构（如单元测试或自定义结构）
+    out: dict[str, Any] = {}
+    for k, v in raw_v2.items():
+        if isinstance(v, list) and len(v) > 40:
+            continue
+        out[k] = v
+    return out
+
+
+def build_calibration_context(cal_snap: dict[str, Any], sym: str) -> dict[str, Any]:
+    """读取 calibration.json 线上评估实证统计，检测高分桶倒挂并拆分正/负 IC 因子维度。"""
+    if not isinstance(cal_snap, dict) or not cal_snap:
+        return {
+            "available": False,
+            "scoreEvalCount": 0,
+            "scoreLogCount": 0,
+            "onlineSummary": None,
+            "onlineBuckets": [],
+            "dimensionOnlineIc": [],
+            "positiveIcDimensions": [],
+            "negativeIcDimensions": [],
+            "symbolOnlineStats": None,
+            "scoreInverted": False,
+            "scoreInversionWarning": None,
+            "hasV2Calibration": False,
+            "v2Calibration": None,
+        }
+
+    score_eval_count = int(cal_snap.get("scoreEvalCount") or 0)
+    score_log_count = int(cal_snap.get("scoreLogCount") or 0)
+
+    raw_summary = cal_snap.get("onlineSummary") if isinstance(cal_snap.get("onlineSummary"), dict) else None
+    online_summary = (
+        {
+            "count": int(raw_summary.get("count") or 0),
+            "winRatePct": safe_float(raw_summary.get("winRatePct")),
+            "avgRetPct": safe_float(raw_summary.get("avgRetPct")),
+            "netEvPct": safe_float(raw_summary.get("netEvPct")),
+            "earliestEvalAt": raw_summary.get("earliestEvalAt"),
+            "latestEvalAt": raw_summary.get("latestEvalAt"),
+        }
+        if raw_summary
+        else None
+    )
+
+    online_buckets: list[dict[str, Any]] = []
+    bucket_by_key: dict[str, dict[str, Any]] = {}
+    for b in cal_snap.get("onlineBuckets") or []:
+        if not isinstance(b, dict):
+            continue
+        key = str(b.get("key") or "").strip()
+        item = {
+            "key": key,
+            "label": str(b.get("label") or key),
+            "count": int(b.get("count") or 0),
+            "winRatePct": safe_float(b.get("winRatePct")),
+            "avgRetPct": safe_float(b.get("avgRetPct")),
+            "netEvPct": safe_float(b.get("netEvPct")),
+            "medianRetPct": safe_float(b.get("medianRetPct")),
+        }
+        online_buckets.append(item)
+        if key:
+            bucket_by_key[key] = item
+
+    dim_ic_list: list[dict[str, Any]] = []
+    for d in cal_snap.get("dimensionOnlineIc") or []:
+        if not isinstance(d, dict):
+            continue
+        dim_ic_list.append(
+            {
+                "dimension": str(d.get("dimension") or ""),
+                "weight": safe_float(d.get("weight")),
+                "backtestIc": safe_float(d.get("backtestIc")),
+                "onlineIc": safe_float(d.get("onlineIc")),
+                "sampleCount": int(d.get("sampleCount") or 0),
+                "nonZeroCount": int(d.get("nonZeroCount") or 0),
+                "statusNote": str(d.get("statusNote") or ""),
+            }
+        )
+
+    positive_ic_dims = sorted(
+        [d for d in dim_ic_list if d["onlineIc"] is not None and d["onlineIc"] >= 0.01],
+        key=lambda x: float(x["onlineIc"]),
+        reverse=True,
+    )
+    negative_ic_dims = sorted(
+        [d for d in dim_ic_list if d["onlineIc"] is not None and d["onlineIc"] <= -0.01],
+        key=lambda x: float(x["onlineIc"]),
+    )
+
+    sym_stats = None
+    for c in cal_snap.get("byCoin") or []:
+        if isinstance(c, dict) and str(c.get("coin") or "").upper() == sym:
+            sym_stats = {
+                "coin": sym,
+                "count": int(c.get("count") or 0),
+                "winRatePct": safe_float(c.get("winRatePct")),
+                "avgRetPct": safe_float(c.get("avgRetPct")),
+                "netEvPct": safe_float(c.get("netEvPct")),
+            }
+            break
+
+    lt60 = bucket_by_key.get("lt60")
+    b70_84 = bucket_by_key.get("70_84")
+    score_inverted = False
+    score_inversion_warning: str | None = None
+    if lt60 and b70_84 and lt60["count"] > 0 and b70_84["count"] > 0:
+        lt60_win, b70_win = lt60["winRatePct"], b70_84["winRatePct"]
+        lt60_ev = lt60["netEvPct"] if lt60["netEvPct"] is not None else lt60["avgRetPct"]
+        b70_ev = b70_84["netEvPct"] if b70_84["netEvPct"] is not None else b70_84["avgRetPct"]
+        win_under = b70_win is not None and lt60_win is not None and b70_win < lt60_win
+        ev_under = b70_ev is not None and lt60_ev is not None and b70_ev < lt60_ev
+        if win_under or ev_under:
+            score_inverted = True
+            b70_win_s = f"{b70_win:.1f}%" if b70_win is not None else "—"
+            lt60_win_s = f"{lt60_win:.1f}%" if lt60_win is not None else "—"
+            b70_ev_s = f"{b70_ev:+.3f}%" if b70_ev is not None else "—"
+            lt60_ev_s = f"{lt60_ev:+.3f}%" if lt60_ev is not None else "—"
+            score_inversion_warning = (
+                f"Smart Money V1 高分桶倒挂：70-84 分段 (n={b70_84['count']}) 胜率 {b70_win_s} / 净期望 {b70_ev_s} "
+                f"低于 <60 分段 (n={lt60['count']}) 胜率 {lt60_win_s} / 净期望 {lt60_ev_s}，切勿盲信原始高分！"
+            )
+
+    v2_calib = _sanitize_v2_calibration(cal_snap.get("v2Calibration"))
+
+    return {
+        "available": True,
+        "scoreEvalCount": score_eval_count,
+        "scoreLogCount": score_log_count,
+        "onlineSummary": online_summary,
+        "onlineBuckets": online_buckets,
+        "dimensionOnlineIc": dim_ic_list,
+        "positiveIcDimensions": positive_ic_dims,
+        "negativeIcDimensions": negative_ic_dims,
+        "symbolOnlineStats": sym_stats,
+        "scoreInverted": score_inverted,
+        "scoreInversionWarning": score_inversion_warning,
+        "hasV2Calibration": v2_calib is not None,
+        "v2Calibration": v2_calib,
+    }
+
+
+def _aggregate_journal_rows(rows: list[sqlite3.Row]) -> dict[str, Any]:
+    total = len(rows)
+    open_cnt = 0
+    closed_cnt = 0
+    win_cnt = 0
+    loss_cnt = 0
+    r_vals: list[float] = []
+    realized_pnl_sum = 0.0
+    low_rr_cnt = 0
+    low_rr_loss_cnt = 0
+
+    for r in rows:
+        status = str(r["status"] or "").lower()
+        rr_val = safe_float(r["rr_ratio"])
+        is_low_rr = rr_val is not None and rr_val < JOURNAL_MIN_RECOMMENDED_RR
+        if is_low_rr:
+            low_rr_cnt += 1
+        if status == "open":
+            open_cnt += 1
+        elif status == "closed":
+            closed_cnt += 1
+            pnl = safe_float(r["realized_pnl_usd"], 0.0) or 0.0
+            realized_pnl_sum += pnl
+            if pnl > 0:
+                win_cnt += 1
+            else:
+                loss_cnt += 1
+                if is_low_rr:
+                    low_rr_loss_cnt += 1
+            rv = safe_float(r["realized_r"])
+            if rv is not None:
+                r_vals.append(rv)
+
+    return {
+        "totalTrades": total,
+        "openTrades": open_cnt,
+        "closedTrades": closed_cnt,
+        "winCount": win_cnt,
+        "lossCount": loss_cnt,
+        "winRatePct": round(win_cnt / closed_cnt * 100.0, 1) if closed_cnt > 0 else None,
+        "avgRealizedR": round(sum(r_vals) / len(r_vals), 2) if r_vals else None,
+        "totalRealizedR": round(sum(r_vals), 2) if r_vals else 0.0,
+        "realizedPnlUsd": round(realized_pnl_sum, 2),
+        "lowRrCount": low_rr_cnt,
+        "lowRrLossCount": low_rr_loss_cnt,
+    }
+
+
+def build_personal_journal_context(data_dir: Path | None, sym: str) -> dict[str, Any]:
+    """以严格只读模式 (?mode=ro + PRAGMA query_only=ON) 汇总个人虚拟账本统计与近期复盘教训。"""
+    empty_sym_stats = {
+        "symbol": sym,
+        "totalTrades": 0,
+        "openTrades": 0,
+        "closedTrades": 0,
+        "winCount": 0,
+        "lossCount": 0,
+        "winRatePct": None,
+        "avgRealizedR": None,
+        "totalRealizedR": 0.0,
+        "realizedPnlUsd": 0.0,
+        "lowRrCount": 0,
+        "lowRrLossCount": 0,
+    }
+    unavailable = {
+        "available": False,
+        "hasHistory": False,
+        "totalTrades": 0,
+        "openTrades": 0,
+        "closedTrades": 0,
+        "winCount": 0,
+        "lossCount": 0,
+        "winRatePct": None,
+        "avgRealizedR": None,
+        "totalRealizedR": 0.0,
+        "realizedPnlUsd": 0.0,
+        "lowRrCount": 0,
+        "lowRrLossCount": 0,
+        "symbolStats": empty_sym_stats,
+        "recentLessons": [],
+    }
+    if data_dir is None:
+        return unavailable
+    db_path = data_dir / "journal.db"
+    if not db_path.is_file() or db_path.is_symlink():
+        return unavailable
+
+    con: sqlite3.Connection | None = None
+    try:
+        uri = f"file:{urllib.parse.quote(db_path.resolve().as_posix(), safe='/:')}?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=3.0)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA query_only = ON")
+        rows = con.execute(
+            """
+            SELECT id, created_ts, created_at, updated_ts, symbol, market, side, status,
+                   rr_ratio, rr_warning, exit_ts, exit_at, exit_reason, review_lesson,
+                   realized_pnl_usd, realized_r
+            FROM virtual_trades
+            ORDER BY created_ts DESC
+            """
+        ).fetchall()
+    except sqlite3.Error:
+        return unavailable
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+    overall = _aggregate_journal_rows(rows)
+    sym_rows = [r for r in rows if str(r["symbol"] or "").strip().upper() == sym]
+    sym_stats = {"symbol": sym, **_aggregate_journal_rows(sym_rows)}
+
+    lesson_candidates: list[tuple[tuple[int, float], dict[str, Any]]] = []
+    for r in rows:
+        lesson = str(r["review_lesson"] or "").strip()
+        if not lesson:
+            continue
+        r_sym = str(r["symbol"] or "").strip().upper()
+        same_sym = r_sym == sym
+        pnl = safe_float(r["realized_pnl_usd"])
+        r_mult = safe_float(r["realized_r"])
+        is_loss = (str(r["status"] or "").lower() == "closed") and (
+            (pnl is not None and pnl <= 0.0) or (r_mult is not None and r_mult < 0.0)
+        )
+        priority = 0 if (same_sym and is_loss) else 1 if same_sym else 2 if is_loss else 3
+        recency = safe_float(r["exit_ts"]) or safe_float(r["updated_ts"]) or safe_float(r["created_ts"]) or 0.0
+        lesson_candidates.append(
+            (
+                (priority, -recency),
+                {
+                    "tradeId": str(r["id"]),
+                    "symbol": r_sym,
+                    "side": str(r["side"] or ""),
+                    "status": str(r["status"] or ""),
+                    "exitReason": str(r["exit_reason"]) if r["exit_reason"] else None,
+                    "rrRatio": safe_float(r["rr_ratio"]),
+                    "realizedR": r_mult,
+                    "realizedPnlUsd": pnl,
+                    "exitAt": str(r["exit_at"]) if r["exit_at"] else str(r["created_at"] or ""),
+                    "lesson": lesson[:240],
+                },
+            )
+        )
+
+    lesson_candidates.sort(key=lambda pair: pair[0])
+    recent_lessons = [item for _, item in lesson_candidates[:5]]
+
+    return {
+        "available": True,
+        "hasHistory": overall["totalTrades"] > 0,
+        **overall,
+        "symbolStats": sym_stats,
+        "recentLessons": recent_lessons,
+    }
 
 
 def safe_float(val: Any, default: float | None = None) -> float | None:
@@ -389,6 +981,7 @@ def build_quant_context_and_gate(
     position_side: str = "long",
     position_slider_pct: float = 5.0,
     contract_leverage: float = 100.0,
+    data_dir: Path | None = None,
 ) -> dict[str, Any]:
     sym = normalize_symbol(symbol_raw)
     max_risk_pct = max(0.5, min(3.5, float(max_risk_pct)))
@@ -404,6 +997,8 @@ def build_quant_context_and_gate(
     intel_snap = read_snapshot(runtime_dir, "intel.json")
     tt_snap = read_snapshot(runtime_dir, "timetable.json")
     predictions_snap = read_snapshot(runtime_dir, "predictions.json")
+    event_study_snap = read_snapshot(runtime_dir, "event_study.json")
+    calibration_snap = read_snapshot(runtime_dir, "calibration.json")
     myrisk_snap = read_snapshot(runtime_dir, "myrisk.json", max_age_sec=90.0)
 
     eq_items = {str(i.get("symbol", "")).upper(): i for i in (eq_snap.get("items") or [])}
@@ -961,6 +1556,63 @@ def build_quant_context_and_gate(
             f"⚠️ 你的 OKX 实盘总名义敞口已达本金的 {cur_eff_lev}x（建议安全上限 ≤3.0x）：可正常参考下方盘面结论管理现有持仓，但严禁继续加仓叠码。"
         )
 
+    # 注入三大实证情报块（事件研究、在线因子校准、个人虚拟复盘账本），并将关键实证告警并入 accountWarnings（不破坏原有 verdict / sizing100xCross 契约）
+    event_study_ctx = build_event_study_context(tt_snap, event_study_snap, sym, market_type)
+    calibration_ctx = build_calibration_context(calibration_snap, sym)
+    personal_journal_ctx = build_personal_journal_context(data_dir, sym)
+
+    if market_type == "crypto" and calibration_ctx.get("scoreInverted") and calibration_ctx.get("scoreInversionWarning"):
+        neg_dims = calibration_ctx.get("negativeIcDimensions") or []
+        neg_str = "、".join(f"{d['dimension']}(IC {d['onlineIc']:+.3f})" for d in neg_dims[:3] if d.get("onlineIc") is not None)
+        sm_tot = safe_float(sm_score.get("total")) if isinstance(sm_score, dict) else None
+        suffix = f"（负 IC 维度：{neg_str}）" if neg_str else ""
+        if sm_tot is not None and sm_tot >= 65.0:
+            account_warnings.append(
+                f"⚠️ 实证校准警示：{calibration_ctx['scoreInversionWarning']} 当前 {sym} 原始分 {sm_tot:.1f}{suffix}，请以正 IC 因子为准。"
+            )
+        else:
+            account_warnings.append(f"⚠️ 实证校准警示：{calibration_ctx['scoreInversionWarning']}{suffix}")
+
+    high_vol_upcoming = next(
+        (
+            c
+            for c in (event_study_ctx.get("matchedCatalysts") or [])
+            if c.get("timing") == "upcoming"
+            and c.get("isCalibrated")
+            and c.get("hoursAway") is not None
+            and 0.0 <= float(c["hoursAway"]) <= 24.0
+            and c.get("volAmpRatio") is not None
+            and float(c["volAmpRatio"]) >= 1.5
+        ),
+        None,
+    )
+    if high_vol_upcoming:
+        mfe_s = f"{high_vol_upcoming['mfe24hAvgPct']:+.2f}%" if high_vol_upcoming.get("mfe24hAvgPct") is not None else "—"
+        mae_s = f"{high_vol_upcoming['mae24hAvgPct']:+.2f}%" if high_vol_upcoming.get("mae24hAvgPct") is not None else "—"
+        account_warnings.append(
+            f"⚠️ 事件实证波动警示：未来 {high_vol_upcoming['hoursAway']}h 内「{high_vol_upcoming['title']}」"
+            f"({high_vol_upcoming['categoryLabel']}, n={high_vol_upcoming['sampleCount']}) 历史波动放大 {high_vol_upcoming['volAmpRatio']:.2f}x"
+            f"（24h 均 MFE {mfe_s} / MAE {mae_s}），务必防插针扫损。"
+        )
+
+    j_sym = personal_journal_ctx.get("symbolStats") or {}
+    if int(j_sym.get("lowRrLossCount") or 0) >= 2:
+        wr_s = f"{j_sym['winRatePct']}%" if j_sym.get("winRatePct") is not None else "—"
+        ar_s = f"{j_sym['avgRealizedR']:+.2f}R" if j_sym.get("avgRealizedR") is not None else "—"
+        account_warnings.append(
+            f"⚠️ 个人复盘红线警示：你在 {sym} 已有 {j_sym['lowRrLossCount']} 笔低盈亏比 (R:R<1.2) 亏损记录"
+            f"（{sym} 历史胜率 {wr_s} · 均R {ar_s}），严禁重蹈低 R:R 出手覆辙！"
+        )
+    elif int(j_sym.get("closedTrades") or 0) >= 3 and j_sym.get("avgRealizedR") is not None and float(j_sym["avgRealizedR"]) < 0.0:
+        wr_s = f"{j_sym['winRatePct']}%" if j_sym.get("winRatePct") is not None else "—"
+        account_warnings.append(
+            f"⚠️ 个人复盘警示：你在 {sym} 近 {j_sym['closedTrades']} 笔已平仓复盘胜率 {wr_s}、平均 {j_sym['avgRealizedR']:+.2f}R，请对照个人历史教训控制仓位。"
+        )
+    elif int(personal_journal_ctx.get("lowRrLossCount") or 0) >= 2:
+        account_warnings.append(
+            f"⚠️ 个人账本纪律警示：虚拟账本累计 {personal_journal_ctx['lowRrCount']} 笔低盈亏比单（其中 {personal_journal_ctx['lowRrLossCount']} 笔已亏损平仓），务必严守 R:R ≥ 2.0 红线。"
+        )
+
     if imminent_landmine:
         veto_reasons.append(f"距离高危事件「{imminent_landmine.get('title')}」仅 {imminent_landmine.get('hoursAway')} 小时（<4h 禁开新仓红线）")
     if alignment_score < 42:
@@ -1148,6 +1800,9 @@ def build_quant_context_and_gate(
         "accountWarnings": account_warnings,
         "matchedOkxPosition": matched_okx_pos,
         "activePredictions": active_predictions,
+        "eventStudyContext": event_study_ctx,
+        "calibrationContext": calibration_ctx,
+        "personalJournalContext": personal_journal_ctx,
         "levels": {
             "currentPrice": round_px(price),
             "recommendedEntry": active_entry,

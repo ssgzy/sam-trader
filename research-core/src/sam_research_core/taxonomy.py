@@ -86,6 +86,7 @@ STAGING_DATASETS = frozenset(
         "instruments",
         "market_bars",
         "market_metrics",
+        "fundamentals",
         "news_events",
         "historical_outcomes",
         "source_state",

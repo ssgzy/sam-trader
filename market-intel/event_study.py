@@ -41,9 +41,11 @@ from zoneinfo import ZoneInfo
 
 BASE_DIR = Path(__file__).resolve().parent
 ET_TZ = ZoneInfo("America/New_York")
+HKT_TZ = ZoneInfo("Asia/Hong_Kong")
 DEFAULT_OUT_DB = BASE_DIR / "data" / "event_study.sqlite"
 DEFAULT_EQUITIES_DB = BASE_DIR / "data" / "equities.db"
 DEFAULT_INTEL_DB = BASE_DIR / "data" / "intel_hot.sqlite"
+DEFAULT_SEC_DB = BASE_DIR / "data" / "sec_edgar.sqlite"
 DEFAULT_WATCHLIST = BASE_DIR / "watchlist.json"
 DEFAULT_SM_ROOT = Path("/home/sammier/hermes-work/aoying-tracker")
 DEFAULT_TG_DB = Path("/home/sammier/hermes-work/tg-watch/messages.sqlite")
@@ -68,6 +70,9 @@ CATEGORY_META: dict[str, dict[str, Any]] = {
     "WHALE_LEDGER": {"label": "HL 巨鲸资金划转", "swimlane": "whale", "leadMin": 0, "defaultDecayMin": 360, "duckdbType": "whale_flow"},
     "TG_SIGNAL": {"label": "社群管理员信号", "swimlane": "intel", "leadMin": 0, "defaultDecayMin": 240, "duckdbType": "onchain_alert"},
     "QUANT_SCORE": {"label": "六维量化机会信号", "swimlane": "signal", "leadMin": 0, "defaultDecayMin": 240, "duckdbType": "quant_signal"},
+    "SEC_8K": {"label": "SEC 8-K 重大公告", "swimlane": "us_equity", "leadMin": 0, "defaultDecayMin": 720, "duckdbType": "sec_filing"},
+    "SEC_FORM4": {"label": "SEC Form 4 内部人交易", "swimlane": "us_equity", "leadMin": 0, "defaultDecayMin": 720, "duckdbType": "insider_transaction"},
+    "HKEX_EVENT": {"label": "港股科技公告快讯", "swimlane": "us_equity", "leadMin": 0, "defaultDecayMin": 720, "duckdbType": "hkex_announcement"},
 }
 
 
@@ -243,6 +248,9 @@ class PriceStore:
                     continue
                 if is_crypto:
                     close_ts = open_ts + 3600
+                elif sym.endswith(".HK"):
+                    dt_hk = datetime.fromtimestamp(open_ts, tz=UTC).astimezone(HKT_TZ)
+                    close_ts = open_ts + (1800 if (dt_hk.hour == 15 and dt_hk.minute == 30) else 3600)
                 else:
                     dt_ny = datetime.fromtimestamp(open_ts, tz=UTC).astimezone(ET_TZ)
                     # Final US regular session bar (15:30–16:00 ET) is 30 minutes
@@ -261,6 +269,9 @@ class PriceStore:
                 if is_crypto:
                     open_dt = datetime(d.year, d.month, d.day, 0, 0, tzinfo=UTC)
                     close_dt = open_dt + timedelta(days=1)
+                elif sym.endswith(".HK"):
+                    open_dt = datetime(d.year, d.month, d.day, 9, 30, tzinfo=HKT_TZ).astimezone(UTC)
+                    close_dt = datetime(d.year, d.month, d.day, 16, 0, tzinfo=HKT_TZ).astimezone(UTC)
                 else:
                     open_dt = datetime(d.year, d.month, d.day, 9, 30, tzinfo=ET_TZ).astimezone(UTC)
                     close_dt = datetime(d.year, d.month, d.day, 16, 0, tzinfo=ET_TZ).astimezone(UTC)
@@ -285,6 +296,7 @@ class PriceStore:
         max_anchor_lag_s: int,
         is_hourly: bool,
         is_crypto: bool,
+        is_hkex: bool = False,
     ) -> dict[str, Any] | None:
         if not close_ts_list:
             return None
@@ -386,7 +398,12 @@ class PriceStore:
                 by_day: dict[str, list[tuple[int, int, float, float, float, float]]] = collections.defaultdict(list)
                 for b in pre_bars:
                     dt_ref = datetime.fromtimestamp(b[0], tz=UTC)
-                    day_key = dt_ref.date().isoformat() if is_crypto else dt_ref.astimezone(ET_TZ).date().isoformat()
+                    if is_crypto:
+                        day_key = dt_ref.date().isoformat()
+                    elif is_hkex:
+                        day_key = dt_ref.astimezone(HKT_TZ).date().isoformat()
+                    else:
+                        day_key = dt_ref.astimezone(ET_TZ).date().isoformat()
                     by_day[day_key].append(b)
                 min_bars = 12 if is_crypto else 4
                 for dkey in sorted(by_day.keys())[-10:]:
@@ -443,6 +460,7 @@ class PriceStore:
 
     def evaluate(self, symbol: str, anchor_ts: int, as_of_ts: int, direction: int, is_crypto: bool) -> dict[str, Any] | None:
         sym = symbol.upper()
+        is_hkex = sym.endswith(".HK")
         # Try 1h closed bars first (precise T+1h/4h/24h/7d)
         h1_res = None
         if sym in self.h1_close_ts:
@@ -456,6 +474,7 @@ class PriceStore:
                 max_lag,
                 is_hourly=True,
                 is_crypto=is_crypto,
+                is_hkex=is_hkex,
             )
         # Supplement missing 7d / 24h or older events via 1d closed bars
         d1_res = None
@@ -469,6 +488,7 @@ class PriceStore:
                 6 * 86400,
                 is_hourly=False,
                 is_crypto=is_crypto,
+                is_hkex=is_hkex,
             )
         if h1_res and d1_res:
             if h1_res.get("ret_7d") is None and d1_res.get("ret_7d") is not None:
@@ -494,6 +514,7 @@ def collect_study_events(
     valid_symbols: set[str],
     as_of_ts: int,
     lookback_days: int = 180,
+    sec_db: Path | None = None,
 ) -> list[StudyEvent]:
     min_ts = as_of_ts - lookback_days * 86400
     events: list[StudyEvent] = []
@@ -543,6 +564,41 @@ def collect_study_events(
                             direction=0,
                             severity=str(r["severity"] or "medium"),
                             sentiment="neutral",
+                        )
+                    )
+            has_hkex_ann = eq_con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hkex_announcements'"
+            ).fetchone()
+            if has_hkex_ann is not None:
+                hk_buckets: set[tuple[str, int]] = set()
+                for r in eq_con.execute(
+                    "SELECT announcement_id, symbol, title, url, published_ts, fetched_ts, sentiment, importance "
+                    "FROM hkex_announcements WHERE published_ts BETWEEN ? AND ? ORDER BY published_ts DESC LIMIT 200",
+                    (min_ts, as_of_ts),
+                ):
+                    sym = str(r["symbol"]).upper()
+                    pub_ts = int(r["published_ts"])
+                    avail_ts = max(pub_ts, int(r["fetched_ts"]))
+                    bk = (sym, pub_ts // (6 * 3600))
+                    if bk in hk_buckets:
+                        continue
+                    hk_buckets.add(bk)
+                    sent = str(r["sentiment"] or "neutral")
+                    push(
+                        StudyEvent(
+                            event_id=f"hkex:{r['announcement_id']}:{sym}",
+                            category="HKEX_EVENT",
+                            swimlane="us_equity",
+                            source="hkex_public",
+                            title=str(r["title"])[:180],
+                            symbol=sym,
+                            market="hk_equity",
+                            event_ts=pub_ts,
+                            available_ts=avail_ts,
+                            direction=1 if sent == "positive" else -1 if sent == "negative" else 0,
+                            severity=str(r["importance"] or "medium"),
+                            sentiment=sent if sent in ("positive", "negative", "neutral") else "neutral",
+                            url=str(r["url"] or "") or None,
                         )
                     )
         finally:
@@ -779,6 +835,46 @@ def collect_study_events(
         finally:
             cal_con.close()
 
+    # 6. sec_edgar.sqlite (8-K material events & Form 4 insider transactions, bucketed per 12h per symbol+family)
+    if sec_db is not None:
+        sec_con = open_ro_db(sec_db)
+        if sec_con is not None:
+            try:
+                sec_buckets: set[tuple[str, str, int]] = set()
+                for r in sec_con.execute(
+                    "SELECT accession_number, symbol, form, accepted_ts, importance, title, url "
+                    "FROM sec_filings WHERE form IN ('8-K','8-K/A','4','4/A') "
+                    "AND accepted_ts BETWEEN ? AND ? ORDER BY accepted_ts DESC LIMIT 400",
+                    (min_ts, as_of_ts),
+                ):
+                    sym = str(r["symbol"]).upper()
+                    acc_ts = int(r["accepted_ts"])
+                    form = str(r["form"]).upper()
+                    cat = "SEC_FORM4" if form in ("4", "4/A") else "SEC_8K"
+                    bk = (sym, cat, acc_ts // (12 * 3600))
+                    if bk in sec_buckets:
+                        continue
+                    sec_buckets.add(bk)
+                    push(
+                        StudyEvent(
+                            event_id=f"sec:{r['accession_number']}:{sym}",
+                            category=cat,
+                            swimlane="us_equity",
+                            source="sec_edgar_public",
+                            title=str(r["title"])[:180],
+                            symbol=sym,
+                            market="us_equity",
+                            event_ts=acc_ts,
+                            available_ts=acc_ts,
+                            direction=0,
+                            severity=str(r["importance"] or "medium"),
+                            sentiment="neutral",
+                            url=str(r["url"] or "") or None,
+                        )
+                    )
+            finally:
+                sec_con.close()
+
     return events
 
 
@@ -910,6 +1006,8 @@ def emit_phase4_event_study_batch(
         s = sym.upper()
         if s in CORE_CRYPTO_SET:
             return (f"{s}/USDT", f"crypto:{s}-USDT", "crypto", "USDT")
+        if s.endswith(".HK") and s in watchlist_symbols:
+            return (s, f"equity:{s}", "equity", "HKD")
         if s in watchlist_symbols:
             return (s, f"equity:{s}", "equity", "USD")
         return None
@@ -1027,7 +1125,7 @@ def emit_phase4_event_study_batch(
             "symbol": duck_sym,
             "name": duck_sym,
             "asset_class": asset_class,
-            "exchange": "Binance" if asset_class == "crypto" else "US",
+            "exchange": "Binance" if asset_class == "crypto" else ("HKEX" if duck_sym.endswith(".HK") else "US"),
             "currency": currency,
             "active": True,
             "effective_time": eff_iso,
@@ -1137,6 +1235,7 @@ def run_event_study(
     out_db: Path = DEFAULT_OUT_DB,
     eq_db: Path = DEFAULT_EQUITIES_DB,
     intel_db: Path = DEFAULT_INTEL_DB,
+    sec_db: Path = DEFAULT_SEC_DB,
     sm_root: Path = DEFAULT_SM_ROOT,
     tg_db: Path = DEFAULT_TG_DB,
     watchlist_path: Path = DEFAULT_WATCHLIST,
@@ -1161,6 +1260,7 @@ def run_event_study(
         valid_symbols=valid_symbols,
         as_of_ts=now_ts_i,
         lookback_days=180,
+        sec_db=sec_db,
     )
 
     outcomes: list[dict[str, Any]] = []
@@ -1355,6 +1455,7 @@ def main() -> None:
     parser.add_argument("--out-db", type=Path, default=DEFAULT_OUT_DB)
     parser.add_argument("--equities-db", type=Path, default=DEFAULT_EQUITIES_DB)
     parser.add_argument("--intel-db", type=Path, default=DEFAULT_INTEL_DB)
+    parser.add_argument("--sec-db", type=Path, default=DEFAULT_SEC_DB)
     parser.add_argument("--smart-money-root", type=Path, default=DEFAULT_SM_ROOT)
     parser.add_argument("--tg-db", type=Path, default=DEFAULT_TG_DB)
     parser.add_argument("--watchlist", type=Path, default=DEFAULT_WATCHLIST)
@@ -1367,6 +1468,7 @@ def main() -> None:
         out_db=args.out_db,
         eq_db=args.equities_db,
         intel_db=args.intel_db,
+        sec_db=args.sec_db,
         sm_root=args.smart_money_root,
         tg_db=args.tg_db,
         watchlist_path=args.watchlist,

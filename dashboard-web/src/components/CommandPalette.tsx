@@ -8,7 +8,7 @@ import type { EquitiesData, OpportunitiesData, SmartMoneyEnvelope } from "../typ
 
 interface PaletteItem {
   id: string;
-  group: "模块导航" | "美股自选 (26)" | "加密标的 (Smart Money)";
+  group: "模块导航" | "美股 & 港股自选 (34)" | "加密标的 (Smart Money)";
   code: string;
   codeTone: "amber" | "cool";
   title: string;
@@ -84,14 +84,14 @@ export function CommandPalette({
 
     const equityItems: PaletteItem[] = (eqRes.data?.data?.items || []).map((eq) => ({
       id: `eq:${eq.symbol}`,
-      group: "美股自选 (26)",
+      group: "美股 & 港股自选 (34)",
       code: eq.symbol,
       codeTone: "cool",
       title: `${eq.symbol} · ${eq.name}`,
       subtitle: `${eq.groupLabel}${eq.note ? ` · ${eq.note}` : ""}`,
-      rightText: `${formatPrice(eq.price)}  ${formatPct(eq.change1dPct)}`,
+      rightText: `${formatPrice(eq.price, eq.currency)}  ${formatPct(eq.change1dPct)}`,
       rightTone: (eq.change1dPct ?? 0) >= 0 ? "positive" : "negative",
-      keywords: `${eq.symbol} ${eq.name} ${eq.groupLabel} ${eq.note} us equity 美股`.toLowerCase(),
+      keywords: `${eq.symbol} ${eq.name} ${eq.groupLabel} ${eq.note} ${eq.exchange} ${eq.currency} us hkex equity 美股 港股`.toLowerCase(),
       to: `/market-scan?tab=us&symbol=${encodeURIComponent(eq.symbol)}`,
     }));
 
@@ -116,7 +116,7 @@ export function CommandPalette({
     if (!q) {
       return [
         ...allItems.filter((i) => i.group === "模块导航").slice(0, 8),
-        ...allItems.filter((i) => i.group === "美股自选 (26)").slice(0, 6),
+        ...allItems.filter((i) => i.group === "美股 & 港股自选 (34)").slice(0, 6),
         ...allItems.filter((i) => i.group === "加密标的 (Smart Money)").slice(0, 4),
       ];
     }

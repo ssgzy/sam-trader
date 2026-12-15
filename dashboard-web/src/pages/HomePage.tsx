@@ -82,6 +82,7 @@ export function HomePage({
         return {
           sym,
           market: "crypto" as const,
+          currency: "USD",
           price: c?.price ?? fallbackPx,
           changePct: c?.changeWindowPct ?? fallbackChg,
         };
@@ -90,6 +91,7 @@ export function HomePage({
       return {
         sym,
         market: "us" as const,
+        currency: eq?.currency || "USD",
         price: eq?.price ?? null,
         changePct: eq?.change1dPct ?? null,
       };
@@ -112,6 +114,7 @@ export function HomePage({
         sym: heroSym,
         name: `${heroSym} / USDT · Crypto`,
         market: "crypto" as const,
+        currency: "USD",
         price: lastPx,
         changePct: chg,
         subMetricLabel: c?.score ? `六维评分 ${c.score.total.toFixed(1)} (${c.score.verdict})` : "Binance / CoinGlass",
@@ -126,6 +129,7 @@ export function HomePage({
       sym: heroSym,
       name: eq ? `${eq.symbol} · ${eq.name}` : heroSym,
       market: "us" as const,
+      currency: eq?.currency || "USD",
       price: eq?.price ?? null,
       changePct: eq?.change1dPct ?? null,
       subMetricLabel: eq
@@ -338,7 +342,7 @@ export function HomePage({
                 onClick={() => setHeroSym(t.sym)}
               >
                 <span className="ticker-item__sym">{t.sym}</span>
-                <span className="ticker-item__px">{formatPrice(t.price)}</span>
+                <span className="ticker-item__px">{formatPrice(t.price, t.currency)}</span>
                 <span className={`ticker-item__chg ${(t.changePct ?? 0) >= 0 ? "positive" : "negative"}`}>
                   {formatPct(t.changePct)}
                 </span>
@@ -362,7 +366,7 @@ export function HomePage({
                   </span>
                   <h1 style={{ margin: "4px 0 0", fontSize: 20 }}>{heroMeta.name}</h1>
                   <div className="stage-reading-meta">
-                    <span className="reading-lg">{formatPrice(heroMeta.price)}</span>
+                    <span className="reading-lg">{formatPrice(heroMeta.price, heroMeta.currency)}</span>
                     <span
                       className={`mono ${(heroMeta.changePct ?? 0) >= 0 ? "positive" : "negative"}`}
                       style={{ fontSize: 16, fontWeight: 500 }}
@@ -477,7 +481,7 @@ export function HomePage({
                         <span className="rail-row__name">{eq.name}</span>
                       </div>
                       <div className="right mono">
-                        <div>{formatPrice(eq.price)}</div>
+                        <div>{formatPrice(eq.price, eq.currency)}</div>
                         <small className={(eq.change1dPct ?? 0) >= 0 ? "positive" : "negative"}>
                           {formatPct(eq.change1dPct)}
                         </small>

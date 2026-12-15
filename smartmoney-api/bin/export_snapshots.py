@@ -17,11 +17,18 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+_SMARTMONEY_API_ROOT = Path(__file__).resolve().parents[1]
+if str(_SMARTMONEY_API_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SMARTMONEY_API_ROOT))
+
+from app.calibration_v2 import compute_v2_calibration, project_v2_shadow_portfolio
 
 
 CORE_COINS = ("BTC", "ETH", "SOL", "HYPE", "ZEC", "DOGE", "SUI", "TRX")
@@ -172,6 +179,7 @@ def export_calibration_analytics(sm_root: Path) -> dict[str, Any]:
         for k, v in SCORE_WEIGHTS.items()
     }
     if con is None:
+        v2_cal = compute_v2_calibration(sm_root / "calib.db", fee_pct=fee)
         return {
             "available": False,
             "weights": empty_weights,
@@ -186,6 +194,8 @@ def export_calibration_analytics(sm_root: Path) -> dict[str, Any]:
             "byCoin": [],
             "dimensionOnlineIc": [],
             "cumulativeCurve": [],
+            "inversionAlert": v2_cal["inversionAlert"],
+            "v2Calibration": v2_cal,
         }
 
     now_i = int(now_ts())
@@ -399,6 +409,8 @@ def export_calibration_analytics(sm_root: Path) -> dict[str, Any]:
             )
         curve = curve[-64:]
 
+    v2_cal = compute_v2_calibration(sm_root / "calib.db", fee_pct=fee)
+
     return {
         "available": score_log_count > 0 or score_eval_count > 0,
         "weights": enriched_weights,
@@ -413,6 +425,8 @@ def export_calibration_analytics(sm_root: Path) -> dict[str, Any]:
         "byCoin": by_coin,
         "dimensionOnlineIc": dim_online_ic,
         "cumulativeCurve": curve,
+        "inversionAlert": v2_cal["inversionAlert"],
+        "v2Calibration": v2_cal,
     }
 
 
@@ -1713,6 +1727,10 @@ def _resolve_study_category(event: dict[str, Any]) -> str:
     src = str(event.get("source") or "").lower()
     src_name = str(event.get("sourceName") or "").upper()
     ev_id = str(event.get("eventId") or "")
+    if src == "sec_edgar_public" or ev_id.startswith("sec:"):
+        return "SEC_FORM4" if ("FORM 4" in src_name or " 4" in src_name) else "SEC_8K"
+    if src == "hkex_public" or ev_id.startswith("hkex:"):
+        return "HKEX_EVENT"
     if src == "hunt_signal" or ev_id.startswith("hunt:score:"):
         return "QUANT_SCORE"
     if ev_id.startswith("hl:ledger:"):
@@ -1738,12 +1756,302 @@ def _resolve_study_category(event: dict[str, Any]) -> str:
     return "ONCHAIN_ALERT"
 
 
+def export_sec_edgar(sec_db_path: Path) -> tuple[dict[str, Any], list[dict[str, Any]], float | None]:
+    """Read hot `sec_edgar.sqlite` (read-only, point-in-time `accepted_ts`/`filed_ts`, zero network)."""
+    empty_payload: dict[str, Any] = {
+        "available": False,
+        "updatedAt": None,
+        "summary": {
+            "totalFilings": 0,
+            "totalFundamentals": 0,
+            "syncedSymbols": 0,
+            "okSymbols": 0,
+            "formCounts": {},
+            "latestFilingAt": None,
+            "phase4LastEmitDate": None,
+            "phase4LastBatch": None,
+        },
+        "filings": [],
+        "fundamentalsBySymbol": {},
+        "syncState": [],
+    }
+    con = open_ro_db(sec_db_path)
+    if con is None:
+        return empty_payload, [], None
+
+    now_i = int(now_ts())
+    min_ev_ts = now_i - 120 * 86400
+    latest_sec_ts: float | None = None
+    filings_out: list[dict[str, Any]] = []
+    fundamentals_by_sym: dict[str, dict[str, Any]] = {}
+    sync_state_out: list[dict[str, Any]] = []
+    form_counts: dict[str, int] = {}
+    timeline_events: list[dict[str, Any]] = []
+    meta: dict[str, str] = {}
+    total_filings = 0
+    total_fundamentals = 0
+    latest_filing_at: str | None = None
+
+    try:
+        tables = {
+            str(r["name"])
+            for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "meta" in tables:
+            meta = {str(r["k"]): str(r["v"]) for r in con.execute("SELECT k, v FROM meta")}
+            latest_sec_ts = normalize_ts(meta.get("last_sync_ts"))
+
+        sync_map: dict[str, dict[str, Any]] = {}
+        if "sec_sync_state" in tables:
+            for r in con.execute("SELECT * FROM sec_sync_state ORDER BY symbol ASC"):
+                sym = str(r["symbol"]).upper()
+                upd_ts = normalize_ts(r["updated_ts"])
+                if upd_ts and (latest_sec_ts is None or upd_ts > latest_sec_ts):
+                    latest_sec_ts = upd_ts
+                st_rec = {
+                    "symbol": sym,
+                    "cik": str(r["cik"] or ""),
+                    "companyName": str(r["company_name"] or ""),
+                    "status": str(r["status"] or "unknown"),
+                    "filingsCount": int(r["filings_count"] or 0),
+                    "fundamentalsCount": int(r["fundamentals_count"] or 0),
+                    "latestFilingAt": str(r["latest_filing_at"] or "") or None,
+                    "latestPeriodEnd": str(r["latest_period_end"] or "") or None,
+                    "errorMessage": str(r["error_message"] or ""),
+                    "updatedAt": iso_from_ts(upd_ts),
+                }
+                sync_state_out.append(st_rec)
+                sync_map[sym] = st_rec
+
+        if "sec_filings" in tables:
+            total_filings = int(
+                con.execute("SELECT COUNT(*) FROM sec_filings WHERE accepted_ts <= ?", (now_i,)).fetchone()[0]
+            )
+            for r in con.execute(
+                "SELECT form, COUNT(*) AS n FROM sec_filings WHERE accepted_ts <= ? GROUP BY form ORDER BY n DESC",
+                (now_i,),
+            ):
+                form_counts[str(r["form"])] = int(r["n"])
+
+            # Balanced recent feed: up to 60 material filings (non-Form 4) + up to 40 Form 4 insider filings
+            mat_rows = con.execute(
+                """
+                SELECT accession_number, symbol, cik, company_name, form, filing_date,
+                       acceptance_at, accepted_ts, report_date, items, event_type,
+                       importance, title, url
+                FROM sec_filings
+                WHERE accepted_ts <= ? AND form NOT IN ('4', '4/A')
+                ORDER BY accepted_ts DESC
+                LIMIT 60
+                """,
+                (now_i,),
+            ).fetchall()
+            f4_rows = con.execute(
+                """
+                SELECT accession_number, symbol, cik, company_name, form, filing_date,
+                       acceptance_at, accepted_ts, report_date, items, event_type,
+                       importance, title, url
+                FROM sec_filings
+                WHERE accepted_ts <= ? AND form IN ('4', '4/A')
+                ORDER BY accepted_ts DESC
+                LIMIT 40
+                """,
+                (now_i,),
+            ).fetchall()
+
+            def _map_filing(r: sqlite3.Row) -> dict[str, Any]:
+                acc_ts = int(r["accepted_ts"] or 0)
+                acc_at = str(r["acceptance_at"] or "") or iso_from_ts(float(acc_ts))
+                return {
+                    "accessionNumber": str(r["accession_number"]),
+                    "symbol": str(r["symbol"]).upper(),
+                    "cik": str(r["cik"] or ""),
+                    "companyName": str(r["company_name"] or ""),
+                    "form": str(r["form"]),
+                    "filingDate": str(r["filing_date"] or ""),
+                    "acceptanceAt": acc_at,
+                    "acceptedTs": acc_ts,
+                    "reportDate": str(r["report_date"] or "") or None,
+                    "items": str(r["items"] or ""),
+                    "eventType": str(r["event_type"] or "sec_filing"),
+                    "importance": str(r["importance"] or "medium"),
+                    "title": str(r["title"] or f"{r['symbol']} SEC Form {r['form']}"),
+                    "url": str(r["url"] or ""),
+                }
+
+            seen_acc: set[str] = set()
+            merged: list[dict[str, Any]] = []
+            for r in list(mat_rows) + list(f4_rows):
+                item = _map_filing(r)
+                if item["accessionNumber"] not in seen_acc:
+                    seen_acc.add(item["accessionNumber"])
+                    merged.append(item)
+            merged.sort(key=lambda x: x["acceptedTs"], reverse=True)
+            filings_out = merged[:100]
+            if filings_out:
+                latest_filing_at = filings_out[0]["acceptanceAt"]
+
+            # Timetable events: bucketed 1 per (symbol, category, 12h) matching event_study.py
+            sec_buckets: set[tuple[str, str, int]] = set()
+            mat_ev_cnt = 0
+            f4_ev_cnt = 0
+            for item in filings_out:
+                acc_ts = item["acceptedTs"]
+                if acc_ts < min_ev_ts:
+                    continue
+                form_u = item["form"].upper()
+                is_f4 = form_u in ("4", "4/A")
+                if is_f4 and f4_ev_cnt >= 20:
+                    continue
+                if not is_f4 and mat_ev_cnt >= 40:
+                    continue
+                cat = "SEC_FORM4" if is_f4 else "SEC_8K"
+                bk = (item["symbol"], cat, acc_ts // (12 * 3600))
+                if bk in sec_buckets:
+                    continue
+                sec_buckets.add(bk)
+                if is_f4:
+                    f4_ev_cnt += 1
+                else:
+                    mat_ev_cnt += 1
+                items_note = f" · Items {item['items']}" if item["items"] else ""
+                timeline_events.append(
+                    {
+                        "eventId": f"sec:{item['accessionNumber']}:{item['symbol']}",
+                        "source": "sec_edgar_public",
+                        "sourceName": f"SEC {item['form']}",
+                        "studyCategory": cat,
+                        "swimlane": "us_equity",
+                        "market": "us_equity",
+                        "symbols": [item["symbol"]],
+                        "title": item["title"][:140],
+                        "summary": f"{item['companyName']} · Form {item['form']}{items_note} · 披露 {item['filingDate']}",
+                        "url": item["url"],
+                        "occurredAt": item["acceptanceAt"],
+                        "occurredTs": acc_ts,
+                        "isScheduled": False,
+                        "direction": "neutral",
+                        "severity": "high" if item["importance"] == "high" else "medium",
+                        "impactWindow": {
+                            "leadMinutes": 0,
+                            "decayMinutes": 1440 if item["importance"] == "high" else 720,
+                            "source": "taxonomy_default",
+                        },
+                    }
+                )
+
+        if "sec_fundamentals" in tables:
+            total_fundamentals = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM sec_fundamentals WHERE COALESCE(filed_ts, 0) <= ?",
+                    (now_i,),
+                ).fetchone()[0]
+            )
+            f_rows = con.execute(
+                """
+                SELECT symbol, cik, metric_name, period_end, period_start, fiscal_year,
+                       fiscal_quarter, form, accession_number, filed_date, filed_at,
+                       filed_ts, value, unit, currency
+                FROM sec_fundamentals
+                WHERE COALESCE(filed_ts, 0) <= ?
+                ORDER BY symbol ASC, COALESCE(filed_ts, 0) DESC, period_end DESC
+                """,
+                (now_i,),
+            ).fetchall()
+
+            periods_by_sym: dict[str, dict[tuple[str, str], dict[str, Any]]] = collections.defaultdict(dict)
+            for r in f_rows:
+                sym = str(r["symbol"]).upper()
+                metric = str(r["metric_name"])
+                val = safe_float(r["value"], float("nan"))
+                if not math.isfinite(val):
+                    continue
+                entry = fundamentals_by_sym.setdefault(
+                    sym,
+                    {
+                        "symbol": sym,
+                        "cik": str(r["cik"] or ""),
+                        "companyName": sync_map.get(sym, {}).get("companyName", ""),
+                        "filingsCount": sync_map.get(sym, {}).get("filingsCount", 0),
+                        "fundamentalsCount": sync_map.get(sym, {}).get("fundamentalsCount", 0),
+                        "latestFilingAt": sync_map.get(sym, {}).get("latestFilingAt"),
+                        "latestPeriodEnd": sync_map.get(sym, {}).get("latestPeriodEnd"),
+                        "latest": {},
+                        "recentPeriods": [],
+                    },
+                )
+                rec = {
+                    "value": round(val, 6) if str(r["unit"] or "") == "ratio" else round(val, 2),
+                    "unit": str(r["unit"] or ""),
+                    "currency": str(r["currency"]) if r["currency"] else None,
+                    "periodEnd": str(r["period_end"]),
+                    "periodStart": str(r["period_start"]) if r["period_start"] else None,
+                    "fiscalYear": int(r["fiscal_year"]) if r["fiscal_year"] is not None else None,
+                    "fiscalQuarter": int(r["fiscal_quarter"]) if r["fiscal_quarter"] is not None else None,
+                    "form": str(r["form"] or ""),
+                    "filedDate": str(r["filed_date"] or ""),
+                    "filedAt": str(r["filed_at"] or "") or iso_from_ts(normalize_ts(r["filed_ts"])),
+                    "filedTs": int(r["filed_ts"] or 0),
+                    "accessionNumber": str(r["accession_number"] or ""),
+                }
+                if metric not in entry["latest"]:
+                    entry["latest"][metric] = rec
+
+                pkey = (str(r["period_end"]), str(r["form"] or ""))
+                pbox = periods_by_sym[sym].setdefault(
+                    pkey,
+                    {
+                        "periodEnd": str(r["period_end"]),
+                        "form": str(r["form"] or ""),
+                        "fiscalYear": rec["fiscalYear"],
+                        "fiscalQuarter": rec["fiscalQuarter"],
+                        "filedDate": rec["filedDate"],
+                        "filedAt": rec["filedAt"],
+                        "filedTs": rec["filedTs"],
+                        "metrics": {},
+                    },
+                )
+                if metric not in pbox["metrics"]:
+                    pbox["metrics"][metric] = rec["value"]
+
+            for sym, pmap in periods_by_sym.items():
+                sorted_periods = sorted(
+                    pmap.values(),
+                    key=lambda p: (p["periodEnd"], p["filedTs"]),
+                    reverse=True,
+                )[:4]
+                fundamentals_by_sym[sym]["recentPeriods"] = sorted_periods
+    finally:
+        con.close()
+
+    ok_symbols = sum(1 for s in sync_state_out if s["status"] == "ok")
+    payload = {
+        "available": bool(filings_out or fundamentals_by_sym),
+        "updatedAt": meta.get("last_sync_at") or iso_from_ts(latest_sec_ts),
+        "summary": {
+            "totalFilings": total_filings,
+            "totalFundamentals": total_fundamentals,
+            "syncedSymbols": len(sync_state_out),
+            "okSymbols": ok_symbols,
+            "formCounts": form_counts,
+            "latestFilingAt": latest_filing_at,
+            "phase4LastEmitDate": meta.get("phase4_last_emit_date"),
+            "phase4LastBatch": meta.get("phase4_last_batch"),
+        },
+        "filings": filings_out,
+        "fundamentalsBySymbol": fundamentals_by_sym,
+        "syncState": sync_state_out,
+    }
+    return payload, timeline_events, latest_sec_ts
+
+
 def export_equities_and_timetable(
     eq_db_path: Path,
     watchlist_path: Path,
     sm_events: list[dict[str, Any]],
     es_cat_stats: dict[str, dict[str, Any]] | None = None,
     es_outcomes_by_id: dict[str, dict[str, Any]] | None = None,
+    sec_data: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], float | None]:
     wl = load_json_file(watchlist_path, {})
     groups_cfg = wl.get("groups") or []
@@ -1752,7 +2060,26 @@ def export_equities_and_timetable(
 
     con = open_ro_db(eq_db_path)
     if con is None:
-        empty_eq = {"available": False, "groups": [], "items": [], "seriesBySymbol": {}, "upcomingEarnings": []}
+        compact_sec_empty = (
+            {
+                "available": bool(sec_data.get("available")),
+                "updatedAt": sec_data.get("updatedAt"),
+                "summary": sec_data.get("summary") or {},
+                "recentFilings": list(sec_data.get("filings") or [])[:40],
+            }
+            if isinstance(sec_data, dict)
+            else {"available": False, "updatedAt": None, "summary": {}, "recentFilings": []}
+        )
+        empty_eq = {
+            "available": False,
+            "groups": [],
+            "items": [],
+            "seriesBySymbol": {},
+            "upcomingEarnings": [],
+            "hkexSummary": {"count": 0, "advancing": 0, "declining": 0, "avg1dPct": None, "announcementsCount": 0, "anchors": []},
+            "hkexAnnouncements": [],
+            "secEdgar": compact_sec_empty,
+        }
         empty_tt = {"available": bool(sm_events), "events": sm_events, "priceOverlay": {}, "upcomingHighlights": []}
         return empty_eq, empty_tt, {"available": False, "anchors": [], "upcomingMacro": []}, None
 
@@ -1866,14 +2193,31 @@ def export_equities_and_timetable(
                 },
             }
 
+            exch_str = str(q["exchange"] if q else ("HKEX" if grp == "hkex_tech" else "US"))
+            curr_str = str(q["currency"] if q else ("HKD" if grp == "hkex_tech" else "USD"))
+            market_str = "hk_equity" if (grp == "hkex_tech" or exch_str.upper() == "HKEX") else "us_equity"
+            sec_sym_info = (sec_data.get("fundamentalsBySymbol") or {}).get(sym) if isinstance(sec_data, dict) else None
+            compact_sec = (
+                {
+                    "latest": sec_sym_info.get("latest") or {},
+                    "filingsCount": sec_sym_info.get("filingsCount", 0),
+                    "fundamentalsCount": sec_sym_info.get("fundamentalsCount", 0),
+                    "latestFilingAt": sec_sym_info.get("latestFilingAt"),
+                    "latestPeriodEnd": sec_sym_info.get("latestPeriodEnd"),
+                }
+                if isinstance(sec_sym_info, dict)
+                else None
+            )
+
             row_item = {
                 "symbol": sym,
                 "name": str(cfg_item.get("name") or (q["name"] if q else sym)),
                 "group": grp,
                 "groupLabel": group_labels.get(grp, grp),
+                "market": market_str,
                 "note": str(cfg_item.get("note") or ""),
-                "exchange": str(q["exchange"] if q else "US"),
-                "currency": str(q["currency"] if q else "USD"),
+                "exchange": exch_str,
+                "currency": curr_str,
                 "price": round(price, 4),
                 "change1dPct": round(safe_float(c1d), 2) if c1d is not None else None,
                 "change5dPct": round(safe_float(m["change_5d_pct"]), 2) if (m and m["change_5d_pct"] is not None) else None,
@@ -1889,6 +2233,7 @@ def export_equities_and_timetable(
                 "asOfDate": str(m["as_of_date"]) if m else (bars[-1]["date"] if bars else today_iso),
                 "spark": [b["close"] for b in bars[-24:]],
                 "nextEarnings": next_earnings_by_sym.get(sym),
+                "secFundamentals": compact_sec,
             }
             items_out.append(row_item)
             group_acc[grp].append(row_item)
@@ -1949,6 +2294,72 @@ def export_equities_and_timetable(
                 }
             )
 
+        # HKEX announcements (guarded for backward compatibility with older equities.db)
+        hkex_announcements: list[dict[str, Any]] = []
+        hkex_timeline_events: list[dict[str, Any]] = []
+        has_hkex_ann = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hkex_announcements'"
+        ).fetchone()
+        if has_hkex_ann is not None:
+            hk_buckets: set[tuple[str, int]] = set()
+            for r in con.execute(
+                """
+                SELECT announcement_id, symbol, company_name, title, summary, url,
+                       published_ts, published_at, event_type, sentiment, importance, source
+                FROM hkex_announcements
+                WHERE published_ts <= ?
+                ORDER BY published_ts DESC
+                LIMIT 100
+                """,
+                (now_i,),
+            ):
+                pub_ts = int(r["published_ts"] or 0)
+                sym_hk = str(r["symbol"]).upper()
+                sent_hk = str(r["sentiment"] or "neutral").lower()
+                imp_hk = str(r["importance"] or "medium").lower()
+                pub_at = str(r["published_at"] or "") or iso_from_ts(float(pub_ts))
+                if len(hkex_announcements) < 50:
+                    hkex_announcements.append(
+                        {
+                            "id": str(r["announcement_id"]),
+                            "symbol": sym_hk,
+                            "companyName": str(r["company_name"] or ""),
+                            "title": str(r["title"] or ""),
+                            "summary": str(r["summary"] or "")[:360],
+                            "url": str(r["url"] or ""),
+                            "publishedTs": pub_ts,
+                            "publishedAt": pub_at,
+                            "eventType": str(r["event_type"] or "hkex_announcement"),
+                            "sentiment": sent_hk,
+                            "importance": imp_hk,
+                            "source": str(r["source"] or "yahoo_hk_rss"),
+                        }
+                    )
+                if pub_ts >= min_cal and len(hkex_timeline_events) < 35:
+                    bk = (sym_hk, pub_ts // (6 * 3600))
+                    if bk not in hk_buckets:
+                        hk_buckets.add(bk)
+                        hkex_timeline_events.append(
+                            {
+                                "eventId": f"hkex:{r['announcement_id']}:{sym_hk}",
+                                "source": "hkex_public",
+                                "sourceName": "HKEX 公告",
+                                "studyCategory": "HKEX_EVENT",
+                                "swimlane": "us_equity",
+                                "market": "hk_equity",
+                                "symbols": [sym_hk],
+                                "title": f"[{sym_hk}] {str(r['title'] or '')}"[:140],
+                                "summary": f"{str(r['company_name'] or sym_hk)} · {str(r['summary'] or '')[:180]}",
+                                "url": str(r["url"] or ""),
+                                "occurredAt": pub_at,
+                                "occurredTs": pub_ts,
+                                "isScheduled": False,
+                                "direction": "bullish" if sent_hk == "positive" else "bearish" if sent_hk == "negative" else "neutral",
+                                "severity": "high" if imp_hk == "high" else "medium",
+                                "impactWindow": {"leadMinutes": 0, "decayMinutes": 720, "source": "taxonomy_default"},
+                            }
+                        )
+
         # 1h price overlay series (past 60 days)
         overlay_cutoff = now_i - 60 * 86400
         price_overlay: dict[str, list[list[float]]] = collections.defaultdict(list)
@@ -1984,8 +2395,9 @@ def export_equities_and_timetable(
     finally:
         con.close()
 
-    # Preserve all calendar events (historical + future) alongside up to 340 smart-money events (total <= 500)
-    capped_sm = sorted(sm_events, key=lambda e: e.get("occurredTs") or 0, reverse=True)[:340]
+    # Preserve all calendar events (historical + future) alongside up to 340 smart-money/SEC/HKEX events (total <= 500)
+    combined_stream = list(sm_events) + hkex_timeline_events
+    capped_sm = sorted(combined_stream, key=lambda e: e.get("occurredTs") or 0, reverse=True)[:340]
     all_tt_events = cal_events + capped_sm
     all_tt_events.sort(key=lambda e: e.get("occurredTs") or 0, reverse=True)
     all_tt_events = all_tt_events[:500]
@@ -2057,8 +2469,29 @@ def export_equities_and_timetable(
     ][:12]
 
     anchor_syms = ("SPY", "QQQ", "NVDA", "ANT", "SKHY", "MSTR")
+    hkex_anchor_syms = ("0700.HK", "9988.HK", "3690.HK", "0981.HK")
     items_by_sym = {i["symbol"]: i for i in items_out}
     anchors = [items_by_sym[s] for s in anchor_syms if s in items_by_sym]
+    hkex_items = [i for i in items_out if i.get("group") == "hkex_tech" or i.get("market") == "hk_equity"]
+    hkex_c1 = [i["change1dPct"] for i in hkex_items if i.get("change1dPct") is not None]
+    hkex_summary = {
+        "count": len(hkex_items),
+        "advancing": sum(1 for v in hkex_c1 if v > 0),
+        "declining": sum(1 for v in hkex_c1 if v < 0),
+        "avg1dPct": round(sum(hkex_c1) / len(hkex_c1), 2) if hkex_c1 else None,
+        "announcementsCount": len(hkex_announcements),
+        "anchors": [items_by_sym[s] for s in hkex_anchor_syms if s in items_by_sym],
+    }
+    compact_sec_edgar = (
+        {
+            "available": bool(sec_data.get("available")),
+            "updatedAt": sec_data.get("updatedAt"),
+            "summary": sec_data.get("summary") or {},
+            "recentFilings": list(sec_data.get("filings") or [])[:40],
+        }
+        if isinstance(sec_data, dict)
+        else {"available": False, "updatedAt": None, "summary": {}, "recentFilings": []}
+    )
 
     equities_payload = {
         "available": bool(items_out),
@@ -2067,6 +2500,9 @@ def export_equities_and_timetable(
         "items": items_out,
         "seriesBySymbol": series_by_symbol,
         "upcomingEarnings": upcoming_earnings[:20],
+        "hkexSummary": hkex_summary,
+        "hkexAnnouncements": hkex_announcements,
+        "secEdgar": compact_sec_edgar,
     }
     timetable_payload = {
         "available": bool(all_tt_events),
@@ -2092,6 +2528,8 @@ def export_equities_and_timetable(
         "advancing": sum(1 for i in items_out if (i["change1dPct"] or 0) > 0),
         "declining": sum(1 for i in items_out if (i["change1dPct"] or 0) < 0),
         "anchors": anchors,
+        "hkexSummary": hkex_summary,
+        "secSummary": compact_sec_edgar["summary"],
         "upcomingMacro": upcoming_highlights[:5],
     }
     return equities_payload, timetable_payload, overview_eq_summary, latest_eq_ts
@@ -2108,6 +2546,8 @@ def export_health(
     eq_db_path: Path | None = None,
     intel_db_path: Path | None = None,
     es_db_path: Path | None = None,
+    sec_ts: float | None = None,
+    sec_db_path: Path | None = None,
 ) -> dict[str, Any]:
     now = now_ts()
     checks: list[dict[str, Any]] = []
@@ -2177,7 +2617,9 @@ def export_health(
     check_ts("market_db", "CoinGlass 衍生品 (market.db)", market_ts, 4800, 9000)
     check_ts("intel_x", "X 链上情报 (x_posts)", intel_ts, 14400, 28800)
     if eq_db_path is not None:
-        check_ts("equities_db", "美股与日历热库 (equities.db)", equities_ts, 7200, 86400)
+        check_ts("equities_db", "美股/港股与日历热库 (equities.db)", equities_ts, 7200, 86400)
+    if sec_db_path is not None and (sec_db_path.is_file() or sec_ts is not None):
+        check_ts("sec_edgar_db", "SEC EDGAR 公告与财报热库 (sec_edgar.sqlite)", sec_ts, 100800, 259200)
 
     # 8-9. Scheduled logs
     for fname, key, label, max_h in (("hunt.log", "hunt_log", "机会扫描 (hunt.log)", 3.0), ("pool.log", "pool_log", "候选池扫描 (pool.log)", 9.0)):
@@ -2204,6 +2646,7 @@ def export_health(
         db_sizes.append({"name": name, "sizeMb": round(sz / 1024 / 1024, 2), "exists": p.is_file()})
     for extra_name, extra_path in (
         ("equities.db", eq_db_path),
+        ("sec_edgar.sqlite", sec_db_path),
         ("intel_hot.sqlite", intel_db_path),
         ("event_study.sqlite", es_db_path),
     ):
@@ -2232,6 +2675,7 @@ def export_health(
 def export_shadow_portfolio(
     sm_root: Path,
     live_price_map: dict[str, float],
+    v2_calibration: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Track 2: Smart Money >=70 Shadow Portfolio projected from calib.db (read-only).
 
@@ -2287,7 +2731,7 @@ def export_shadow_portfolio(
 
     con = open_ro_db(sm_root / "calib.db")
     if con is None:
-        return {
+        v1_empty = {
             "available": False,
             "assumptions": assumptions,
             "summary": empty_summary,
@@ -2295,12 +2739,19 @@ def export_shadow_portfolio(
             "byCoin": [],
             "trades": [],
         }
+        v1_empty["v2Shadow"] = project_v2_shadow_portfolio(
+            sm_root / "calib.db",
+            live_price_map,
+            v2_calibration=v2_calibration,
+            v1_shadow=v1_empty,
+        )
+        return v1_empty
 
     now = now_ts()
     try:
         has_log = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='score_log'").fetchone()
         if not has_log:
-            return {
+            v1_empty = {
                 "available": False,
                 "assumptions": assumptions,
                 "summary": empty_summary,
@@ -2308,6 +2759,14 @@ def export_shadow_portfolio(
                 "byCoin": [],
                 "trades": [],
             }
+            v1_empty["v2Shadow"] = project_v2_shadow_portfolio(
+                sm_root / "calib.db",
+                live_price_map,
+                v2_calibration=v2_calibration,
+                v1_shadow=v1_empty,
+                now_timestamp=now,
+            )
+            return v1_empty
         has_eval = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='score_eval'").fetchone()
         if has_eval:
             rows = con.execute(
@@ -2583,7 +3042,7 @@ def export_shadow_portfolio(
     total_pnl = round(realized_pnl + unrealized_pnl, 2)
     total_return_pct = round((current_equity - starting_equity) / starting_equity * 100.0, 2)
 
-    return {
+    v1_payload = {
         "available": True,
         "assumptions": assumptions,
         "summary": {
@@ -2611,6 +3070,14 @@ def export_shadow_portfolio(
         "byCoin": by_coin,
         "trades": list(reversed(trades_chrono)),
     }
+    v1_payload["v2Shadow"] = project_v2_shadow_portfolio(
+        sm_root / "calib.db",
+        live_price_map,
+        v2_calibration=v2_calibration,
+        v1_shadow=v1_payload,
+        now_timestamp=now,
+    )
+    return v1_payload
 
 
 def export_predictions(sm_root: Path, live_prices: dict[str, float]) -> dict[str, Any]:
@@ -2800,11 +3267,13 @@ def run_export(
     out_dir: Path,
     intel_db: Path | None = None,
     es_db: Path | None = None,
+    sec_db: Path | None = None,
 ) -> dict[str, Any]:
     started = now_ts()
     cfg = load_json_file(sm_root / "config.json", {})
     resolved_intel_db = intel_db or (eq_db.parent / "intel_hot.sqlite")
     resolved_es_db = es_db or (eq_db.parent / "event_study.sqlite")
+    resolved_sec_db = sec_db or (eq_db.parent / "sec_edgar.sqlite")
 
     whales_data, whale_events, whale_ts = export_whales(sm_root, cfg)
     opp_data, opp_events, market_ts = export_opportunities(sm_root)
@@ -2820,18 +3289,21 @@ def run_export(
         "byCoin": calibration_data["byCoin"],
         "dimensionOnlineIc": calibration_data["dimensionOnlineIc"],
         "cumulativeCurve": calibration_data["cumulativeCurve"],
+        "inversionAlert": calibration_data.get("inversionAlert"),
+        "v2Calibration": calibration_data.get("v2Calibration"),
     }
     tape_data, tape_ts = export_tape_pool(sm_root)
     traders_data, trader_events, traders_ts = export_traders(sm_root, cfg)
     intel_data, intel_events, intel_ts = export_intel(sm_root, tg_db, cfg, resolved_intel_db)
     event_study_data, es_cat_stats, es_outcomes_by_id = export_event_study(resolved_es_db)
+    sec_data, sec_events, sec_ts = export_sec_edgar(resolved_sec_db)
     portfolio_data = export_dryrun_portfolio(ft_db, ft_cfg)
 
-    all_events = whale_events + opp_events + trader_events + intel_events
+    all_events = whale_events + opp_events + trader_events + intel_events + sec_events
     all_events.sort(key=lambda e: e.get("occurredTs") or 0, reverse=True)
 
     equities_data, timetable_data, overview_eq_summary, equities_ts = export_equities_and_timetable(
-        eq_db, wl_path, all_events, es_cat_stats, es_outcomes_by_id
+        eq_db, wl_path, all_events, es_cat_stats, es_outcomes_by_id, sec_data=sec_data
     )
     live_price_map: dict[str, float] = {}
     for c in opp_data.get("coins") or []:
@@ -2841,15 +3313,28 @@ def run_export(
         if eq.get("symbol") and eq.get("price"):
             live_price_map[str(eq["symbol"]).upper()] = float(eq["price"])
     predictions_data = export_predictions(sm_root, live_price_map)
-    shadow_portfolio_data = export_shadow_portfolio(sm_root, live_price_map)
+    shadow_portfolio_data = export_shadow_portfolio(
+        sm_root, live_price_map, v2_calibration=calibration_data.get("v2Calibration")
+    )
     health_data = export_health(
-        sm_root, whale_ts, market_ts, tape_ts, traders_ts, intel_ts, equities_ts, eq_db, resolved_intel_db, resolved_es_db
+        sm_root,
+        whale_ts,
+        market_ts,
+        tape_ts,
+        traders_ts,
+        intel_ts,
+        equities_ts,
+        eq_db,
+        resolved_intel_db,
+        resolved_es_db,
+        sec_ts,
+        resolved_sec_db,
     )
 
     generated_ts = now_ts()
     generated_iso = iso_from_ts(generated_ts)
     latest_data_ts = max(
-        (t for t in (whale_ts, market_ts, tape_ts, traders_ts, intel_ts, equities_ts) if t is not None),
+        (t for t in (whale_ts, market_ts, tape_ts, traders_ts, intel_ts, equities_ts, sec_ts) if t is not None),
         default=generated_ts,
     )
 
@@ -2899,6 +3384,7 @@ def run_export(
         "dryrun_portfolio.json": {"meta": meta, "data": portfolio_data},
         "shadow_portfolio.json": {"meta": meta, "data": shadow_portfolio_data},
         "equities.json": {"meta": meta, "data": equities_data},
+        "sec_edgar.json": {"meta": meta, "data": sec_data},
         "timetable.json": {"meta": meta, "data": timetable_data},
         "predictions.json": {"meta": meta, "data": predictions_data},
         "overview.json": {"meta": meta, "data": overview_data},
@@ -2915,11 +3401,18 @@ def run_export(
         "durationMs": meta["durationMs"],
         "health": health_data["overall"],
         "equities": len(equities_data["items"]),
+        "hkexEquities": (equities_data.get("hkexSummary") or {}).get("count", 0),
+        "hkexAnnouncements": len(equities_data.get("hkexAnnouncements") or []),
+        "secFilings": (sec_data.get("summary") or {}).get("totalFilings", 0),
+        "secFundamentals": (sec_data.get("summary") or {}).get("totalFundamentals", 0),
         "timetableEvents": len(timetable_data["events"]),
         "calibratedEvents": timetable_data.get("calibratedEventsCount", 0),
         "eventStudyOutcomes": event_study_data["summary"]["outcomesComputed"],
         "scoreEvalCount": calibration_data["scoreEvalCount"],
+        "v2OosIc": ((calibration_data.get("v2Calibration") or {}).get("metrics") or {}).get("v2", {}).get("oosIc"),
+        "v1InversionActive": bool((calibration_data.get("inversionAlert") or {}).get("active")),
         "shadowTrades": shadow_portfolio_data["summary"]["totalTrades"],
+        "v2ShadowTrades": ((shadow_portfolio_data.get("v2Shadow") or {}).get("summary") or {}).get("totalTrades", 0),
     }
 
 
@@ -2933,6 +3426,7 @@ def main() -> None:
     parser.add_argument("--equities-db", type=Path, default=Path("/srv/sam-trader/market-intel/data/equities.db"))
     parser.add_argument("--intel-db", type=Path, default=Path("/srv/sam-trader/market-intel/data/intel_hot.sqlite"))
     parser.add_argument("--event-study-db", type=Path, default=Path("/srv/sam-trader/market-intel/data/event_study.sqlite"))
+    parser.add_argument("--sec-db", type=Path, default=Path("/srv/sam-trader/market-intel/data/sec_edgar.sqlite"))
     parser.add_argument("--watchlist", type=Path, default=Path("/srv/sam-trader/market-intel/watchlist.json"))
     parser.add_argument("--out-dir", type=Path, default=Path(f"/run/user/{uid}/sam-smartmoney"))
     args = parser.parse_args()
@@ -2946,6 +3440,7 @@ def main() -> None:
         args.out_dir,
         args.intel_db,
         args.event_study_db,
+        args.sec_db,
     )
     print(json.dumps(summary, ensure_ascii=False))
 

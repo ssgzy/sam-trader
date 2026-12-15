@@ -71,6 +71,8 @@ export function PaperPortfolioPage() {
   })();
 
   const [activeTab, setActiveTab] = useState<PortfolioTab>(initialTab);
+  const [shadowRange, setShadowRange] = useState<"full" | "oos">("full");
+  const [shadowLedgerMode, setShadowLedgerMode] = useState<"v1" | "v2">("v1");
 
   // Live API feeds for all 3 tracks + live price reference
   const dryRes = useApi<SmartMoneyEnvelope<DryRunPortfolioData>>("/api/smart-money/dryrun-portfolio", 60000);
@@ -85,12 +87,18 @@ export function PaperPortfolioPage() {
 
   // Map symbol -> live price for 1-click price fill in Track 3 form
   const livePrices = useMemo(() => {
-    const map: Record<string, { price: number; market: "crypto" | "us_equity" }> = {};
+    const map: Record<string, { price: number; market: "crypto" | "us_equity"; currency: string }> = {};
     for (const c of oppRes.data?.data?.coins || []) {
-      if (c.symbol && c.price) map[c.symbol.toUpperCase()] = { price: c.price, market: "crypto" };
+      if (c.symbol && c.price) map[c.symbol.toUpperCase()] = { price: c.price, market: "crypto", currency: "USD" };
     }
     for (const eq of eqRes.data?.data?.items || []) {
-      if (eq.symbol && eq.price) map[eq.symbol.toUpperCase()] = { price: eq.price, market: "us_equity" };
+      if (eq.symbol && eq.price) {
+        map[eq.symbol.toUpperCase()] = {
+          price: eq.price,
+          market: "us_equity",
+          currency: eq.currency || "USD",
+        };
+      }
     }
     return map;
   }, [oppRes.data, eqRes.data]);
@@ -138,19 +146,24 @@ export function PaperPortfolioPage() {
     const qEvId = searchParams.get("eventId");
     const qEvTitle = searchParams.get("eventTitle");
     const qThesis = searchParams.get("thesis");
+    const qTags = searchParams.get("tags");
 
     if (qSym || qEntry || qSl || qEvId || qSession) {
       setActiveTab("journal");
       if (qSym) {
         const symU = qSym.trim().toUpperCase();
         setSymbol(symU);
-        if (qMarket === "us_equity" || qMarket === "crypto") {
-          setMarket(qMarket);
-        } else if ((EQUITY_PILLS as readonly string[]).includes(symU)) {
+        if (qMarket === "us_equity" || qMarket === "hk_equity") {
+          setMarket("us_equity");
+        } else if (qMarket === "crypto") {
+          setMarket("crypto");
+        } else if (symU.endsWith(".HK") || (EQUITY_PILLS as readonly string[]).includes(symU)) {
           setMarket("us_equity");
         }
-      } else if (qMarket === "us_equity" || qMarket === "crypto") {
-        setMarket(qMarket);
+      } else if (qMarket === "us_equity" || qMarket === "hk_equity") {
+        setMarket("us_equity");
+      } else if (qMarket === "crypto") {
+        setMarket("crypto");
       }
       if (qSide === "long" || qSide === "short") setSide(qSide);
       if (qEntry) setEntryPrice(qEntry);
@@ -160,6 +173,7 @@ export function PaperPortfolioPage() {
       if (qEvId) setLinkedEventId(qEvId);
       if (qEvTitle) setLinkedEventTitle(qEvTitle);
       if (qThesis) setThesis(qThesis);
+      if (qTags) setTagsInput(qTags);
 
       const parts: string[] = [];
       if (qSession) parts.push(`AI 开仓把关会话 #${qSession.slice(0, 8)}`);
@@ -385,15 +399,159 @@ export function PaperPortfolioPage() {
     };
   }, [dry]);
 
+  const v2Shadow =
+    shadow?.v2Shadow?.available &&
+    shadow.v2Shadow.summary &&
+    shadow.v2Shadow.oosSummary &&
+    shadow.v2Shadow.comparison
+      ? {
+          ...shadow.v2Shadow,
+          summary: shadow.v2Shadow.summary,
+          oosSummary: shadow.v2Shadow.oosSummary,
+          comparison: shadow.v2Shadow.comparison,
+        }
+      : null;
+
   const shadowEquityOption: EChartsOption = useMemo(() => {
-    const pts = shadow?.equityCurve || [];
+    const v1Pts = shadow?.equityCurve || [];
+    const baseEq = shadow?.assumptions.startingEquityUsd ?? 10000;
+
+    // Fallback to legacy V1-only view when v2Shadow is unavailable
+    if (!v2Shadow) {
+      return {
+        tooltip: { trigger: "axis" },
+        legend: { top: 0, textStyle: { color: "#9aa8a2", fontSize: 11 } },
+        grid: { left: 62, right: 20, top: 32, bottom: 28 },
+        xAxis: {
+          type: "category",
+          data: v1Pts.map((pt) => (pt.time ? formatLocalTime(pt.time) : pt.label)),
+          axisLabel: { color: "#8a9993", fontSize: 10 },
+        },
+        yAxis: {
+          type: "value",
+          scale: true,
+          axisLabel: { color: "#8a9993", fontSize: 10, formatter: (v: number) => `$${v.toFixed(0)}` },
+          splitLine: { lineStyle: { color: "rgba(128,128,128,0.15)" } },
+        },
+        series: [
+          {
+            name: "V1 ≥70 总影子净值",
+            type: "line",
+            smooth: false,
+            data: v1Pts.map((pt) => pt.equityUsd),
+            lineStyle: { color: "#4dd4ac", width: 2.2 },
+            areaStyle: { color: "rgba(77,212,172,0.12)" },
+          },
+          {
+            name: "V1 已实现净值",
+            type: "line",
+            smooth: false,
+            data: v1Pts.map((pt) => pt.realizedEquityUsd),
+            lineStyle: { color: "#79b8ff", width: 1.5, type: "dashed" },
+          },
+        ],
+      };
+    }
+
+    const cutoffTs = v2Shadow.splitCutoffTs ?? 0;
+
+    if (shadowRange === "oos") {
+      const v2OosSeries: Array<[number, number]> = (v2Shadow.oosEquityCurve || []).map((pt) => [
+        pt.ts * 1000,
+        pt.equityUsd,
+      ]);
+
+      // Reconstruct strictly OOS V1 curve (ts > cutoffTs) from $10,000 baseline so V1 vs V2 OOS compare apples-to-apples
+      const oosV1Trades = (shadow?.trades || [])
+        .filter((t) => t.ts > cutoffTs)
+        .sort((a, b) => (a.settledTs ?? a.ts) - (b.settledTs ?? b.ts));
+      const v1OosSeries: Array<[number, number]> = [];
+      const startMs =
+        v2OosSeries.length > 0
+          ? Math.min(v2OosSeries[0][0], cutoffTs > 0 ? cutoffTs * 1000 : v2OosSeries[0][0])
+          : cutoffTs * 1000;
+      const endMs =
+        v2OosSeries.length > 0
+          ? v2OosSeries[v2OosSeries.length - 1][0]
+          : Date.now();
+      if (startMs > 0) {
+        v1OosSeries.push([startMs, baseEq]);
+      }
+      let runningEq = baseEq;
+      for (const t of oosV1Trades) {
+        if (t.status === "closed") {
+          runningEq = Math.round((runningEq + t.pnlUsd) * 100) / 100;
+          const ptMs = (t.settledTs ?? t.ts) * 1000;
+          v1OosSeries.push([ptMs, runningEq]);
+        }
+      }
+      const openUnrealized = oosV1Trades
+        .filter((t) => t.status === "open")
+        .reduce((acc, t) => acc + t.pnlUsd, 0);
+      const finalV1Eq = Math.round((runningEq + openUnrealized) * 100) / 100;
+      if (endMs > 0) {
+        v1OosSeries.push([endMs, finalV1Eq]);
+      }
+
+      return {
+        tooltip: {
+          trigger: "axis",
+          valueFormatter: (val) => (typeof val === "number" ? `$${val.toFixed(2)}` : String(val ?? "—")),
+        },
+        legend: { top: 0, textStyle: { color: "#9aa8a2", fontSize: 11 } },
+        grid: { left: 66, right: 20, top: 34, bottom: 28 },
+        xAxis: {
+          type: "time",
+          axisLabel: { color: "#8a9993", fontSize: 10 },
+        },
+        yAxis: {
+          type: "value",
+          scale: true,
+          axisLabel: { color: "#8a9993", fontSize: 10, formatter: (v: number) => `$${v.toFixed(0)}` },
+          splitLine: { lineStyle: { color: "rgba(128,128,128,0.15)" } },
+        },
+        series: [
+          {
+            name: "V2 ≥70 影子净值 (严格 OOS)",
+            type: "line",
+            smooth: false,
+            showSymbol: v2OosSeries.length <= 24,
+            symbolSize: 5,
+            data: v2OosSeries,
+            lineStyle: { color: "#4dd4ac", width: 2.4 },
+            itemStyle: { color: "#4dd4ac" },
+            areaStyle: { color: "rgba(77,212,172,0.12)" },
+          },
+          {
+            name: "V1 ≥70 基准净值 (严格 OOS)",
+            type: "line",
+            smooth: false,
+            showSymbol: v1OosSeries.length <= 24,
+            symbolSize: 5,
+            data: v1OosSeries,
+            lineStyle: { color: "#e5b95f", width: 2.0, type: "dashed" },
+            itemStyle: { color: "#e5b95f" },
+          },
+        ],
+      };
+    }
+
+    // Full History Overlay: V2 >=70 (solid) vs V1 >=70 (dashed) with 70/30 OOS cutoff marker
+    const v2FullSeries: Array<[number, number]> = (v2Shadow.equityCurve || []).map((pt) => [
+      pt.ts * 1000,
+      pt.equityUsd,
+    ]);
+    const v1FullSeries: Array<[number, number]> = v1Pts.map((pt) => [pt.ts * 1000, pt.equityUsd]);
+
     return {
-      tooltip: { trigger: "axis" },
+      tooltip: {
+        trigger: "axis",
+        valueFormatter: (val) => (typeof val === "number" ? `$${val.toFixed(2)}` : String(val ?? "—")),
+      },
       legend: { top: 0, textStyle: { color: "#9aa8a2", fontSize: 11 } },
-      grid: { left: 62, right: 20, top: 32, bottom: 28 },
+      grid: { left: 66, right: 20, top: 34, bottom: 28 },
       xAxis: {
-        type: "category",
-        data: pts.map((pt) => (pt.time ? formatLocalTime(pt.time) : pt.label)),
+        type: "time",
         axisLabel: { color: "#8a9993", fontSize: 10 },
       },
       yAxis: {
@@ -404,23 +562,42 @@ export function PaperPortfolioPage() {
       },
       series: [
         {
-          name: "总影子净值 (含未结算)",
+          name: "V2 ≥70 影子净值 (Shadow)",
           type: "line",
           smooth: false,
-          data: pts.map((pt) => pt.equityUsd),
-          lineStyle: { color: "#4dd4ac", width: 2.2 },
-          areaStyle: { color: "rgba(77,212,172,0.12)" },
+          showSymbol: false,
+          data: v2FullSeries,
+          lineStyle: { color: "#4dd4ac", width: 2.4 },
+          itemStyle: { color: "#4dd4ac" },
+          areaStyle: { color: "rgba(77,212,172,0.11)" },
+          markLine:
+            cutoffTs > 0
+              ? {
+                  silent: true,
+                  symbol: ["none", "none"],
+                  lineStyle: { color: "#79b8ff", type: "dotted", width: 1.5 },
+                  label: {
+                    formatter: "70/30 OOS 分界",
+                    color: "#79b8ff",
+                    fontSize: 10,
+                    position: "insideEndTop",
+                  },
+                  data: [{ xAxis: cutoffTs * 1000 }],
+                }
+              : undefined,
         },
         {
-          name: "已实现净值",
+          name: "V1 ≥70 影子净值 (Live 权重)",
           type: "line",
           smooth: false,
-          data: pts.map((pt) => pt.realizedEquityUsd),
-          lineStyle: { color: "#79b8ff", width: 1.5, type: "dashed" },
+          showSymbol: false,
+          data: v1FullSeries,
+          lineStyle: { color: "#e5b95f", width: 2.0, type: "dashed" },
+          itemStyle: { color: "#e5b95f" },
         },
       ],
     };
-  }, [shadow]);
+  }, [shadow, v2Shadow, shadowRange]);
 
   const journalEquityOption: EChartsOption = useMemo(() => {
     const pts = journal?.equityCurve || [];
@@ -480,7 +657,10 @@ export function PaperPortfolioPage() {
     [journal]
   );
 
-  const symLivePx = livePrices[symbol.trim().toUpperCase()]?.price ?? null;
+  const symLiveMeta = livePrices[symbol.trim().toUpperCase()] ?? null;
+  const symLivePx = symLiveMeta?.price ?? null;
+  const symLiveCcy = symLiveMeta?.currency ?? (symbol.trim().toUpperCase().endsWith(".HK") ? "HKD" : "USD");
+  const isV2Freqtrade = Boolean(dry?.strategy && /v2/i.test(dry.strategy));
 
   return (
     <div>
@@ -503,24 +683,36 @@ export function PaperPortfolioPage() {
       {/* Top 3-Track Live Comparison Strip */}
       <section className="metrics-strip">
         <MetricItem
-          label="TRACK 1 · FREQTRADE 模拟盘"
+          label={`TRACK 1 · FREQTRADE (${dry?.strategy || "模拟盘"})`}
           value={dry ? `${dry.currentEquity.toFixed(2)} ${dry.stakeCurrency}` : "—"}
           note={
             dry
-              ? `已实现 ${formatSignedUsd(dry.realizedPnl)} (${formatPct(dry.realizedReturnPct, 2)}) · ${dry.closedTrades} 平 / ${dry.openTradesCount} 持`
+              ? `${dry.strategy} · 已实现 ${formatSignedUsd(dry.realizedPnl)} (${formatPct(dry.realizedReturnPct, 2)}) · ${dry.closedTrades} 平 / ${dry.openTradesCount} 持`
               : "读取中…"
           }
           tone={(dry?.realizedPnl ?? 0) >= 0 ? "positive" : "negative"}
         />
         <MetricItem
-          label="TRACK 2 · SMART MONEY ≥70 影子组合"
-          value={shadow ? formatUsd(shadow.summary.currentEquityUsd) : "—"}
+          label={v2Shadow ? "TRACK 2 · SHADOW V2 vs V1 (≥70)" : "TRACK 2 · SMART MONEY ≥70 影子组合"}
+          value={
+            v2Shadow
+              ? formatUsd(v2Shadow.summary.currentEquityUsd)
+              : shadow
+              ? formatUsd(shadow.summary.currentEquityUsd)
+              : "—"
+          }
           note={
-            shadow
+            v2Shadow
+              ? `V2 ${formatPct(v2Shadow.summary.totalReturnPct, 2)} (WR ${v2Shadow.summary.winRatePct?.toFixed(1) ?? "—"}% · PF ${v2Shadow.summary.profitFactor ?? "—"}) vs V1 ${formatPct(shadow?.summary.totalReturnPct ?? 0, 2)} · OOS ${formatSignedUsd(v2Shadow.comparison.oosEquityDeltaUsd)}`
+              : shadow
               ? `已实现 ${formatSignedUsd(shadow.summary.realizedPnlUsd)} · 胜率 ${shadow.summary.winRatePct?.toFixed(1) ?? "—"}% · PF ${shadow.summary.profitFactor ?? "—"} · ${shadow.summary.dedupedSignalCount}/${shadow.summary.rawSignalCount} 去重`
               : "读取中…"
           }
-          tone={(shadow?.summary.totalPnlUsd ?? 0) >= 0 ? "positive" : "warning-text"}
+          tone={
+            ((v2Shadow?.summary.totalPnlUsd ?? shadow?.summary.totalPnlUsd) ?? 0) >= 0
+              ? "positive"
+              : "warning-text"
+          }
         />
         <MetricItem
           label="TRACK 3 · 个人虚拟复盘账本"
@@ -591,7 +783,12 @@ export function PaperPortfolioPage() {
               kicker="TRACK 1 · EXECUTION METRICS"
               title="策略运行状态与统计摘要"
               edge="info"
-              right={<StatusChip text={dry?.strategy || "Freqtrade"} tone="info" />}
+              right={
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <StatusChip text={dry?.strategy || "Freqtrade"} tone="info" />
+                  {isV2Freqtrade ? <StatusChip text="SamDryRunV2 ACTIVE" tone="good" /> : null}
+                </div>
+              }
             >
               <div className="kv-list">
                 <div className="kv-row"><span>初始模拟本金</span><strong className="mono">{dry ? `${dry.startingBalance.toFixed(2)} ${dry.stakeCurrency}` : "—"}</strong></div>
@@ -652,98 +849,296 @@ export function PaperPortfolioPage() {
       ) : null}
 
       {/* ================================================================
-          TRACK 2: SMART MONEY >=70 SHADOW PORTFOLIO
+          TRACK 2: SMART MONEY >=70 SHADOW PORTFOLIO (V1 vs V2 OVERLAY)
           ================================================================ */}
       {activeTab === "shadow" ? (
         <>
           <div className="grid-two section-gap">
             <Panel
-              kicker="TRACK 2 · SMART MONEY ≥70 SHADOW PORTFOLIO"
-              title="Smart Money 影子组合权益曲线"
-              description="从 calib.db 实时只读投影：12h 同向冷却 + 单币并发上限去重，含 0.12% 双边费率"
+              kicker="TRACK 2 · SMART MONEY ≥70 SHADOW PORTFOLIO (V1 vs V2)"
+              title={
+                v2Shadow
+                  ? shadowRange === "oos"
+                    ? "V1 vs V2 严格样本外 (OOS) 影子权益曲线对比"
+                    : "V1 vs V2 全样本影子组合权益曲线叠加"
+                  : "Smart Money 影子组合权益曲线"
+              }
+              description={
+                v2Shadow
+                  ? `同口径 12h 冷却 + 单币并发上限 + 0.12% 费率；${
+                      shadowRange === "oos"
+                        ? `严格 OOS 区间（ts > ${v2Shadow.splitCutoffAt ? formatLocalTime(v2Shadow.splitCutoffAt) : "cutoff"}，均自 $10,000 独立起算）`
+                        : "实线 = V2 影子重算权重，虚线 = V1 当前实盘权重（仅影子评估，不改 Discord 推送）"
+                    }`
+                  : "从 calib.db 实时只读投影：12h 同向冷却 + 单币并发上限去重，含 0.12% 双边费率"
+              }
               edge="accent"
               right={
-                <StatusChip
-                  text={shadow?.available ? `${shadow.summary.dedupedSignalCount} 笔去重 / ${shadow.summary.rawSignalCount} 原始` : "UNAVAILABLE"}
-                  tone={shadow?.available ? "good" : "warn"}
-                />
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  {v2Shadow ? (
+                    <>
+                      <button
+                        type="button"
+                        className={`button ${shadowRange === "full" ? "amber-active" : ""}`}
+                        style={{ minHeight: 26, padding: "0 8px", fontSize: 11 }}
+                        onClick={() => setShadowRange("full")}
+                      >
+                        全样本 Full
+                      </button>
+                      <button
+                        type="button"
+                        className={`button ${shadowRange === "oos" ? "amber-active" : ""}`}
+                        style={{ minHeight: 26, padding: "0 8px", fontSize: 11 }}
+                        onClick={() => setShadowRange("oos")}
+                      >
+                        严格 OOS (ts &gt; cutoff)
+                      </button>
+                    </>
+                  ) : (
+                    <StatusChip
+                      text={shadow?.available ? `${shadow.summary.dedupedSignalCount} 笔去重 / ${shadow.summary.rawSignalCount} 原始` : "UNAVAILABLE"}
+                      tone={shadow?.available ? "good" : "warn"}
+                    />
+                  )}
+                </div>
               }
             >
               {shadow && shadow.equityCurve.length > 0 ? (
-                <EChartBox option={shadowEquityOption} height={250} />
+                <EChartBox option={shadowEquityOption} height={265} />
               ) : (
                 <div className="muted-text" style={{ padding: 28, textAlign: "center" }}>暂无 ≥70 分影子交易记录</div>
               )}
             </Panel>
 
             <Panel
-              kicker="TRANSPARENT ACCOUNTING RULES"
-              title="影子组合核算假设与核心指标"
+              kicker={v2Shadow ? "V1 vs V2 SHADOW KPI COMPARISON · SHADOW ONLY" : "TRANSPARENT ACCOUNTING RULES"}
+              title={
+                v2Shadow
+                  ? shadowRange === "oos"
+                    ? "严格 OOS 绩效对比 (V1 vs V2)"
+                    : "全样本绩效对比 (V1 vs V2)"
+                  : "影子组合核算假设与核心指标"
+              }
               edge="info"
-              right={<StatusChip text="TRIPLE BARRIER 2:1" tone="info" />}
+              right={
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {v2Shadow ? <StatusChip text="V2 SHADOW ONLY" tone="good" /> : null}
+                  <StatusChip text="TRIPLE BARRIER 2:1" tone="info" />
+                </div>
+              }
             >
-              <div className="kv-list">
-                <div className="kv-row">
-                  <span>初始资金 / 单笔名义本金</span>
-                  <strong className="mono">
-                    {formatUsd(shadow?.assumptions.startingEquityUsd ?? 10000)} / {formatUsd(shadow?.assumptions.positionNotionalUsd ?? 1000)}
-                  </strong>
-                </div>
-                <div className="kv-row">
-                  <span>已实现盈亏 / 未结算浮盈亏</span>
-                  <strong className="mono">
-                    <span className={(shadow?.summary.realizedPnlUsd ?? 0) >= 0 ? "positive" : "negative"}>
-                      {formatSignedUsd(shadow?.summary.realizedPnlUsd)}
-                    </span>
-                    {" / "}
-                    <span className={(shadow?.summary.unrealizedPnlUsd ?? 0) >= 0 ? "positive" : "negative"}>
-                      {formatSignedUsd(shadow?.summary.unrealizedPnlUsd)}
-                    </span>
-                  </strong>
-                </div>
-                <div className="kv-row">
-                  <span>胜率 / 盈亏比因子 (Profit Factor)</span>
-                  <strong className="mono">
-                    {shadow?.summary.winRatePct !== null && shadow?.summary.winRatePct !== undefined ? `${shadow.summary.winRatePct.toFixed(1)}%` : "—"}
-                    {" · "}
-                    PF {shadow?.summary.profitFactor ?? "—"}
-                  </strong>
-                </div>
-                <div className="kv-row">
-                  <span>单笔净期望 / 最大回撤</span>
-                  <strong className="mono">
-                    <span className={(shadow?.summary.expectancyUsd ?? 0) >= 0 ? "positive" : "negative"}>
-                      {shadow?.summary.expectancyUsd !== null && shadow?.summary.expectancyUsd !== undefined
-                        ? `${formatSignedUsd(shadow.summary.expectancyUsd)} (${formatPct(shadow.summary.avgNetRetPct, 2)})`
-                        : "—"}
-                    </span>
-                    {" · "}
-                    DD {shadow?.summary.maxDrawdownPct.toFixed(2) ?? "0.00"}%
-                  </strong>
-                </div>
-                <div className="kv-row">
-                  <span>三屏障止盈 / 止损 / 到期</span>
-                  <strong className="mono">
-                    +{shadow?.assumptions.tpPct ?? 2.4}% / {shadow?.assumptions.slPct ?? -1.2}% / {shadow?.assumptions.horizonHours ?? 24}h (费率 {shadow?.assumptions.roundTripFeePct ?? 0.12}%)
-                  </strong>
-                </div>
-                <div className="kv-row">
-                  <span>去重冷却规则</span>
-                  <strong className="mono">
-                    ≥{shadow?.assumptions.scoreThreshold ?? 70} 分 · {shadow?.assumptions.cooldownHours ?? 12}h 冷却 · 单币最多 {shadow?.assumptions.maxConcurrentPerCoin ?? 1} 笔
-                  </strong>
-                </div>
-              </div>
-              {shadow?.assumptions.note ? (
-                <p className="muted-text" style={{ margin: "10px 0 0", fontSize: 11.5, lineHeight: 1.55 }}>
-                  {shadow.assumptions.note}
-                </p>
-              ) : null}
+              {v2Shadow ? (() => {
+                const cmp = v2Shadow.comparison;
+                const isOos = shadowRange === "oos";
+                const v1Eq = isOos ? cmp.oosV1CurrentEquityUsd : cmp.v1CurrentEquityUsd;
+                const v2Eq = isOos ? cmp.oosV2CurrentEquityUsd : cmp.v2CurrentEquityUsd;
+                const eqDelta = isOos ? cmp.oosEquityDeltaUsd : cmp.equityDeltaUsd;
+                const v1Ret = isOos ? cmp.oosV1ReturnPct : cmp.v1TotalReturnPct;
+                const v2Ret = isOos ? cmp.oosV2ReturnPct : cmp.v2TotalReturnPct;
+                const retDelta = isOos ? cmp.oosReturnDeltaPct : cmp.returnDeltaPct;
+                const v1Wr = isOos ? cmp.oosV1WinRatePct : cmp.v1WinRatePct;
+                const v2Wr = isOos ? cmp.oosV2WinRatePct : cmp.v2WinRatePct;
+                const v1Pf = isOos ? cmp.oosV1ProfitFactor : cmp.v1ProfitFactor;
+                const v2Pf = isOos ? cmp.oosV2ProfitFactor : cmp.v2ProfitFactor;
+                const v1Trades = isOos ? cmp.oosV1ClosedTrades : cmp.v1TotalTrades;
+                const v2Trades = isOos ? cmp.oosV2ClosedTrades : cmp.v2TotalTrades;
+                const v2MaxDd = isOos ? v2Shadow.oosSummary.maxDrawdownPct : cmp.v2MaxDrawdownPct;
+                const v1MaxDd = isOos ? null : cmp.v1MaxDrawdownPct;
+                const tradesDelta =
+                  v1Trades !== null && v2Trades !== null ? v2Trades - v1Trades : null;
+                const maxDdDelta =
+                  v1MaxDd !== null && v2MaxDd !== null ? v2MaxDd - v1MaxDd : null;
+
+                return (
+                  <>
+                    <div className="table-scroll" style={{ border: "1px solid var(--line)", borderRadius: 6 }}>
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>指标 ({isOos ? "严格 OOS" : "全样本 Full"})</th>
+                            <th className="right">V1 ≥70 (Live)</th>
+                            <th className="right">V2 ≥70 (Shadow)</th>
+                            <th className="right">V2 − V1</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr>
+                            <td>当前影子净值</td>
+                            <td className="right mono">{formatUsd(v1Eq)}</td>
+                            <td className="right mono">
+                              <strong className={v2Eq !== null ? (v2Eq >= 10000 ? "positive" : "negative") : ""}>
+                                {formatUsd(v2Eq)}
+                              </strong>
+                            </td>
+                            <td className={`right mono ${eqDelta !== null ? (eqDelta >= 0 ? "positive" : "negative") : "muted-text"}`}>
+                              <strong>{formatSignedUsd(eqDelta)}</strong>
+                            </td>
+                          </tr>
+                          <tr>
+                            <td>累计收益率</td>
+                            <td className={`right mono ${v1Ret !== null ? (v1Ret >= 0 ? "positive" : "negative") : "muted-text"}`}>
+                              {formatPct(v1Ret, 2)}
+                            </td>
+                            <td className={`right mono ${v2Ret !== null ? (v2Ret >= 0 ? "positive" : "negative") : "muted-text"}`}>
+                              <strong>{formatPct(v2Ret, 2)}</strong>
+                            </td>
+                            <td className={`right mono ${retDelta !== null ? (retDelta >= 0 ? "positive" : "negative") : "muted-text"}`}>
+                              {formatPct(retDelta, 2)}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td>胜率 (Win Rate)</td>
+                            <td className="right mono">{v1Wr !== null ? `${v1Wr.toFixed(1)}%` : "—"}</td>
+                            <td className="right mono"><strong>{v2Wr !== null ? `${v2Wr.toFixed(1)}%` : "—"}</strong></td>
+                            <td className={`right mono ${v2Wr !== null && v1Wr !== null ? (v2Wr - v1Wr >= 0 ? "positive" : "negative") : "muted-text"}`}>
+                              {v2Wr !== null && v1Wr !== null ? `${v2Wr - v1Wr >= 0 ? "+" : ""}${(v2Wr - v1Wr).toFixed(1)}%` : "—"}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td>盈亏比因子 (PF)</td>
+                            <td className="right mono">{v1Pf !== null ? v1Pf.toFixed(2) : "—"}</td>
+                            <td className="right mono"><strong>{v2Pf !== null ? v2Pf.toFixed(2) : "—"}</strong></td>
+                            <td className={`right mono ${v2Pf !== null && v1Pf !== null ? (v2Pf - v1Pf >= 0 ? "positive" : "negative") : "muted-text"}`}>
+                              {v2Pf !== null && v1Pf !== null ? `${v2Pf - v1Pf >= 0 ? "+" : ""}${(v2Pf - v1Pf).toFixed(2)}` : "—"}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td>最大回撤 (Max DD)</td>
+                            <td className="right mono">{v1MaxDd !== null ? `${v1MaxDd.toFixed(2)}%` : "—"}</td>
+                            <td className="right mono">{v2MaxDd !== null ? `${v2MaxDd.toFixed(2)}%` : "—"}</td>
+                            <td className="right mono muted-text">
+                              {maxDdDelta !== null ? `${maxDdDelta >= 0 ? "+" : ""}${maxDdDelta.toFixed(2)}%` : "—"}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td>{isOos ? "已结算笔数 (OOS)" : "去重交易笔数"}</td>
+                            <td className="right mono">{v1Trades ?? "—"}</td>
+                            <td className="right mono"><strong>{v2Trades ?? "—"}</strong></td>
+                            <td className="right mono muted-text">
+                              {tradesDelta !== null ? (tradesDelta >= 0 ? `+${tradesDelta}` : tradesDelta) : "—"}
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+
+                    <div className="kv-list" style={{ marginTop: 10, fontSize: 12 }}>
+                      <div className="kv-row">
+                        <span>V2 影子激活权重</span>
+                        <strong className="mono">
+                          {Object.entries(v2Shadow.weights || {})
+                            .filter(([, w]) => w > 0)
+                            .map(([k, w]) => `${k} ${w}`)
+                            .join(" · ") || "—"}
+                        </strong>
+                      </div>
+                      <div className="kv-row">
+                        <span>三屏障规则 & 冷却</span>
+                        <strong className="mono">
+                          +{shadow?.assumptions.tpPct ?? 2.4}% / {shadow?.assumptions.slPct ?? -1.2}% / {shadow?.assumptions.horizonHours ?? 24}h · {shadow?.assumptions.cooldownHours ?? 12}h 冷却 · 费率 {shadow?.assumptions.roundTripFeePct ?? 0.12}%
+                        </strong>
+                      </div>
+                    </div>
+                    {cmp.note ? (
+                      <p className="muted-text" style={{ margin: "8px 0 0", fontSize: 11.5, lineHeight: 1.5 }}>
+                        {cmp.note}
+                      </p>
+                    ) : null}
+                  </>
+                );
+              })() : (
+                <>
+                  <div className="kv-list">
+                    <div className="kv-row">
+                      <span>初始资金 / 单笔名义本金</span>
+                      <strong className="mono">
+                        {formatUsd(shadow?.assumptions.startingEquityUsd ?? 10000)} / {formatUsd(shadow?.assumptions.positionNotionalUsd ?? 1000)}
+                      </strong>
+                    </div>
+                    <div className="kv-row">
+                      <span>已实现盈亏 / 未结算浮盈亏</span>
+                      <strong className="mono">
+                        <span className={(shadow?.summary.realizedPnlUsd ?? 0) >= 0 ? "positive" : "negative"}>
+                          {formatSignedUsd(shadow?.summary.realizedPnlUsd)}
+                        </span>
+                        {" / "}
+                        <span className={(shadow?.summary.unrealizedPnlUsd ?? 0) >= 0 ? "positive" : "negative"}>
+                          {formatSignedUsd(shadow?.summary.unrealizedPnlUsd)}
+                        </span>
+                      </strong>
+                    </div>
+                    <div className="kv-row">
+                      <span>胜率 / 盈亏比因子 (Profit Factor)</span>
+                      <strong className="mono">
+                        {shadow?.summary.winRatePct !== null && shadow?.summary.winRatePct !== undefined ? `${shadow.summary.winRatePct.toFixed(1)}%` : "—"}
+                        {" · "}
+                        PF {shadow?.summary.profitFactor ?? "—"}
+                      </strong>
+                    </div>
+                    <div className="kv-row">
+                      <span>单笔净期望 / 最大回撤</span>
+                      <strong className="mono">
+                        <span className={(shadow?.summary.expectancyUsd ?? 0) >= 0 ? "positive" : "negative"}>
+                          {shadow?.summary.expectancyUsd !== null && shadow?.summary.expectancyUsd !== undefined
+                            ? `${formatSignedUsd(shadow.summary.expectancyUsd)} (${formatPct(shadow.summary.avgNetRetPct, 2)})`
+                            : "—"}
+                        </span>
+                        {" · "}
+                        DD {shadow?.summary.maxDrawdownPct.toFixed(2) ?? "0.00"}%
+                      </strong>
+                    </div>
+                    <div className="kv-row">
+                      <span>三屏障止盈 / 止损 / 到期</span>
+                      <strong className="mono">
+                        +{shadow?.assumptions.tpPct ?? 2.4}% / {shadow?.assumptions.slPct ?? -1.2}% / {shadow?.assumptions.horizonHours ?? 24}h (费率 {shadow?.assumptions.roundTripFeePct ?? 0.12}%)
+                      </strong>
+                    </div>
+                    <div className="kv-row">
+                      <span>去重冷却规则</span>
+                      <strong className="mono">
+                        ≥{shadow?.assumptions.scoreThreshold ?? 70} 分 · {shadow?.assumptions.cooldownHours ?? 12}h 冷却 · 单币最多 {shadow?.assumptions.maxConcurrentPerCoin ?? 1} 笔
+                      </strong>
+                    </div>
+                  </div>
+                  {shadow?.assumptions.note ? (
+                    <p className="muted-text" style={{ margin: "10px 0 0", fontSize: 11.5, lineHeight: 1.55 }}>
+                      {shadow.assumptions.note}
+                    </p>
+                  ) : null}
+                </>
+              )}
             </Panel>
           </div>
 
           {/* Per-Coin Shadow Performance */}
-          <Panel className="section-gap" kicker="SHADOW BY COIN" title="分币种影子绩效拆解" flush>
+          <Panel
+            className="section-gap"
+            kicker="SHADOW BY COIN"
+            title={shadowLedgerMode === "v2" && v2Shadow ? "分币种 V2 影子绩效拆解" : "分币种 V1 影子绩效拆解"}
+            right={
+              v2Shadow ? (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className={`button ${shadowLedgerMode === "v1" ? "active" : ""}`}
+                    style={{ minHeight: 24, padding: "0 8px", fontSize: 11 }}
+                    onClick={() => setShadowLedgerMode("v1")}
+                  >
+                    V1 Live ({shadow?.summary.totalTrades ?? 0})
+                  </button>
+                  <button
+                    type="button"
+                    className={`button ${shadowLedgerMode === "v2" ? "amber-active" : ""}`}
+                    style={{ minHeight: 24, padding: "0 8px", fontSize: 11 }}
+                    onClick={() => setShadowLedgerMode("v2")}
+                  >
+                    V2 Shadow ({v2Shadow.summary.totalTrades})
+                  </button>
+                </div>
+              ) : undefined
+            }
+            flush
+          >
             <div className="table-scroll">
               <table className="data-table">
                 <thead>
@@ -759,7 +1154,7 @@ export function PaperPortfolioPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {(shadow?.byCoin || []).map((c) => (
+                  {((shadowLedgerMode === "v2" && v2Shadow ? v2Shadow.byCoin : shadow?.byCoin) || []).map((c) => (
                     <tr key={c.coin}>
                       <td><strong>{c.coin}</strong></td>
                       <td className="right mono">{c.totalTrades}</td>
@@ -786,7 +1181,11 @@ export function PaperPortfolioPage() {
           <Panel
             className="section-gap"
             kicker="DEDUPLICATED SHADOW LEDGER"
-            title={`Smart Money ≥70 影子成交明细（${shadow?.trades.length ?? 0} 笔）`}
+            title={
+              shadowLedgerMode === "v2" && v2Shadow
+                ? `Smart Money V2 ≥70 影子成交明细（${v2Shadow.trades.length} 笔 · 含 OOS 标记）`
+                : `Smart Money V1 ≥70 影子成交明细（${shadow?.trades.length ?? 0} 笔）`
+            }
             description="已过滤同币同向 12h 重复刷屏信号，防止按小时重复计入虚增胜率"
             flush
           >
@@ -806,16 +1205,30 @@ export function PaperPortfolioPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {(shadow?.trades || []).map((t) => {
+                  {((shadowLedgerMode === "v2" && v2Shadow ? v2Shadow.trades : shadow?.trades) || []).map((t) => {
                     const badge = barrierBadge(t.status, t.barrierState, t.outcomeLabel);
+                    const splitTag = "split" in t && typeof t.split === "string" ? t.split : undefined;
+                    const v1ScoreVal = "v1Score" in t && typeof t.v1Score === "number" ? t.v1Score : null;
                     return (
                       <tr key={t.tradeId}>
-                        <td className="mono" style={{ whiteSpace: "nowrap" }}>{formatLocalTime(t.openedAt)}</td>
+                        <td className="mono" style={{ whiteSpace: "nowrap" }}>
+                          <div>{formatLocalTime(t.openedAt)}</div>
+                          {splitTag ? (
+                            <span className={`tag ${splitTag === "out_of_sample" ? "good" : ""}`} style={{ fontSize: 10 }}>
+                              {splitTag === "out_of_sample" ? "OOS" : "IS"}
+                            </span>
+                          ) : null}
+                        </td>
                         <td style={{ whiteSpace: "nowrap" }}>
                           <strong>{t.coin}</strong>{" "}
                           <span className={`tag ${t.side === "long" ? "" : "warn"}`}>{t.side.toUpperCase()}</span>
                         </td>
-                        <td className="right mono warning-text"><strong>{t.score.toFixed(1)}</strong></td>
+                        <td className="right mono warning-text">
+                          <strong>{t.score.toFixed(1)}</strong>
+                          {v1ScoreVal !== null ? (
+                            <div className="muted-text" style={{ fontSize: 10 }}>V1 {v1ScoreVal.toFixed(1)}</div>
+                          ) : null}
+                        </td>
                         <td className="right mono">{formatPrice(t.entryPrice)}</td>
                         <td className="right mono" style={{ fontSize: 11, whiteSpace: "nowrap" }}>
                           <span className="positive">{formatPrice(t.tpPrice)}</span> / <span className="negative">{formatPrice(t.slPrice)}</span>
@@ -989,7 +1402,7 @@ export function PaperPortfolioPage() {
                       onClick={() => setEntryPrice(String(symLivePx))}
                       title="填入实时快照价格"
                     >
-                      填入现价 {formatPrice(symLivePx)}
+                      填入现价 {formatPrice(symLivePx, symLiveCcy)}
                     </button>
                   ) : null}
                 </div>

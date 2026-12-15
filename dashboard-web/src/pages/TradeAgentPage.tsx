@@ -940,6 +940,337 @@ export function TradeAgentPage() {
                   ))}
                 </div>
               </Panel>
+
+              {/* 6. Phase 5A Empirical Risk Injection Context (Calibration + Event Study + Personal Journal) */}
+              {(quant.calibrationContext || quant.eventStudyContext || quant.personalJournalContext) ? (
+                <Panel
+                  kicker="PHASE 5A EMPIRICAL RISK INJECTION · 已自动注入 DEEPSEEK 推演"
+                  title="Phase 5A 实证风控注入上下文"
+                  edge={quant.calibrationContext?.scoreInverted ? "warn" : "info"}
+                  right={
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {quant.calibrationContext?.scoreInverted ? (
+                        <StatusChip text="V1 评分倒挂告警" tone="bad" />
+                      ) : null}
+                      {quant.eventStudyContext && quant.eventStudyContext.matchedCount > 0 ? (
+                        <StatusChip
+                          text={`催化匹配 ${quant.eventStudyContext.matchedCount} 条`}
+                          tone={(quant.eventStudyContext.maxVolAmpRatio ?? 0) >= 1.5 ? "warn" : "info"}
+                        />
+                      ) : null}
+                    </div>
+                  }
+                >
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    {/* 6.1 Calibration Context */}
+                    {quant.calibrationContext ? (() => {
+                      const cal = quant.calibrationContext;
+                      const v2 = cal.v2Calibration;
+                      return (
+                        <div
+                          style={{
+                            padding: "10px 12px",
+                            borderRadius: 6,
+                            border: `1px solid ${cal.scoreInverted ? "color-mix(in srgb, var(--red) 45%, var(--line))" : "var(--line)"}`,
+                            background: "var(--surface-2)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 7,
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                            <strong style={{ fontSize: 12.5 }}>① 评分校准实证 (Calibration)</strong>
+                            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                              <span className="mono muted-text" style={{ fontSize: 11 }}>
+                                eval {cal.scoreEvalCount} / log {cal.scoreLogCount}
+                              </span>
+                              <StatusChip
+                                text={cal.scoreInverted ? "SCORE INVERTED" : cal.available ? "CALIBRATED" : "N/A"}
+                                tone={cal.scoreInverted ? "bad" : cal.available ? "good" : "neutral"}
+                              />
+                            </div>
+                          </div>
+
+                          {cal.scoreInversionWarning ? (
+                            <div className="negative" style={{ fontSize: 11.5, lineHeight: 1.5 }}>
+                              <AlertTriangle size={12} style={{ verticalAlign: "middle", marginRight: 5 }} />
+                              {cal.scoreInversionWarning}
+                            </div>
+                          ) : null}
+
+                          {cal.positiveIcDimensions.length > 0 || cal.negativeIcDimensions.length > 0 ? (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                              {cal.positiveIcDimensions.length > 0 ? (
+                                <div className="tag-row" style={{ alignItems: "center" }}>
+                                  <span className="eyebrow" style={{ marginRight: 2 }}>正 IC 有效:</span>
+                                  {cal.positiveIcDimensions.map((d) => (
+                                    <span key={d.dimension} className="tag good mono" style={{ fontSize: 10.5 }}>
+                                      {d.dimension} {d.onlineIc !== null ? `+${d.onlineIc.toFixed(3)}` : ""}
+                                    </span>
+                                  ))}
+                                </div>
+                              ) : null}
+                              {cal.negativeIcDimensions.length > 0 ? (
+                                <div className="tag-row" style={{ alignItems: "center" }}>
+                                  <span className="eyebrow" style={{ marginRight: 2 }}>负 IC 噪音:</span>
+                                  {cal.negativeIcDimensions.map((d) => (
+                                    <span key={d.dimension} className="tag bad mono" style={{ fontSize: 10.5 }}>
+                                      {d.dimension} {d.onlineIc !== null ? d.onlineIc.toFixed(3) : ""}
+                                    </span>
+                                  ))}
+                                </div>
+                              ) : null}
+                            </div>
+                          ) : null}
+
+                          {cal.symbolOnlineStats ? (
+                            <div className="mono muted-text" style={{ fontSize: 11 }}>
+                              {cal.symbolOnlineStats.coin} 线上回看 (n={cal.symbolOnlineStats.count}): WR{" "}
+                              {cal.symbolOnlineStats.winRatePct !== null ? `${cal.symbolOnlineStats.winRatePct.toFixed(1)}%` : "—"} · Net EV{" "}
+                              <span className={(cal.symbolOnlineStats.netEvPct ?? 0) >= 0 ? "positive" : "negative"}>
+                                {formatPct(cal.symbolOnlineStats.netEvPct, 3)}
+                              </span>
+                            </div>
+                          ) : null}
+
+                          {cal.hasV2Calibration && v2 ? (
+                            <div
+                              className="mono"
+                              style={{
+                                padding: "6px 8px",
+                                borderRadius: 5,
+                                border: "1px solid var(--line)",
+                                background: "var(--surface-3)",
+                                fontSize: 11,
+                                lineHeight: 1.5,
+                              }}
+                            >
+                              <div style={{ display: "flex", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                                <span className="cool-text">
+                                  V2 影子校准 ({v2.version || "v2"} · Shadow-Only)
+                                </span>
+                                {v2.inversionAlert?.v2InversionResolved ? (
+                                  <span className="positive">
+                                    倒挂已修复 (OOS 价差 {formatPct(v2.inversionAlert.oosV2SpreadPct, 3)})
+                                  </span>
+                                ) : null}
+                              </div>
+                              {v2.v2Weights ? (
+                                <div className="muted-text">
+                                  有效权重:{" "}
+                                  {Object.entries(v2.v2Weights)
+                                    .filter(([, w]) => w > 0)
+                                    .map(([k, w]) => `${k}=${w}`)
+                                    .join(" · ")}
+                                  {v2.metricsSummary?.v2OosIc !== null && v2.metricsSummary?.v2OosIc !== undefined
+                                    ? ` · OOS IC ${v2.metricsSummary.v1OosIc?.toFixed(3) ?? "—"}→+${v2.metricsSummary.v2OosIc.toFixed(3)}`
+                                    : ""}
+                                  {v2.metricsSummary?.v2PurgedOosIc !== null && v2.metricsSummary?.v2PurgedOosIc !== undefined
+                                    ? ` · Purged +${v2.metricsSummary.v2PurgedOosIc.toFixed(3)}`
+                                    : ""}
+                                </div>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })() : null}
+
+                    {/* 6.2 Event Study Context */}
+                    {quant.eventStudyContext ? (() => {
+                      const es = quant.eventStudyContext;
+                      return (
+                        <div
+                          style={{
+                            padding: "10px 12px",
+                            borderRadius: 6,
+                            border: "1px solid var(--line)",
+                            background: "var(--surface-2)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 7,
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                            <strong style={{ fontSize: 12.5 }}>② 事件研究催化匹配 (Event Study)</strong>
+                            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                              {es.maxVolAmpRatio !== null ? (
+                                <span
+                                  className={`mono ${es.maxVolAmpRatio >= 1.5 ? "warning-text" : "muted-text"}`}
+                                  style={{ fontSize: 11 }}
+                                >
+                                  最大波动放大 {es.maxVolAmpRatio.toFixed(2)}x
+                                </span>
+                              ) : null}
+                              <span className="mono muted-text" style={{ fontSize: 11 }}>
+                                匹配 {es.matchedCount} / 扫描 {es.eventsScanned}
+                              </span>
+                            </div>
+                          </div>
+
+                          {es.matchedCatalysts.length > 0 ? (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                              {es.matchedCatalysts.slice(0, 4).map((c) => (
+                                <div
+                                  key={c.eventId}
+                                  style={{
+                                    padding: "6px 8px",
+                                    borderRadius: 5,
+                                    border: "1px solid var(--line)",
+                                    background: "var(--surface-3)",
+                                    fontSize: 11.5,
+                                  }}
+                                >
+                                  <div style={{ display: "flex", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                                    <span style={{ fontWeight: 500 }}>
+                                      <span
+                                        className={`tag ${c.timing === "upcoming" ? "warn" : ""}`}
+                                        style={{ marginRight: 5, fontSize: 10 }}
+                                      >
+                                        {c.timing === "upcoming"
+                                          ? `T-${Math.abs(c.hoursAway).toFixed(0)}h`
+                                          : `T+${Math.abs(c.hoursAway).toFixed(0)}h`}
+                                      </span>
+                                      {c.title}
+                                    </span>
+                                    <span className="tag mono" style={{ fontSize: 10 }}>
+                                      {c.categoryLabel} (n={c.sampleCount})
+                                    </span>
+                                  </div>
+                                  <div className="mono muted-text" style={{ fontSize: 11, marginTop: 4, display: "flex", gap: 10, flexWrap: "wrap" }}>
+                                    <span>
+                                      24h均值:{" "}
+                                      <strong className={(c.ret24hAvgPct ?? 0) >= 0 ? "positive" : "negative"}>
+                                        {c.ret24hAvgPct !== null ? formatPct(c.ret24hAvgPct, 2) : "—"}
+                                      </strong>
+                                    </span>
+                                    <span>
+                                      MFE/MAE:{" "}
+                                      <span className="positive">{c.mfe24hAvgPct !== null ? `+${c.mfe24hAvgPct.toFixed(1)}%` : "—"}</span>
+                                      /
+                                      <span className="negative">{c.mae24hAvgPct !== null ? `${c.mae24hAvgPct.toFixed(1)}%` : "—"}</span>
+                                    </span>
+                                    <span>
+                                      波动:{" "}
+                                      <strong className={(c.volAmpRatio ?? 0) >= 1.5 ? "warning-text" : ""}>
+                                        {c.volAmpRatio !== null ? `${c.volAmpRatio.toFixed(2)}x` : "—"}
+                                      </strong>
+                                    </span>
+                                    <span>范围: {c.matchScope}</span>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="muted-text" style={{ fontSize: 11.5 }}>
+                              当前窗口内无匹配的标的/宏观催化事件（已校准 {es.calibratedCategories} 类事件模型）。
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })() : null}
+
+                    {/* 6.3 Personal Journal Context */}
+                    {quant.personalJournalContext ? (() => {
+                      const pj = quant.personalJournalContext;
+                      return (
+                        <div
+                          style={{
+                            padding: "10px 12px",
+                            borderRadius: 6,
+                            border: "1px solid var(--line)",
+                            background: "var(--surface-2)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                            <strong style={{ fontSize: 12.5 }}>③ 个人复盘账本记忆 (Personal Journal)</strong>
+                            <Link
+                              to="/portfolio?tab=journal"
+                              className="mono cool-text"
+                              style={{ fontSize: 11 }}
+                            >
+                              打开虚拟账本 →
+                            </Link>
+                          </div>
+
+                          {pj.hasHistory ? (
+                            <>
+                              <div className="mono" style={{ fontSize: 11.5, display: "flex", gap: 12, flexWrap: "wrap" }}>
+                                <span>
+                                  已平仓 <strong>{pj.closedTrades}</strong> 笔 (持仓 {pj.openTrades})
+                                </span>
+                                <span>
+                                  胜率{" "}
+                                  <strong>{pj.winRatePct !== null ? `${pj.winRatePct.toFixed(1)}%` : "—"}</strong>
+                                </span>
+                                <span>
+                                  均 R{" "}
+                                  <strong className={(pj.avgRealizedR ?? 0) >= 0 ? "positive" : "negative"}>
+                                    {pj.avgRealizedR !== null ? `${pj.avgRealizedR >= 0 ? "+" : ""}${pj.avgRealizedR.toFixed(2)}R` : "—"}
+                                  </strong>
+                                </span>
+                                <span>
+                                  累计{" "}
+                                  <strong className={pj.realizedPnlUsd >= 0 ? "positive" : "negative"}>
+                                    {formatSignedUsd(pj.realizedPnlUsd)} ({pj.totalRealizedR >= 0 ? "+" : ""}{pj.totalRealizedR.toFixed(2)}R)
+                                  </strong>
+                                </span>
+                              </div>
+
+                              {pj.symbolStats && pj.symbolStats.totalTrades > 0 ? (
+                                <div className="mono muted-text" style={{ fontSize: 11 }}>
+                                  本标的 {pj.symbolStats.symbol}: {pj.symbolStats.closedTrades} 平 / {pj.symbolStats.openTrades} 持 · 胜率{" "}
+                                  {pj.symbolStats.winRatePct !== null ? `${pj.symbolStats.winRatePct.toFixed(1)}%` : "—"} · 均 R{" "}
+                                  {pj.symbolStats.avgRealizedR !== null ? `${pj.symbolStats.avgRealizedR >= 0 ? "+" : ""}${pj.symbolStats.avgRealizedR.toFixed(2)}R` : "—"}
+                                </div>
+                              ) : null}
+
+                              {pj.lowRrLossCount > 0 || pj.lowRrCount > 0 ? (
+                                <div className="warning-text" style={{ fontSize: 11.5 }}>
+                                  <AlertTriangle size={12} style={{ verticalAlign: "middle", marginRight: 5 }} />
+                                  低盈亏比纪律提醒：历史共登记 {pj.lowRrCount} 笔低 R:R (&lt;1.2) 交易
+                                  {pj.lowRrLossCount > 0 ? `，其中 ${pj.lowRrLossCount} 笔最终亏损，请严守高 R:R 入场！` : "，实盘务必保持 R:R ≥ 1.2。"}
+                                </div>
+                              ) : null}
+
+                              {pj.recentLessons.length > 0 ? (
+                                <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 2 }}>
+                                  <span className="eyebrow">近期复盘教训提醒 (review_lesson)</span>
+                                  {pj.recentLessons.slice(0, 3).map((ls) => (
+                                    <div
+                                      key={ls.tradeId}
+                                      style={{
+                                        padding: "5px 8px",
+                                        borderRadius: 5,
+                                        border: "1px solid var(--line)",
+                                        background: "var(--surface-3)",
+                                        fontSize: 11.5,
+                                      }}
+                                    >
+                                      <span className="mono muted-text" style={{ marginRight: 6 }}>
+                                        [{ls.symbol} {ls.side.toUpperCase()}
+                                        {ls.realizedR !== null ? ` ${ls.realizedR >= 0 ? "+" : ""}${ls.realizedR.toFixed(2)}R` : ""}]
+                                      </span>
+                                      <span>{ls.lesson}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : null}
+                            </>
+                          ) : (
+                            <div className="muted-text" style={{ fontSize: 11.5 }}>
+                              个人虚拟复盘账本暂无历史平仓记录（0 笔）— 记入并复盘首笔虚拟单后，你的胜率、均 R 与复盘教训将自动注入 DeepSeek 风控上下文。
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })() : null}
+                  </div>
+                </Panel>
+              ) : null}
             </>
           ) : (
             <Panel kicker="READY FOR AUDIT" title="选择标的与方向后点击「开始风控把关」">

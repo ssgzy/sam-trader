@@ -215,9 +215,13 @@ def create_app(
         if not candidate.is_file():
             raw = load_snapshot("opportunities.json")
             cal = raw["data"].get("calibration") if isinstance(raw["data"], dict) else None
-            return wrap(raw, cal or {"available": False})
-        raw = load_snapshot("calibration.json")
-        return wrap(raw, raw["data"])
+            payload = dict(cal) if isinstance(cal, dict) else {"available": False}
+        else:
+            raw = load_snapshot("calibration.json")
+            payload = dict(raw["data"]) if isinstance(raw["data"], dict) else {"available": False}
+        payload.setdefault("v2Calibration", {"available": False, "shadowOnly": True})
+        payload.setdefault("inversionAlert", {"active": False, "severity": "none"})
+        return wrap(raw, payload)
 
     @application.get("/api/smart-money/event-study")
     def get_event_study(
@@ -302,10 +306,36 @@ def create_app(
                     "equityCurve": [],
                     "byCoin": [],
                     "trades": [],
+                    "v2Shadow": {
+                        "available": False,
+                        "shadowOnly": True,
+                        "summary": None,
+                        "oosSummary": None,
+                        "equityCurve": [],
+                        "oosEquityCurve": [],
+                        "byCoin": [],
+                        "trades": [],
+                        "comparison": None,
+                    },
                 },
             )
         raw = load_snapshot("shadow_portfolio.json")
-        return wrap(raw, raw["data"])
+        payload = dict(raw["data"]) if isinstance(raw["data"], dict) else {"available": False}
+        payload.setdefault(
+            "v2Shadow",
+            {
+                "available": False,
+                "shadowOnly": True,
+                "summary": None,
+                "oosSummary": None,
+                "equityCurve": [],
+                "oosEquityCurve": [],
+                "byCoin": [],
+                "trades": [],
+                "comparison": None,
+            },
+        )
+        return wrap(raw, payload)
 
     @application.get("/api/smart-money/myrisk")
     def get_myrisk() -> dict[str, Any]:
@@ -336,7 +366,65 @@ def create_app(
             items = [i for i in items if str(i.get("symbol", "")).upper() == sym]
             if isinstance(data.get("seriesBySymbol"), dict):
                 data["seriesBySymbol"] = {k: v for k, v in data["seriesBySymbol"].items() if k.upper() == sym}
+            if isinstance(data.get("hkexAnnouncements"), list):
+                data["hkexAnnouncements"] = [
+                    a for a in data["hkexAnnouncements"] if str(a.get("symbol", "")).upper() == sym
+                ]
+            if isinstance(data.get("secEdgar"), dict):
+                sec_copy = dict(data["secEdgar"])
+                if isinstance(sec_copy.get("recentFilings"), list):
+                    sec_copy["recentFilings"] = [
+                        f for f in sec_copy["recentFilings"] if str(f.get("symbol", "")).upper() == sym
+                    ]
+                data["secEdgar"] = sec_copy
         data["items"] = items
+        data.setdefault("hkexAnnouncements", [])
+        data.setdefault("secEdgar", {"available": False, "updatedAt": None, "summary": {}, "recentFilings": []})
+        return wrap(raw, data)
+
+    @application.get("/api/smart-money/sec-edgar")
+    def get_sec_edgar(
+        symbol: str | None = Query(default=None, max_length=16),
+        form: str | None = Query(default=None, max_length=16),
+        limit: int = Query(default=60, ge=1, le=100),
+    ) -> dict[str, Any]:
+        base = application.state.runtime_dir.resolve()
+        candidate = (base / "sec_edgar.json").resolve()
+        if not candidate.is_file():
+            return wrap(
+                {"meta": {"generatedAt": iso_now(), "generatedTs": time.time(), "asOf": None}},
+                {
+                    "available": False,
+                    "updatedAt": None,
+                    "summary": {
+                        "totalFilings": 0,
+                        "totalFundamentals": 0,
+                        "syncedSymbols": 0,
+                        "okSymbols": 0,
+                        "formCounts": {},
+                        "latestFilingAt": None,
+                    },
+                    "filings": [],
+                    "fundamentalsBySymbol": {},
+                    "syncState": [],
+                },
+            )
+        raw = load_snapshot("sec_edgar.json")
+        data = dict(raw["data"])
+        filings = data.get("filings", [])
+        if symbol:
+            sym = symbol.strip().upper()
+            filings = [f for f in filings if str(f.get("symbol", "")).upper() == sym]
+            if isinstance(data.get("fundamentalsBySymbol"), dict):
+                data["fundamentalsBySymbol"] = {
+                    k: v for k, v in data["fundamentalsBySymbol"].items() if k.upper() == sym
+                }
+            if isinstance(data.get("syncState"), list):
+                data["syncState"] = [s for s in data["syncState"] if str(s.get("symbol", "")).upper() == sym]
+        if form:
+            frm = form.strip().upper()
+            filings = [f for f in filings if str(f.get("form", "")).upper() == frm]
+        data["filings"] = filings[:limit]
         return wrap(raw, data)
 
     @application.get("/api/smart-money/timetable")

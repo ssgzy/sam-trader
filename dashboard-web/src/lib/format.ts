@@ -29,11 +29,38 @@ export function formatPct(value: number | null | undefined, decimals = 2): strin
   return `${sign}${value.toFixed(decimals)}%`;
 }
 
-export function formatPrice(value: number | null | undefined): string {
+export function formatPrice(value: number | null | undefined, currency?: string | null): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
   const abs = Math.abs(value);
   const decimals = abs >= 1000 ? 2 : abs >= 1 ? 3 : 5;
-  return `$${new Intl.NumberFormat("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals }).format(value)}`;
+  const ccy = (currency || "USD").toUpperCase();
+  const prefix = ccy === "HKD" ? "HK$" : ccy === "CNY" || ccy === "RMB" ? "¥" : ccy === "EUR" ? "€" : "$";
+  return `${prefix}${new Intl.NumberFormat("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals }).format(value)}`;
+}
+
+export function formatFundamentalValue(
+  value: number | null | undefined,
+  unit?: string | null,
+  currency?: string | null
+): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  const u = (unit || "").toLowerCase();
+  if (u === "ratio" || u === "pct" || u === "percent") {
+    const pct = u === "ratio" ? value * 100 : value;
+    return `${pct.toFixed(1)}%`;
+  }
+  const ccy = (currency || (u.includes("hkd") ? "HKD" : "USD")).toUpperCase();
+  const prefix = ccy === "HKD" ? "HK$" : "$";
+  if (u.includes("share")) {
+    return `${prefix}${value.toFixed(2)}`;
+  }
+  const abs = Math.abs(value);
+  const sign = value < 0 ? "-" : "";
+  if (abs >= 1e12) return `${sign}${prefix}${(abs / 1e12).toFixed(2)}T`;
+  if (abs >= 1e9) return `${sign}${prefix}${(abs / 1e9).toFixed(2)}B`;
+  if (abs >= 1e6) return `${sign}${prefix}${(abs / 1e6).toFixed(1)}M`;
+  if (abs >= 1e3) return `${sign}${prefix}${(abs / 1e3).toFixed(1)}K`;
+  return `${sign}${prefix}${abs.toFixed(2)}`;
 }
 
 export function formatRelative(isoOrTs: string | number | null | undefined): string {
@@ -62,4 +89,10 @@ export function scoreTone(score: number | null | undefined): "good" | "warn" | "
   if (score >= 70) return "good";
   if (score >= 60) return "warn";
   return "neutral";
+}
+
+export function safeHttpUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : null;
 }

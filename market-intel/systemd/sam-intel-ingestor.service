@@ -6,12 +6,12 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=/srv/sam-trader/market-intel
-ExecStart=/usr/bin/python3 -I /srv/sam-trader/market-intel/intel_ingestor.py
+ExecStart=/usr/bin/python3 -I /srv/sam-trader/market-intel/intel_ingestor.py --emit-phase4-daily
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/srv/sam-trader/market-intel/data
+ReadWritePaths=/srv/sam-trader/market-intel/data /srv/sam-trader-data/staging/incoming /srv/sam-trader-data/receipts/incoming
 RestrictSUIDSGID=true
 LockPersonality=true
 MemoryDenyWriteExecute=true

@@ -68,6 +68,7 @@ export function CalibrationPage() {
 
   const [settledFilter, setSettledFilter] = useState<"all" | "hit" | "miss" | "invalidated">("all");
   const [constraintCat, setConstraintCat] = useState<"all" | "tradfi" | "derivatives" | "tokenomics" | "onchain">("all");
+  const [v2BucketSplit, setV2BucketSplit] = useState<"oos" | "purgedOos" | "full">("oos");
   const [showRawMd, setShowRawMd] = useState(false);
   const [copiedCli, setCopiedCli] = useState(false);
 
@@ -282,6 +283,9 @@ export function CalibrationPage() {
           onClick={() => switchTab("scoring")}
         >
           <Sliders size={13} /> 六维评分校准实验室 (eval {calib?.scoreEvalCount ?? 0} / {calib?.scoreLogCount ?? 0})
+          {calib?.inversionAlert?.active ? (
+            <span className="tag bad" style={{ marginLeft: 4 }}>V1 倒挂告警</span>
+          ) : null}
         </button>
       </div>
 
@@ -811,6 +815,121 @@ export function CalibrationPage() {
       {/* ================= TAB 3: SIX-DIMENSION SCORING CALIBRATION (CALIB.DB) ================= */}
       {activeTab === "scoring" ? (
         <>
+          {/* Empirical V1 Score Inversion Alert Banner */}
+          {calib?.inversionAlert?.active ? (
+            <div
+              className="section-gap"
+              style={{
+                padding: "14px 16px",
+                borderRadius: 8,
+                border: "1px solid color-mix(in srgb, var(--red) 52%, var(--line))",
+                background: "color-mix(in srgb, var(--red) 9%, var(--surface-2))",
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <AlertTriangle size={16} className="negative" />
+                  <strong className="negative" style={{ fontSize: 13.5 }}>
+                    实证高分倒挂警报 · V1 ≥70 高分档显著跑输 &lt;60 低分档
+                  </strong>
+                  <StatusChip
+                    text={`SEVERITY: ${(calib.inversionAlert.severity || "high").toUpperCase()}`}
+                    tone="bad"
+                  />
+                  {calib.inversionAlert.v2InversionResolved ? (
+                    <StatusChip
+                      text={`V2 影子重算已消除倒挂 · OOS 价差 ${formatPct(calib.inversionAlert.oosV2SpreadPct, 3)}`}
+                      tone="good"
+                    />
+                  ) : null}
+                </div>
+                <span className="mono muted-text" style={{ fontSize: 11.5 }}>
+                  V1 价差 (≥70 vs &lt;60):{" "}
+                  <strong className="negative">{formatPct(calib.inversionAlert.v1SpreadPct, 3)}</strong>
+                </span>
+              </div>
+
+              <div style={{ fontSize: 12.5, lineHeight: 1.6, color: "var(--text-soft)" }}>
+                {calib.inversionAlert.message}
+              </div>
+
+              <div className="grid-equal" style={{ gap: 10 }}>
+                <div
+                  style={{
+                    padding: "8px 12px",
+                    borderRadius: 6,
+                    border: "1px solid var(--line)",
+                    background: "var(--surface)",
+                    fontSize: 12,
+                  }}
+                >
+                  <span className="eyebrow">V1 线上高分 vs 低分实测（倒挂原因）</span>
+                  <div className="mono" style={{ marginTop: 4 }}>
+                    <span className="negative">
+                      V1 ≥70 (n={calib.inversionAlert.v1Gte70Count}): WR{" "}
+                      {calib.inversionAlert.v1Gte70WinRatePct !== null
+                        ? `${calib.inversionAlert.v1Gte70WinRatePct.toFixed(1)}%`
+                        : "—"}{" "}
+                      · Net EV {formatPct(calib.inversionAlert.v1Gte70NetEvPct, 3)}
+                    </span>
+                    <span className="muted-text"> vs </span>
+                    <span>
+                      &lt;60 (n={calib.inversionAlert.v1Lt60Count}): WR{" "}
+                      {calib.inversionAlert.v1Lt60WinRatePct !== null
+                        ? `${calib.inversionAlert.v1Lt60WinRatePct.toFixed(1)}%`
+                        : "—"}{" "}
+                      · Net EV {formatPct(calib.inversionAlert.v1Lt60NetEvPct, 3)}
+                    </span>
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    padding: "8px 12px",
+                    borderRadius: 6,
+                    border: "1px solid var(--line)",
+                    background: "var(--surface)",
+                    fontSize: 12,
+                  }}
+                >
+                  <span className="eyebrow">V2 影子校准修复效果（严格仅影子模拟）</span>
+                  <div className="mono" style={{ marginTop: 4 }}>
+                    <span className="positive">
+                      V2 ≥70 (n={calib.inversionAlert.v2Gte70Count}): WR{" "}
+                      {calib.inversionAlert.v2Gte70WinRatePct !== null
+                        ? `${calib.inversionAlert.v2Gte70WinRatePct.toFixed(1)}%`
+                        : "—"}{" "}
+                      · Net EV {formatPct(calib.inversionAlert.v2Gte70NetEvPct, 3)}
+                    </span>
+                    <span className="muted-text">
+                      {" "}
+                      · 全样本价差{" "}
+                      <strong className="positive">{formatPct(calib.inversionAlert.v2SpreadPct, 3)}</strong>
+                      {" "}
+                      / OOS 价差{" "}
+                      <strong className="positive">{formatPct(calib.inversionAlert.oosV2SpreadPct, 3)}</strong>
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {(calib.inversionAlert.negativeIcDimensions || []).length > 0 ? (
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <span className="eyebrow" style={{ marginRight: 4 }}>负 IC 拖累维度（V2 已降权/清零）：</span>
+                  {calib.inversionAlert.negativeIcDimensions.map((d) => (
+                    <span key={d.dimension} className="tag bad mono">
+                      {d.dimension} · Train {d.trainIc !== null ? d.trainIc.toFixed(4) : "—"} / OOS{" "}
+                      {d.oosIc !== null ? d.oosIc.toFixed(4) : "—"} (权重 {d.v1Weight}→{d.v2Weight})
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           <section className="metrics-strip">
             <MetricItem
               label="ONLINE SCORE EVAL / LOG"
@@ -863,6 +982,354 @@ export function CalibrationPage() {
               note="180天样本外基线对比（BTC/ETH/SOL）"
             />
           </section>
+
+          {/* Phase 5A: V1 vs V2 Walk-Forward Calibration Lab (Shadow-Only) */}
+          {calib?.v2Calibration?.available &&
+          calib.v2Calibration.metrics &&
+          calib.v2Calibration.split &&
+          calib.v2Calibration.weightFitting
+            ? (() => {
+                const v2 = calib.v2Calibration;
+                const split = v2.split!;
+                const wf = v2.weightFitting!;
+                const metrics = v2.metrics!;
+                const mV1 = metrics.v1;
+                const mV2 = metrics.v2;
+                const deltas = metrics.deltas;
+                const v1Buckets =
+                  v2BucketSplit === "oos"
+                    ? mV1.oosBuckets
+                    : v2BucketSplit === "purgedOos"
+                    ? mV1.purgedOosBuckets
+                    : mV1.fullBuckets;
+                const v2Buckets =
+                  v2BucketSplit === "oos"
+                    ? mV2.oosBuckets
+                    : v2BucketSplit === "purgedOos"
+                    ? mV2.purgedOosBuckets
+                    : mV2.fullBuckets;
+                const fmtIc = (val: number | null | undefined) =>
+                  val === null || val === undefined ? "—" : `${val > 0 ? "+" : ""}${val.toFixed(4)}`;
+
+                return (
+                  <Panel
+                    className="section-gap"
+                    kicker={`PHASE 5A · V1 vs V2 WALK-FORWARD CALIBRATION (${v2.version})`}
+                    title="V1 vs V2 严格前推样本外校准实验室（仅影子模拟 · 不改实盘推送）"
+                    description={
+                      v2.methodologyNote ||
+                      "按时间严格 70/30 切分训练集与样本外集（零未来信息泄漏），仅使用训练集正 Spearman IC 拟合 V2 影子权重并在 30% OOS 与 +24h Embargo Purged OOS 上检验单调性。"
+                    }
+                    edge="accent"
+                    right={
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        <StatusChip
+                          text="SHADOW ONLY · score.py / Discord 推送未动"
+                          tone="info"
+                        />
+                        <StatusChip
+                          text={
+                            split.zeroLookahead
+                              ? `ZERO LOOKAHEAD · 70/30 (+${split.embargoHours}h Embargo)`
+                              : "WALK-FORWARD"
+                          }
+                          tone="good"
+                        />
+                      </div>
+                    }
+                  >
+                    {/* Split summary bar */}
+                    <div
+                      className="mono"
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        flexWrap: "wrap",
+                        gap: 10,
+                        padding: "8px 12px",
+                        marginBottom: 14,
+                        borderRadius: 6,
+                        border: "1px solid var(--line)",
+                        background: "var(--surface-2)",
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <span>
+                        总样本 <strong>{split.totalEvaluated}</strong> = Train (70%){" "}
+                        <strong>{split.trainCount}</strong> + OOS (30%){" "}
+                        <strong>{split.oosCount}</strong> · Purged OOS (+{split.embargoHours}h){" "}
+                        <strong>{split.purgedOosCount}</strong>
+                      </span>
+                      <span className="muted-text">
+                        分界时刻 Cutoff: {split.cutoffAt ? formatLocalTime(split.cutoffAt) : "—"} · 扣往返费{" "}
+                        {v2.roundTripFeePct}%
+                      </span>
+                    </div>
+
+                    {/* 1. Train / OOS / Purged OOS Spearman IC Comparison */}
+                    <div className="grid-equal" style={{ gap: 10, marginBottom: 16 }}>
+                      {[
+                        {
+                          label: `Train 70% IC (n=${split.trainCount})`,
+                          v1Val: mV1.trainIc,
+                          v2Val: mV2.trainIc,
+                          delta: deltas.trainIcDelta,
+                        },
+                        {
+                          label: `OOS 30% IC (n=${split.oosCount})`,
+                          v1Val: mV1.oosIc,
+                          v2Val: mV2.oosIc,
+                          delta: deltas.oosIcDelta,
+                        },
+                        {
+                          label: `Purged OOS +${split.embargoHours}h IC (n=${split.purgedOosCount})`,
+                          v1Val: mV1.purgedOosIc,
+                          v2Val: mV2.purgedOosIc,
+                          delta: deltas.purgedOosIcDelta,
+                        },
+                        {
+                          label: `Full 全样本 IC (n=${split.totalEvaluated})`,
+                          v1Val: mV1.fullIc,
+                          v2Val: mV2.fullIc,
+                          delta: deltas.fullIcDelta,
+                        },
+                      ].map((card) => (
+                        <div
+                          key={card.label}
+                          style={{
+                            padding: "10px 12px",
+                            borderRadius: 6,
+                            border: "1px solid var(--line)",
+                            background: "var(--surface-2)",
+                          }}
+                        >
+                          <span className="eyebrow">{card.label}</span>
+                          <div
+                            className="mono"
+                            style={{
+                              display: "flex",
+                              alignItems: "baseline",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              marginTop: 6,
+                            }}
+                          >
+                            <span className="muted-text" style={{ fontSize: 12 }}>
+                              V1 {fmtIc(card.v1Val)}
+                            </span>
+                            <strong
+                              className={(card.v2Val ?? 0) >= 0 ? "positive" : "negative"}
+                              style={{ fontSize: 16 }}
+                            >
+                              V2 {fmtIc(card.v2Val)}
+                            </strong>
+                          </div>
+                          <div
+                            className={`mono ${(card.delta ?? 0) >= 0 ? "positive" : "negative"}`}
+                            style={{ fontSize: 11, marginTop: 3 }}
+                          >
+                            Δ {fmtIc(card.delta)}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* 2. V1 vs V2 Dimension Weights & Action/Reason Table */}
+                    <div style={{ marginBottom: 16 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8, flexWrap: "wrap", gap: 8 }}>
+                        <span className="eyebrow">
+                          V1 vs V2 六维权重对照（仅用 Train IC ≥ {wf.minIcThreshold} 拟合 · 单维上限{" "}
+                          {wf.maxDimensionWeight} · 总和 {wf.sumWeights}）
+                        </span>
+                        {wf.fallbackToV1 ? (
+                          <StatusChip text="已回退 V1 权重" tone="warn" />
+                        ) : null}
+                      </div>
+                      <div className="table-scroll" style={{ border: "1px solid var(--line)", borderRadius: 6 }}>
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>维度</th>
+                              <th className="right">V1 权重</th>
+                              <th className="right">V2 影子权重</th>
+                              <th className="right">权重变化 (Δ)</th>
+                              <th className="right">Train IC</th>
+                              <th className="right">OOS IC</th>
+                              <th className="right">Purged OOS IC</th>
+                              <th>校准动作与理由</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {wf.dimensions.map((d) => (
+                              <tr key={d.dimension}>
+                                <td><strong>{d.dimension}</strong></td>
+                                <td className="right mono">{d.v1Weight}</td>
+                                <td className="right mono">
+                                  <strong className={d.v2Weight > 0 ? "positive" : "muted-text"}>{d.v2Weight}</strong>
+                                </td>
+                                <td
+                                  className={`right mono ${
+                                    d.weightDelta > 0 ? "positive" : d.weightDelta < 0 ? "negative" : "muted-text"
+                                  }`}
+                                >
+                                  {d.weightDelta > 0 ? `+${d.weightDelta}` : d.weightDelta}
+                                </td>
+                                <td className={`right mono ${(d.trainIc ?? 0) >= 0 ? "positive" : "negative"}`}>
+                                  {fmtIc(d.trainIc)}
+                                </td>
+                                <td className={`right mono ${(d.oosIc ?? 0) >= 0 ? "positive" : "negative"}`}>
+                                  {fmtIc(d.oosIc)}
+                                </td>
+                                <td className={`right mono ${(d.purgedOosIc ?? 0) >= 0 ? "positive" : "negative"}`}>
+                                  {fmtIc(d.purgedOosIc)}
+                                </td>
+                                <td style={{ fontSize: 11.5 }}>
+                                  <StatusChip
+                                    text={
+                                      d.action === "upweight"
+                                        ? "加权 UPWEIGHT"
+                                        : d.action === "zero_out" || d.v2Weight === 0
+                                        ? "清零 ZERO-OUT"
+                                        : d.action.toUpperCase()
+                                    }
+                                    tone={d.v2Weight > d.v1Weight ? "good" : d.v2Weight === 0 ? "bad" : "info"}
+                                  />{" "}
+                                  <span className="muted-text">{d.reason}</span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {/* 3. OOS Bucket Win-Rate & Net EV Comparison (V1 vs V2) */}
+                    <div style={{ marginBottom: 14 }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          marginBottom: 8,
+                          flexWrap: "wrap",
+                          gap: 8,
+                        }}
+                      >
+                        <span className="eyebrow">
+                          分档胜率与扣费净 EV 对照（检验 V2 是否消除高分倒挂）
+                        </span>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          {(
+                            [
+                              ["oos", `严格 OOS 30% (${split.oosCount})`],
+                              ["purgedOos", `Purged OOS +${split.embargoHours}h (${split.purgedOosCount})`],
+                              ["full", `全样本 (${split.totalEvaluated})`],
+                            ] as const
+                          ).map(([k, lbl]) => (
+                            <button
+                              key={k}
+                              type="button"
+                              className={`button ${v2BucketSplit === k ? "amber-active" : ""}`}
+                              style={{ minHeight: 24, padding: "0 8px", fontSize: 11 }}
+                              onClick={() => setV2BucketSplit(k)}
+                            >
+                              {lbl}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="table-scroll" style={{ border: "1px solid var(--line)", borderRadius: 6 }}>
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>评分分档</th>
+                              <th className="right">V1 样本 n</th>
+                              <th className="right">V1 胜率</th>
+                              <th className="right">V1 净 EV</th>
+                              <th className="right">V2 样本 n</th>
+                              <th className="right">V2 胜率</th>
+                              <th className="right">V2 净 EV</th>
+                              <th className="right">净 EV 提升 (V2−V1)</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {v2Buckets.map((b2) => {
+                              const b1 = v1Buckets.find((x) => x.key === b2.key);
+                              const evDiff =
+                                b2.netEvPct !== null && b1 && b1.netEvPct !== null
+                                  ? b2.netEvPct - b1.netEvPct
+                                  : null;
+                              return (
+                                <tr key={b2.key}>
+                                  <td><strong>{b2.label}</strong></td>
+                                  <td className="right mono">{b1?.count ?? 0}</td>
+                                  <td className="right mono">
+                                    {b1?.winRatePct !== null && b1?.winRatePct !== undefined
+                                      ? `${b1.winRatePct.toFixed(1)}%`
+                                      : "—"}
+                                  </td>
+                                  <td className={`right mono ${(b1?.netEvPct ?? 0) >= 0 ? "positive" : "negative"}`}>
+                                    {b1?.netEvPct !== null && b1?.netEvPct !== undefined
+                                      ? formatPct(b1.netEvPct, 3)
+                                      : "—"}
+                                  </td>
+                                  <td className="right mono"><strong>{b2.count}</strong></td>
+                                  <td className="right mono">
+                                    <strong>{b2.winRatePct !== null ? `${b2.winRatePct.toFixed(1)}%` : "—"}</strong>
+                                  </td>
+                                  <td className={`right mono ${(b2.netEvPct ?? 0) >= 0 ? "positive" : "negative"}`}>
+                                    <strong>{b2.netEvPct !== null ? formatPct(b2.netEvPct, 3) : "—"}</strong>
+                                  </td>
+                                  <td
+                                    className={`right mono ${
+                                      evDiff === null ? "muted-text" : evDiff >= 0 ? "positive" : "negative"
+                                    }`}
+                                  >
+                                    {evDiff !== null ? formatPct(evDiff, 3) : "—"}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {/* 4. RR Gate Diagnostic Note */}
+                    {v2.rrGateDiagnostic ? (
+                      <div
+                        style={{
+                          padding: "10px 12px",
+                          borderRadius: 6,
+                          border: "1px solid color-mix(in srgb, var(--amber) 40%, var(--line))",
+                          background: "color-mix(in srgb, var(--amber) 8%, var(--surface-2))",
+                          fontSize: 12,
+                          lineHeight: 1.55,
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 4 }}>
+                          <strong className="warning-text">V1 R:R 闸门扭曲诊断 (rrGateDiagnostic)</strong>
+                          <span className="mono" style={{ fontSize: 11.5 }}>
+                            被压分样本 (n={v2.rrGateDiagnostic.cappedCount}):{" "}
+                            <strong className="positive">
+                              WR {v2.rrGateDiagnostic.cappedWinRatePct?.toFixed(1) ?? "—"}% · Net EV{" "}
+                              {formatPct(v2.rrGateDiagnostic.cappedNetEvPct, 3)}
+                            </strong>
+                            {" vs "}
+                            未压分 (n={v2.rrGateDiagnostic.uncappedCount}):{" "}
+                            <span className="negative">
+                              WR {v2.rrGateDiagnostic.uncappedWinRatePct?.toFixed(1) ?? "—"}% · Net EV{" "}
+                              {formatPct(v2.rrGateDiagnostic.uncappedNetEvPct, 3)}
+                            </span>
+                          </span>
+                        </div>
+                        <div style={{ color: "var(--text-soft)" }}>{v2.rrGateDiagnostic.note}</div>
+                      </div>
+                    ) : null}
+                  </Panel>
+                );
+              })()
+            : null}
 
           {/* 6-Dimension Online vs Backtest Spearman IC */}
           <Panel

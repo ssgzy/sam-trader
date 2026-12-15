@@ -288,7 +288,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "market_cap",
                     ],
                 }
+            observed_sources = {str(item.get("source") or "") for item in metadata.provenance}
             has_outcomes = int(metadata.row_counts.get("historical_outcomes", 0) or 0) > 0
+            has_hkex = "hkex_public" in observed_sources
+            has_sec = "sec_edgar_public" in observed_sources or int(metadata.row_counts.get("fundamentals", 0) or 0) > 0
+            has_news_public = "news_public" in observed_sources
             implemented_now = [
                 "BTC/USDT daily OHLCV",
                 "ETH/USDT daily OHLCV",
@@ -298,15 +302,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "24h quote volume",
                 "20d volatility / SMA20 / RSI14",
             ]
+            if has_hkex:
+                implemented_now.append("HKEX 8 tech equities daily OHLCV & announcements (HKD)")
+            if has_sec:
+                implemented_now.append("SEC EDGAR filings (8-K / Form 4 / 10-Q / 10-K) & XBRL fundamentals")
+            if has_news_public:
+                implemented_now.append("Zero-key public news archive (Yahoo / Fed / SEC / Crypto RSS)")
             if has_outcomes:
                 implemented_now.append("Event Study historical outcomes (local audited)")
-            not_yet = [
-                "Hong Kong equities",
-                "SEC EDGAR filings",
-                "commercial real-time news feed (awaiting API key)",
-            ]
+            not_yet: list[str] = []
+            if not has_hkex:
+                not_yet.append("Hong Kong equities")
+            if not has_sec:
+                not_yet.append("SEC EDGAR filings")
+            if not has_news_public:
+                not_yet.append("public news archive")
             if not has_outcomes:
                 not_yet.append("historical event outcomes")
+            not_yet.append("commercial real-time news feed (optional, awaiting API key)")
             return envelope(
                 metadata,
                 data={
@@ -484,6 +497,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     limit=limit,
                 )
                 data["instrumentId"] = instrument["instrumentId"]
+            except DatasetUnavailable as exc:
+                raise require_dataset(metadata, exc) from exc
+            return envelope(metadata, data=data)
+
+    @application.get("/api/research/fundamentals")
+    def fundamentals_list(
+        request: Request,
+        symbol: Annotated[
+            str | None, Query(min_length=1, max_length=128, pattern=IDENTIFIER_PATTERN)
+        ] = None,
+        metric: Annotated[
+            str | None, Query(min_length=1, max_length=80, pattern=FILTER_PATTERN)
+        ] = None,
+        metric_name: Annotated[
+            str | None,
+            Query(alias="metricName", min_length=1, max_length=80, pattern=FILTER_PATTERN),
+        ] = None,
+        fiscal_year: Annotated[int | None, Query(alias="fiscalYear", ge=1900, le=2200)] = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+        offset: Annotated[int, Query(ge=0, le=100_000)] = 0,
+    ):
+        with open_model(request) as model:
+            metadata = model.metadata()
+            try:
+                resolved_symbol: str | None = None
+                if symbol is not None:
+                    inst = model.resolve_instrument(symbol)
+                    resolved_symbol = str(inst["symbol"]) if inst is not None else symbol
+                effective_metric = metric if metric is not None else metric_name
+                data = model.fundamentals_list(
+                    symbol=resolved_symbol,
+                    metric_name=effective_metric,
+                    fiscal_year=fiscal_year,
+                    limit=limit,
+                    offset=offset,
+                )
             except DatasetUnavailable as exc:
                 raise require_dataset(metadata, exc) from exc
             return envelope(metadata, data=data)

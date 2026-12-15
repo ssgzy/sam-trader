@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Iterable, Sequence
 from zoneinfo import ZoneInfo
@@ -13,7 +13,27 @@ from .config import Settings
 from .snapshot import SnapshotManifest, utc_now
 
 NY_TZ = ZoneInfo("America/New_York")
-WEEKEND_EXEMPT_EQUITY_DATASETS = frozenset({("yahoo_finance_public", "market_bars")})
+HKT_TZ = ZoneInfo("Asia/Hong_Kong")
+WEEKEND_EXEMPT_EQUITY_DATASETS = frozenset(
+    {
+        ("yahoo_finance_public", "market_bars"),
+        ("hkex_public", "market_bars"),
+    }
+)
+EXCHANGE_BAR_CALENDARS: dict[tuple[str, str], tuple[ZoneInfo, int]] = {
+    ("yahoo_finance_public", "market_bars"): (NY_TZ, 86_400),
+    ("hkex_public", "market_bars"): (HKT_TZ, 86_400),
+}
+# Periodic-filing and event-driven datasets measure freshness by collector liveness
+# (last_success_at / observed_at) rather than how many days ago the last 10-Q/8-K/HKEX
+# announcement was published, while still surfacing true lastEventAt in provenance.
+EVENT_DRIVEN_DATASETS = frozenset(
+    {
+        ("sec_edgar_public", "fundamentals"),
+        ("sec_edgar_public", "news_events"),
+        ("hkex_public", "news_events"),
+    }
+)
 
 
 PUBLIC_DATASETS = (
@@ -70,6 +90,8 @@ def _json_value(value: Any) -> Any:
         if value.tzinfo is None:
             value = value.replace(tzinfo=UTC)
         return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    if isinstance(value, date):
+        return value.isoformat()
     if isinstance(value, Decimal):
         return float(value)
     if isinstance(value, float) and not math.isfinite(value):
@@ -90,28 +112,38 @@ def _as_datetime(value: Any) -> datetime | None:
     return value.astimezone(UTC)
 
 
-def _ny_weekend_overlap_seconds(start: datetime, end: datetime) -> int:
-    """Return exact seconds within [start, end] that fall on Sat/Sun in America/New_York."""
+def _tz_weekend_overlap_seconds(start: datetime, end: datetime, tz: ZoneInfo) -> int:
+    """Return exact seconds within [start, end] that fall on Sat/Sun in the given exchange timezone."""
     if end <= start:
         return 0
-    start_ny = start.astimezone(NY_TZ)
-    end_ny = end.astimezone(NY_TZ)
-    if (end_ny.date() - start_ny.date()).days > 3650:
+    start_local = start.astimezone(tz)
+    end_local = end.astimezone(tz)
+    if (end_local.date() - start_local.date()).days > 3650:
         return 0
     overlap = 0.0
-    cur = start_ny.date()
-    end_date = end_ny.date()
+    cur = start_local.date()
+    end_date = end_local.date()
     while cur <= end_date:
         if cur.weekday() >= 5:
-            day_start = datetime(cur.year, cur.month, cur.day, 0, 0, tzinfo=NY_TZ)
+            day_start = datetime(cur.year, cur.month, cur.day, 0, 0, tzinfo=tz)
             next_day = cur + timedelta(days=1)
-            day_end = datetime(next_day.year, next_day.month, next_day.day, 0, 0, tzinfo=NY_TZ)
-            seg_start = max(start_ny, day_start)
-            seg_end = min(end_ny, day_end)
+            day_end = datetime(next_day.year, next_day.month, next_day.day, 0, 0, tzinfo=tz)
+            seg_start = max(start_local, day_start)
+            seg_end = min(end_local, day_end)
             if seg_end > seg_start:
                 overlap += (seg_end - seg_start).total_seconds()
         cur += timedelta(days=1)
     return int(overlap)
+
+
+def _ny_weekend_overlap_seconds(start: datetime, end: datetime) -> int:
+    """Return exact seconds within [start, end] that fall on Sat/Sun in America/New_York."""
+    return _tz_weekend_overlap_seconds(start, end, NY_TZ)
+
+
+def _hkt_weekend_overlap_seconds(start: datetime, end: datetime) -> int:
+    """Return exact seconds within [start, end] that fall on Sat/Sun in Asia/Hong_Kong."""
+    return _tz_weekend_overlap_seconds(start, end, HKT_TZ)
 
 
 class ResearchReadModel:
@@ -275,22 +307,32 @@ class ResearchReadModel:
             last_event = _as_datetime(row.get("lastEventAt"))
             last_success = _as_datetime(row.get("lastSuccessAt"))
             observed = _as_datetime(row.get("observedAt"))
-            candidate = last_event or last_success or observed
-            if candidate is not None:
-                clamped = min(candidate, self.cutoff)
-                latest_candidates.append(clamped)
-                raw_age = max(0, int((generated_at - clamped).total_seconds()))
-                if (source, dataset) in WEEKEND_EXEMPT_EQUITY_DATASETS:
-                    wknd = _ny_weekend_overlap_seconds(clamped, generated_at)
-                    eff_age = max(0, raw_age - wknd)
-                    # Still enforce collector liveness (daily collector runs every day)
-                    obs_ref = last_success or observed
-                    if obs_ref is not None:
-                        obs_age = max(0, int((generated_at - min(obs_ref, self.cutoff)).total_seconds()))
-                        eff_age = max(eff_age, obs_age)
-                    effective_ages.append(eff_age)
-                else:
-                    effective_ages.append(raw_age)
+            obs_ref = last_success or observed
+            if (source, dataset) in EVENT_DRIVEN_DATASETS:
+                # Periodic filings (10-Q/10-K) and event-driven disclosures track collector liveness
+                liveness_ref = obs_ref or last_event
+                if liveness_ref is not None:
+                    clamped_live = min(liveness_ref, self.cutoff)
+                    latest_candidates.append(clamped_live)
+                    effective_ages.append(max(0, int((generated_at - clamped_live).total_seconds())))
+            else:
+                candidate = last_event or last_success or observed
+                if candidate is not None:
+                    clamped = min(candidate, self.cutoff)
+                    latest_candidates.append(clamped)
+                    raw_age = max(0, int((generated_at - clamped).total_seconds()))
+                    cal_spec = EXCHANGE_BAR_CALENDARS.get((source, dataset))
+                    if cal_spec is not None:
+                        exch_tz, holiday_allowance_s = cal_spec
+                        wknd = _tz_weekend_overlap_seconds(clamped, generated_at, exch_tz)
+                        eff_age = max(0, raw_age - wknd - holiday_allowance_s)
+                        # Always enforce daily collector liveness strictly without allowance
+                        if obs_ref is not None:
+                            obs_age = max(0, int((generated_at - min(obs_ref, self.cutoff)).total_seconds()))
+                            eff_age = max(eff_age, obs_age)
+                        effective_ages.append(eff_age)
+                    else:
+                        effective_ages.append(raw_age)
             provenance.append(
                 {
                     "source": source,
@@ -696,6 +738,93 @@ class ResearchReadModel:
             (*parameters, limit),
         )
         return {"instrumentId": symbol, "items": items, "limit": limit}
+
+    def fundamentals_list(
+        self,
+        *,
+        symbol: str | None,
+        metric_name: str | None,
+        fiscal_year: int | None,
+        limit: int,
+        offset: int,
+    ) -> dict[str, Any]:
+        self._require(
+            "fundamentals",
+            "fact_id",
+            "symbol",
+            "source",
+            "period_start",
+            "period_end",
+            "filed_at",
+            "fiscal_year",
+            "fiscal_quarter",
+            "metric_name",
+            "value",
+            "unit",
+            "currency",
+            "available_at",
+            "ingested_at",
+        )
+        clauses = ["available_at <= ?", "filed_at <= ?"]
+        parameters: list[Any] = [self.cutoff, self.cutoff]
+        if symbol is not None:
+            clauses.append("UPPER(symbol) = UPPER(?)")
+            parameters.append(symbol)
+        if metric_name is not None:
+            clauses.append("LOWER(metric_name) = LOWER(?)")
+            parameters.append(metric_name)
+        if fiscal_year is not None:
+            clauses.append("fiscal_year = ?")
+            parameters.append(fiscal_year)
+        where = " AND ".join(clauses)
+        ranked = f"""
+            WITH ranked AS (
+                SELECT
+                    fact_id AS "fundamentalId",
+                    symbol,
+                    period_start AS "periodStart",
+                    period_end AS "periodEnd",
+                    filed_at AS "filedAt",
+                    fiscal_year AS "fiscalYear",
+                    fiscal_quarter AS "fiscalQuarter",
+                    metric_name AS "metricName",
+                    value,
+                    unit,
+                    currency,
+                    source,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY source, symbol, period_end, metric_name
+                        ORDER BY available_at DESC, ingested_at DESC, fact_id DESC
+                    ) AS revision_rank
+                FROM fundamentals
+                WHERE {where}
+            )
+        """
+        total = int(
+            self._scalar(
+                ranked + "SELECT COUNT(*) AS total FROM ranked WHERE revision_rank = 1",
+                parameters,
+            )
+            or 0
+        )
+        items = self._fetch(
+            ranked
+            + """
+            SELECT
+                "fundamentalId", symbol, "periodStart", "periodEnd", "filedAt",
+                "fiscalYear", "fiscalQuarter", "metricName", value, unit, currency, source
+            FROM ranked
+            WHERE revision_rank = 1
+            ORDER BY "periodEnd" DESC NULLS LAST, "filedAt" DESC NULLS LAST,
+                     symbol, "metricName", "fundamentalId"
+            LIMIT ? OFFSET ?
+            """,
+            (*parameters, limit, offset),
+        )
+        return {
+            "items": items,
+            "page": {"limit": limit, "offset": offset, "returned": len(items), "total": total},
+        }
 
     def news_events(
         self,
