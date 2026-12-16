@@ -327,6 +327,27 @@ a { color: inherit; text-decoration: none; }
   transition: border-color var(--dur-short) var(--ease-out), color var(--dur-short) var(--ease-out), background var(--dur-short) var(--ease-out);
 }
 .theme-toggle:hover { border-color: var(--amber); color: var(--text); background: var(--surface-3); }
+@keyframes sam-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+.refresh-icon {
+  flex-shrink: 0;
+  transition: transform 0.2s var(--ease-out);
+}
+.refresh-icon.spinning {
+  animation: sam-spin 0.72s linear infinite;
+}
+.refresh-btn.is-syncing {
+  border-color: var(--blue);
+  color: var(--text);
+  background: color-mix(in oklab, var(--blue) 12%, var(--surface));
+}
+.refresh-btn.is-synced {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 10%, var(--surface));
+}
 .menu-button { display: none; }
 
 /* Cobalt-inspired jump trigger button */

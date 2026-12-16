@@ -47,6 +47,12 @@ export interface ApiHookState<T> {
   refresh: () => void;
 }
 
+const GLOBAL_REFRESH_EVENT = "sam:global-refresh";
+
+export function triggerGlobalApiRefresh(): void {
+  window.dispatchEvent(new CustomEvent(GLOBAL_REFRESH_EVENT));
+}
+
 export function useApi<T>(url: string | null, pollMs = 60000): ApiHookState<T> {
   const [data, setData] = useState<T | null>(null);
   const [loading, setLoading] = useState<boolean>(Boolean(url));
@@ -74,11 +80,19 @@ export function useApi<T>(url: string | null, pollMs = 60000): ApiHookState<T> {
   useEffect(() => {
     mounted.current = true;
     void load();
-    if (!url || pollMs <= 0) return () => { mounted.current = false; };
+    const onGlobalRefresh = () => { void load(); };
+    window.addEventListener(GLOBAL_REFRESH_EVENT, onGlobalRefresh);
+    if (!url || pollMs <= 0) {
+      return () => {
+        mounted.current = false;
+        window.removeEventListener(GLOBAL_REFRESH_EVENT, onGlobalRefresh);
+      };
+    }
     const id = window.setInterval(() => { void load(); }, pollMs);
     return () => {
       mounted.current = false;
       window.clearInterval(id);
+      window.removeEventListener(GLOBAL_REFRESH_EVENT, onGlobalRefresh);
     };
   }, [url, pollMs, load]);
 

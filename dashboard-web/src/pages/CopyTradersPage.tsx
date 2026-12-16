@@ -1,7 +1,6 @@
-import { RefreshCw } from "lucide-react";
 import { useApi } from "../lib/api";
 import { formatLocalTime, formatPct, formatPrice, formatRelative, formatSignedUsd, formatUsd } from "../lib/format";
-import { EmptyState, MetricItem, PageIntro, Panel, Sparkline, StatusChip } from "../components/Ui";
+import { EmptyState, MetricItem, PageIntro, Panel, RefreshButton, Sparkline, StatusChip } from "../components/Ui";
 import type { SmartMoneyEnvelope, TradersData } from "../types/api";
 
 export function CopyTradersPage() {
@@ -17,9 +16,7 @@ export function CopyTradersPage() {
         title="带单员监控 · 币安熬鹰 & OKX 三家"
         description="来自 smart-money/aoying.db（每 3 分钟公开接口轮询），覆盖带单规模、跟单总盈亏、OKX 实时持仓与历史平仓战绩。"
         actions={
-          <button className="button" onClick={res.refresh}>
-            <RefreshCw size={12} /> 刷新带单员
-          </button>
+          <RefreshButton onRefresh={res.refresh} loading={res.loading} label="刷新带单员" />
         }
       />
 

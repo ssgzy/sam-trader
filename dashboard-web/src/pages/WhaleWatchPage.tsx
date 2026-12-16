@@ -1,8 +1,7 @@
 import { useMemo, useState } from "react";
-import { RefreshCw } from "lucide-react";
 import { useApi } from "../lib/api";
 import { formatLocalTime, formatPct, formatPrice, formatRelative, formatSignedUsd, formatUsd } from "../lib/format";
-import { EmptyState, MetricItem, PageIntro, Panel, StatusChip } from "../components/Ui";
+import { EmptyState, MetricItem, PageIntro, Panel, RefreshButton, StatusChip } from "../components/Ui";
 import type { SmartMoneyEnvelope, WhalesData } from "../types/api";
 
 export function WhaleWatchPage() {
@@ -26,9 +25,7 @@ export function WhaleWatchPage() {
         title="Hyperliquid 链上巨鲸持仓与资金流水"
         description="实时映射 smart-money/wallets.db（5 个重点追踪地址、45 万+ 成交与出入金流水），支持多地址共振观察与分钱包仓位拆解。"
         actions={
-          <button className="button" onClick={res.refresh}>
-            <RefreshCw size={12} /> 刷新巨鲸快照
-          </button>
+          <RefreshButton onRefresh={res.refresh} loading={res.loading} label="刷新巨鲸快照" />
         }
       />
 

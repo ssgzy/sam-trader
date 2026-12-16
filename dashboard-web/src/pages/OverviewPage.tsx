@@ -1,8 +1,7 @@
 import { Link } from "react-router-dom";
-import { RefreshCw } from "lucide-react";
 import { useApi } from "../lib/api";
 import { formatLocalTime, formatPct, formatPrice, formatRelative, formatSignedUsd, formatUsd, scoreTone } from "../lib/format";
-import { EmptyState, MetricItem, PageIntro, Panel, Sparkline, StatusChip } from "../components/Ui";
+import { EmptyState, MetricItem, PageIntro, Panel, RefreshButton, Sparkline, StatusChip } from "../components/Ui";
 import type {
   MarketOverviewPayload,
   SmartMoneyEnvelope,
@@ -34,9 +33,11 @@ export function OverviewPage() {
         description="融合树莓派健康、加密 Smart Money 巨鲸与衍生品、美股 26 核心标的（含 ANT / SKHY）、宏观/财报倒计时与 Freqtrade 模拟盘状态。"
         actions={
           <>
-            <button className="button" onClick={refreshAll}>
-              <RefreshCw size={12} /> 刷新数据
-            </button>
+            <RefreshButton
+              onRefresh={refreshAll}
+              loading={sys.loading || mkt.loading || strat.loading || sm.loading}
+              label="刷新数据"
+            />
             <Link className="button primary" to="/timetable">
               打开 TIMETABLE
             </Link>

@@ -1,8 +1,7 @@
 import { useState } from "react";
-import { RefreshCw } from "lucide-react";
 import { useApi } from "../lib/api";
 import { formatLocalTime, formatPct, formatPrice, scoreTone } from "../lib/format";
-import { EmptyState, MetricItem, PageIntro, Panel, StatusChip } from "../components/Ui";
+import { EmptyState, MetricItem, PageIntro, Panel, RefreshButton, StatusChip } from "../components/Ui";
 import type { OpportunitiesData, SmartMoneyEnvelope, StrategyStatusPayload } from "../types/api";
 
 export function StrategiesSignalsPage() {
@@ -20,9 +19,11 @@ export function StrategiesSignalsPage() {
         title="双轨策略状态与人工审查信号队列"
         description="上轨实时读取 Freqtrade 模拟盘策略（SamDryRunBaselineV1）；下轨展示 Smart Money 机会评分记录（≥60 观察 / ≥70 推送）。所有信号均需人工审核，无自动执行接口。"
         actions={
-          <button className="button" onClick={() => { strat.refresh(); opp.refresh(); }}>
-            <RefreshCw size={12} /> 刷新双轨信号
-          </button>
+          <RefreshButton
+            onRefresh={() => { strat.refresh(); opp.refresh(); }}
+            loading={strat.loading || opp.loading}
+            label="刷新双轨信号"
+          />
         }
       />
 

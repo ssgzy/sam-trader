@@ -20,7 +20,6 @@ import {
   Pause,
   Play,
   Plus,
-  RefreshCw,
   Send,
   ShieldAlert,
   Square,
@@ -29,7 +28,7 @@ import {
   Zap,
 } from "lucide-react";
 import { useApi } from "../lib/api";
-import { PageIntro, Panel, StatusChip } from "../components/Ui";
+import { PageIntro, Panel, RefreshButton, StatusChip } from "../components/Ui";
 import { HermesFlowCanvas, type WorkstreamLane } from "../components/HermesFlowCanvas";
 import {
   clearHermesCarryover,
@@ -334,9 +333,12 @@ export function HermesHubPage() {
                 已筛选：{selectedLaneTitle} ×
               </button>
             ) : null}
-            <button type="button" className="button" style={{ minHeight: 28, fontSize: 11.5 }} onClick={() => wsRes.refresh()}>
-              <RefreshCw size={12} /> 刷新快照
-            </button>
+            <RefreshButton
+              style={{ minHeight: 28, fontSize: 11.5 }}
+              onRefresh={() => { wsRes.refresh(); healthRes.refresh(); }}
+              loading={wsRes.loading || healthRes.loading}
+              label="刷新快照"
+            />
           </div>
         }
         flush

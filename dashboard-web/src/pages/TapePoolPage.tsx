@@ -1,10 +1,9 @@
 import { useMemo, useState } from "react";
 import type { EChartsOption } from "echarts";
-import { RefreshCw } from "lucide-react";
 import { useApi } from "../lib/api";
 import { formatLocalTime, formatNumber, formatPrice, formatRelative, formatUsd } from "../lib/format";
 import { EChartBox } from "../components/EChartBox";
-import { MetricItem, PageIntro, Panel, StatusChip } from "../components/Ui";
+import { MetricItem, PageIntro, Panel, RefreshButton, StatusChip } from "../components/Ui";
 import type { SmartMoneyEnvelope, TapePoolData } from "../types/api";
 
 export function TapePoolPage() {
@@ -49,9 +48,7 @@ export function TapePoolPage() {
         title="WS 逐笔成交流、对手方图谱与候选地址池"
         description="基于 Hyperliquid 8 币常驻 WebSocket 采集（≥$20K 大单与鲸鱼全量对手方），由行为反推候选聪明钱而非刷量排行榜。"
         actions={
-          <button className="button" onClick={res.refresh}>
-            <RefreshCw size={12} /> 刷新成交流
-          </button>
+          <RefreshButton onRefresh={res.refresh} loading={res.loading} label="刷新成交流" />
         }
       />
 

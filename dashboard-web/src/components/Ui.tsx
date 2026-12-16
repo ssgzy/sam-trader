@@ -1,4 +1,100 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { Check, RefreshCw } from "lucide-react";
+
+export function RefreshButton({
+  onRefresh,
+  loading = false,
+  label,
+  syncingLabel = "同步中…",
+  doneLabel = "已同步",
+  className = "button",
+  style,
+  title,
+  iconSize = 12,
+}: {
+  onRefresh: () => void;
+  loading?: boolean;
+  label?: string;
+  syncingLabel?: string;
+  doneLabel?: string;
+  className?: string;
+  style?: React.CSSProperties;
+  title?: string;
+  iconSize?: number;
+}) {
+  const [phase, setPhase] = useState<"idle" | "syncing" | "synced">("idle");
+  const minElapsedRef = useRef(false);
+  const loadingRef = useRef(loading);
+  const minTimerRef = useRef<number | null>(null);
+  const doneTimerRef = useRef<number | null>(null);
+  loadingRef.current = loading;
+
+  const finishSync = () => {
+    setPhase("synced");
+    if (doneTimerRef.current) window.clearTimeout(doneTimerRef.current);
+    doneTimerRef.current = window.setTimeout(() => {
+      setPhase("idle");
+      doneTimerRef.current = null;
+    }, 1100);
+  };
+
+  useEffect(() => {
+    if (phase === "syncing" && minElapsedRef.current && !loading) {
+      finishSync();
+    }
+  }, [phase, loading]);
+
+  useEffect(() => {
+    return () => {
+      if (minTimerRef.current) window.clearTimeout(minTimerRef.current);
+      if (doneTimerRef.current) window.clearTimeout(doneTimerRef.current);
+    };
+  }, []);
+
+  const handleClick = () => {
+    if (minTimerRef.current) window.clearTimeout(minTimerRef.current);
+    if (doneTimerRef.current) window.clearTimeout(doneTimerRef.current);
+    minElapsedRef.current = false;
+    setPhase("syncing");
+    onRefresh();
+    minTimerRef.current = window.setTimeout(() => {
+      minElapsedRef.current = true;
+      minTimerRef.current = null;
+      if (!loadingRef.current) {
+        finishSync();
+      }
+    }, 620);
+  };
+
+  const isSyncing = phase === "syncing";
+  const isSynced = phase === "synced";
+  const text = label
+    ? isSyncing
+      ? syncingLabel
+      : isSynced
+      ? doneLabel
+      : label
+    : null;
+
+  return (
+    <button
+      type="button"
+      className={`${className} refresh-btn ${isSyncing ? "is-syncing" : isSynced ? "is-synced" : ""}`.trim()}
+      style={style}
+      onClick={handleClick}
+      title={title || (label ? label : "刷新同步")}
+      aria-busy={isSyncing}
+      aria-label={title || label || "刷新同步"}
+    >
+      {isSynced ? (
+        <Check size={iconSize} className="refresh-icon" />
+      ) : (
+        <RefreshCw size={iconSize} className={`refresh-icon ${isSyncing ? "spinning" : ""}`} />
+      )}
+      {text ? <span>{text}</span> : null}
+    </button>
+  );
+}
 
 export function PageIntro({
   kicker,

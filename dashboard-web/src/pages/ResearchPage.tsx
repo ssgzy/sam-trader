@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import type { EChartsOption } from "echarts";
-import { RefreshCw } from "lucide-react";
 import { useApi } from "../lib/api";
 import { formatFundamentalValue, formatLocalTime, formatNumber, formatPct, formatPrice } from "../lib/format";
 import { EChartBox } from "../components/EChartBox";
-import { MetricItem, PageIntro, Panel, StatusChip } from "../components/Ui";
+import { MetricItem, PageIntro, Panel, RefreshButton, StatusChip } from "../components/Ui";
 import type {
   EventStudyData,
   ResearchBar,
@@ -208,9 +207,11 @@ export function ResearchPage() {
                 tone={allSourcesLive ? "good" : "warn"}
               />
             ) : null}
-            <button className="button" onClick={refreshAll}>
-              <RefreshCw size={12} /> 刷新研究快照
-            </button>
+            <RefreshButton
+              onRefresh={refreshAll}
+              loading={statusRes.loading || instRes.loading || esRes.loading || casesRes.loading || fundRes.loading}
+              label="刷新研究快照"
+            />
           </div>
         }
       />

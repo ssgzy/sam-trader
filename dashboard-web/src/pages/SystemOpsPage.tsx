@@ -1,7 +1,6 @@
-import { RefreshCw } from "lucide-react";
 import { useApi } from "../lib/api";
 import { formatLocalTime } from "../lib/format";
-import { MetricItem, PageIntro, Panel, ProgressBar, StatusChip } from "../components/Ui";
+import { MetricItem, PageIntro, Panel, ProgressBar, RefreshButton, StatusChip } from "../components/Ui";
 import type {
   ResearchEnvelope,
   ResearchStatusData,
@@ -32,9 +31,12 @@ export function SystemOpsPage() {
         title="统一运维驾驶舱 · Pi / Docker / Research / Smart Money"
         description="实时监控 Raspberry Pi 硬件负载、全部 7 个只读与模拟盘 Docker 容器、Phase 4 研究快照鲜度以及 Smart Money 11 项全链路体检。"
         actions={
-          <button className="button" onClick={refreshAll}>
-            <RefreshCw size={12} /> 立即体检
-          </button>
+          <RefreshButton
+            onRefresh={refreshAll}
+            loading={sys.loading || sm.loading || research.loading}
+            label="立即体检"
+            syncingLabel="体检中…"
+          />
         }
       />
 

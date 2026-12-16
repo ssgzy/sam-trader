@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from "react";
 import { NavLink, useLocation } from "react-router-dom";
-import { Menu, Moon, RefreshCw, Search, Sun, X } from "lucide-react";
+import { Menu, Moon, Search, Sun, X } from "lucide-react";
 import { ALL_NAV_ITEMS, NAV_GROUPS } from "../navigation";
-import { useApi } from "../lib/api";
+import { triggerGlobalApiRefresh, useApi } from "../lib/api";
+import { RefreshButton } from "./Ui";
 import { useAgentStore } from "../lib/agentStore";
 import { useHermesStore } from "../lib/hermesStore";
 import type { ConsoleTheme } from "../lib/theme";
@@ -40,8 +41,7 @@ export function Layout({
   const beaconTone = piOnline && smHealthy ? "" : piOnline || smHealthy ? "warn" : "error";
 
   const refreshAll = () => {
-    sys.refresh();
-    smHealth.refresh();
+    triggerGlobalApiRefresh();
   };
 
   return (
@@ -150,10 +150,16 @@ export function Layout({
                 </small>
               </div>
             </div>
-            <button className="theme-toggle" onClick={refreshAll} title="刷新全局状态">
-              <RefreshCw size={13} />
-              <span>SYNC</span>
-            </button>
+            <RefreshButton
+              className="theme-toggle"
+              onRefresh={refreshAll}
+              loading={sys.loading || smHealth.loading}
+              label="SYNC"
+              syncingLabel="SYNCING"
+              doneLabel="SYNCED"
+              iconSize={13}
+              title="刷新全局与当前页面数据"
+            />
             <button
               className="theme-toggle"
               onClick={onToggleTheme}
@@ -170,7 +176,7 @@ export function Layout({
           <p>
             Sam Trader × Smart Money V2 融合工作台 · Hallmark Console 仪器界面 · 零实盘下单接口
           </p>
-          <span>PHASE 2.5 LIVE</span>
+          <span>PHASE 5 LIVE</span>
         </div>
 
         <main className="main-content">{children}</main>

@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import type { EChartsOption } from "echarts";
-import { ChevronDown, ChevronRight, ExternalLink, FileText, RefreshCw } from "lucide-react";
+import { ChevronDown, ChevronRight, ExternalLink, FileText } from "lucide-react";
 import { useApi } from "../lib/api";
 import { formatFundamentalValue, formatLocalTime, formatPct, formatPrice, formatUsd, safeHttpUrl, scoreTone } from "../lib/format";
 import { EChartBox } from "../components/EChartBox";
-import { EmptyState, MetricItem, PageIntro, Panel, ProgressBar, Sparkline, StatusChip } from "../components/Ui";
+import { EmptyState, MetricItem, PageIntro, Panel, ProgressBar, RefreshButton, Sparkline, StatusChip } from "../components/Ui";
 import type { EquitiesData, EquityItem, OpportunitiesData, SecEdgarData, SmartMoneyEnvelope } from "../types/api";
 
 type EqSortKey = "change1dPct" | "change5dPct" | "change20dPct" | "rsi14" | "volatility20dPct" | "volumeRatio20d" | "rsVsSpy20dPct" | "corrBtc30d";
@@ -206,9 +206,11 @@ export function MarketScanPage() {
             >
               AI 开仓把关 ({marketTab === "us" ? (activeEquity?.symbol || "NVDA") : (activeCoin?.symbol || "BTC")}) →
             </Link>
-            <button className="button" onClick={() => { opp.refresh(); eqRes.refresh(); secRes.refresh(); }}>
-              <RefreshCw size={12} /> 刷新双市场
-            </button>
+            <RefreshButton
+              onRefresh={() => { opp.refresh(); eqRes.refresh(); secRes.refresh(); }}
+              loading={opp.loading || eqRes.loading || secRes.loading}
+              label="刷新双市场"
+            />
           </>
         }
       />

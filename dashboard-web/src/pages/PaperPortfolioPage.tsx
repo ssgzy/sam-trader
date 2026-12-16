@@ -7,7 +7,6 @@ import {
   CheckCircle2,
   Link2,
   Plus,
-  RefreshCw,
   ShieldCheck,
   Trash2,
   TrendingUp,
@@ -15,7 +14,7 @@ import {
 import { useApi } from "../lib/api";
 import { formatLocalTime, formatPct, formatPrice, formatSignedUsd, formatUsd } from "../lib/format";
 import { EChartBox } from "../components/EChartBox";
-import { MetricItem, PageIntro, Panel, StatusChip } from "../components/Ui";
+import { MetricItem, PageIntro, Panel, RefreshButton, StatusChip } from "../components/Ui";
 import type {
   DryRunPortfolioData,
   EquitiesData,
@@ -673,9 +672,11 @@ export function PaperPortfolioPage() {
             <button className="button primary" onClick={() => switchTab("journal")}>
               <Plus size={13} /> 记一笔虚拟单
             </button>
-            <button className="button" onClick={refreshAll}>
-              <RefreshCw size={12} /> 刷新三轨数据
-            </button>
+            <RefreshButton
+              onRefresh={refreshAll}
+              loading={dryRes.loading || shadowRes.loading || journalRes.loading}
+              label="刷新三轨数据"
+            />
           </div>
         }
       />

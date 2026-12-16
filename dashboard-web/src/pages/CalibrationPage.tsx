@@ -8,7 +8,6 @@ import {
   CheckCircle2,
   Clock,
   Copy,
-  RefreshCw,
   Sliders,
   Target,
   XCircle,
@@ -21,7 +20,7 @@ import {
   TWELVE_CONSTRAINTS,
 } from "../lib/reasoningChainData";
 import { EChartBox } from "../components/EChartBox";
-import { MetricItem, PageIntro, Panel, ProgressBar, StatusChip } from "../components/Ui";
+import { MetricItem, PageIntro, Panel, ProgressBar, RefreshButton, StatusChip } from "../components/Ui";
 import type {
   CalibrationData,
   OpportunitiesData,
@@ -246,17 +245,15 @@ export function CalibrationPage() {
             <Link className="button primary" to="/agent">
               去 AI 开仓把关 →
             </Link>
-            <button
-              type="button"
-              className="button"
-              onClick={() => {
+            <RefreshButton
+              onRefresh={() => {
                 pred.refresh();
                 opp.refresh();
                 calApi.refresh();
               }}
-            >
-              <RefreshCw size={12} /> 刷新台账
-            </button>
+              loading={pred.loading || opp.loading || calApi.loading}
+              label="刷新台账"
+            />
           </div>
         }
       />

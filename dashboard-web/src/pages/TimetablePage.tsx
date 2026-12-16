@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { BookOpen, Calendar, ChevronLeft, ChevronRight, LocateFixed, RefreshCw, RotateCcw, Save, SlidersHorizontal, ZoomIn, ZoomOut } from "lucide-react";
+import { BookOpen, Calendar, ChevronLeft, ChevronRight, LocateFixed, RotateCcw, Save, SlidersHorizontal, ZoomIn, ZoomOut } from "lucide-react";
 import { useApi } from "../lib/api";
 import { formatLocalTime, formatPct, formatPrice, formatRelative, safeHttpUrl } from "../lib/format";
-import { MetricItem, PageIntro, Panel, StatusChip } from "../components/Ui";
+import { MetricItem, PageIntro, Panel, RefreshButton, StatusChip } from "../components/Ui";
 import type { EventOverridesData, IntelEvent, JournalEnvelope, SmartMoneyEnvelope, TimetableData, TimetableEventOverride } from "../types/api";
 
 const LANES: Array<{ key: IntelEvent["swimlane"]; label: string; sub: string }> = [
@@ -713,9 +713,11 @@ export function TimetablePage() {
         title="Intel Timetable · 可缩放滚动历史与未来全源时域"
         description="在价格轨或泳道内直接滚轮即可按光标锚点缩放（6H–150D），按住左键拖拽或使用底部全景缩略条自由回溯过去 6 个月行情/事件与未来 45 天宏观财报日程。"
         actions={
-          <button className="button" onClick={res.refresh}>
-            <RefreshCw size={12} /> 刷新快照
-          </button>
+          <RefreshButton
+            onRefresh={() => { res.refresh(); overridesRes.refresh(); }}
+            loading={res.loading || overridesRes.loading}
+            label="刷新快照"
+          />
         }
       />
 

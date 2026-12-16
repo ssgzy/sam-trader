@@ -1,9 +1,9 @@
 import { Link } from "react-router-dom";
-import { AlertTriangle, Clock, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Clock, ShieldAlert, ShieldCheck } from "lucide-react";
 import { useApi } from "../lib/api";
 import { deriveMyRiskViewState } from "../lib/myriskState";
 import { formatLocalTime, formatPct, formatPrice, formatSignedUsd, formatUsd } from "../lib/format";
-import { MetricItem, PageIntro, Panel, StatusChip } from "../components/Ui";
+import { MetricItem, PageIntro, Panel, RefreshButton, StatusChip } from "../components/Ui";
 import type {
   MyRiskData,
   MyRiskPosition,
@@ -72,16 +72,15 @@ export function RiskCenterPage() {
             <Link className="button primary" to="/agent">
               AI 开仓把关 →
             </Link>
-            <button
-              className="button"
-              onClick={() => {
+            <RefreshButton
+              onRefresh={() => {
                 myrisk.refresh();
                 sys.refresh();
                 sm.refresh();
               }}
-            >
-              <RefreshCw size={12} /> 刷新风控快照
-            </button>
+              loading={myrisk.loading || sys.loading || sm.loading}
+              label="刷新风控快照"
+            />
           </>
         }
       />

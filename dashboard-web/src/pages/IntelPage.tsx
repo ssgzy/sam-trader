@@ -1,8 +1,7 @@
 import { useMemo, useState } from "react";
-import { RefreshCw } from "lucide-react";
 import { useApi } from "../lib/api";
 import { formatLocalTime, formatRelative } from "../lib/format";
-import { EmptyState, MetricItem, PageIntro, Panel, StatusChip } from "../components/Ui";
+import { EmptyState, MetricItem, PageIntro, Panel, RefreshButton, StatusChip } from "../components/Ui";
 import type { IntelData, SmartMoneyEnvelope } from "../types/api";
 
 type ChannelFilter = "all" | "public_news" | "commercial_news" | "xmon" | "tg_watch";
@@ -41,9 +40,7 @@ export function IntelPage() {
         title="News & On-Chain Intelligence Feed"
         description="零密钥公共新闻源（Yahoo Finance 标的快讯 + Fed/SEC 官方 RSS + Crypto RSS）与链上 xmon 情报实时融合，预留 Benzinga / Polygon / NewsAPI 宿主机热插拔适配器。"
         actions={
-          <button className="button" onClick={res.refresh}>
-            <RefreshCw size={12} /> 刷新情报流
-          </button>
+          <RefreshButton onRefresh={res.refresh} loading={res.loading} label="刷新情报流" />
         }
       />
 

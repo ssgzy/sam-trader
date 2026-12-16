@@ -1,12 +1,12 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import type { EChartsOption } from "echarts";
-import { ArrowRight, Moon, RefreshCw, Search, ShieldCheck, Sun } from "lucide-react";
+import { ArrowRight, Moon, Search, ShieldCheck, Sun } from "lucide-react";
 import { useApi } from "../lib/api";
 import { formatLocalTime, formatPct, formatPrice, formatRelative, formatSignedUsd, formatUsd, scoreTone } from "../lib/format";
 import { ALL_NAV_ITEMS } from "../navigation";
 import { EChartBox } from "../components/EChartBox";
-import { ProgressBar, Sparkline, StatusChip } from "../components/Ui";
+import { ProgressBar, RefreshButton, Sparkline, StatusChip } from "../components/Ui";
 import type { ConsoleTheme } from "../lib/theme";
 import type {
   DryRunPortfolioData,
@@ -319,9 +319,13 @@ export function HomePage({
                   <small>{sm.data?.asOf ? `AS OF ${formatLocalTime(sm.data.asOf).slice(5)}` : "CONNECTING…"}</small>
                 </div>
               </div>
-              <button className="theme-toggle" onClick={refreshAll} title="刷新全部实时数据">
-                <RefreshCw size={13} />
-              </button>
+              <RefreshButton
+                className="theme-toggle"
+                onRefresh={refreshAll}
+                loading={sys.loading || sm.loading || smHealth.loading || eqRes.loading || oppRes.loading || ttRes.loading}
+                iconSize={13}
+                title="刷新全部实时数据"
+              />
               <button className="theme-toggle" onClick={onToggleTheme} aria-label="切换明暗色彩方案">
                 {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
                 <span>{theme === "dark" ? "PAPER" : "GRAPHITE"}</span>
