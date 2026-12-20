@@ -11,6 +11,20 @@ ENV_FILE="${OPS_ROOT}/research.env"
 ACK_FILE="${OPS_ROOT}/ENABLE_NETWORK_WORKER"
 LOCK_FILE="${DATA_ROOT}/.refresh.lock"
 
+COMPACT_FORCE="${SAM_RESEARCH_COMPACT_FORCE:-0}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --force-compact)
+      COMPACT_FORCE="1"
+      shift
+      ;;
+    *)
+      echo "Usage: $0 [--force-compact]" >&2
+      exit 2
+      ;;
+  esac
+done
+
 if [[ "$(id -u)" -eq 0 ]]; then
   echo "STOP: run research refresh as the unprivileged Sam Trader owner" >&2
   exit 1
@@ -53,7 +67,39 @@ set -a
 source "${ENV_FILE}"
 set +a
 
+run_compactor() {
+  local mode="${1:-auto}"
+  if [[ "${mode}" == "force" ]]; then
+    "${compose[@]}" --profile research-compact run --rm --no-deps \
+      sam-research-compactor \
+      compact \
+      --data-root /data \
+      --min-free-bytes "${SAM_RESEARCH_MIN_FREE_BYTES:-8589934592}" \
+      --max-fact-bytes "${SAM_RESEARCH_MAX_FACT_BYTES:-1073741824}" \
+      --max-fact-files "${SAM_RESEARCH_MAX_FACT_FILES:-5000}" \
+      --retain-snapshots "${SAM_RESEARCH_KEEP_SNAPSHOTS:-2}" \
+      --min-fact-files "${SAM_RESEARCH_COMPACT_MIN_FACT_FILES:-1200}" \
+      --min-partition-files "${SAM_RESEARCH_COMPACT_MIN_PARTITION_FILES:-2}" \
+      --force
+  else
+    "${compose[@]}" --profile research-compact run --rm --no-deps \
+      sam-research-compactor
+  fi
+}
+
 "${OPS_ROOT}/bin/storage-guard.py" --data-root "${DATA_ROOT}" --prune
+
+# Pre-ingest safety compaction: if fact files are already approaching the hard
+# max_fact_files cap before ingestion starts, compact first so ingest preflight
+# cannot fail.
+MAX_FACT_FILES_LIMIT="${SAM_RESEARCH_MAX_FACT_FILES:-5000}"
+PRE_INGEST_THRESHOLD=$(( MAX_FACT_FILES_LIMIT > 1000 ? MAX_FACT_FILES_LIMIT - 1000 : MAX_FACT_FILES_LIMIT ))
+EXISTING_FACT_FILES="$(find "${DATA_ROOT}/facts" -type f -name '*.parquet' | wc -l | tr -d ' ')"
+if [[ "${EXISTING_FACT_FILES}" -ge "${PRE_INGEST_THRESHOLD}" ]]; then
+  echo "INFO: pre-ingest compaction triggered (${EXISTING_FACT_FILES} >= ${PRE_INGEST_THRESHOLD})"
+  run_compactor force
+  "${OPS_ROOT}/bin/storage-guard.py" --data-root "${DATA_ROOT}"
+fi
 
 if [[ -e "${ACK_FILE}" ]]; then
   if [[ ! -f "${ACK_FILE}" || -L "${ACK_FILE}" ]] || \
@@ -76,6 +122,13 @@ fi
 
 "${compose[@]}" --profile research-ingest run --rm --no-deps \
   sam-research-ingest
+"${OPS_ROOT}/bin/storage-guard.py" --data-root "${DATA_ROOT}"
+
+if [[ "${COMPACT_FORCE}" == "1" ]]; then
+  run_compactor force
+else
+  run_compactor auto
+fi
 "${OPS_ROOT}/bin/storage-guard.py" --data-root "${DATA_ROOT}"
 
 "${compose[@]}" --profile research-refresh run --rm --no-deps \

@@ -146,6 +146,8 @@ class BundleTests(unittest.TestCase):
                 "--profile",
                 "research-refresh",
                 "--profile",
+                "research-compact",
+                "--profile",
                 "research-bootstrap",
                 "-f",
                 str(BUNDLE / "compose.phase4.yaml"),
@@ -174,10 +176,26 @@ class BundleTests(unittest.TestCase):
         for name in (
             "sam-research-ingest",
             "sam-research-materializer",
+            "sam-research-compactor",
             "sam-research-bootstrap",
         ):
             self.assertEqual(services[name]["network_mode"], "none")
             self.assertFalse(services[name].get("ports"))
+            self.assertTrue(services[name].get("read_only"))
+        compactor_command = services["sam-research-compactor"]["command"]
+        self.assertEqual(compactor_command[0:3], ["compact", "--data-root", "/data"])
+        for flag in (
+            "--min-free-bytes",
+            "--max-fact-bytes",
+            "--max-fact-files",
+            "--retain-snapshots",
+            "--min-fact-files",
+            "--min-partition-files",
+        ):
+            self.assertIn(flag, compactor_command)
+        refresh_script = (BUNDLE / "bin" / "run-research-refresh.sh").read_text(encoding="utf-8")
+        self.assertIn("sam-research-compactor", refresh_script)
+        self.assertIn("--force-compact", refresh_script)
         ingest_command = services["sam-research-ingest"]["command"]
         self.assertEqual(ingest_command[0:3], ["ingest-staging", "--data-root", "/data"])
         for flag in (

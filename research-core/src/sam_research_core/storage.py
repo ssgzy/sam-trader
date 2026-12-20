@@ -29,6 +29,7 @@ from .schema import (
 )
 from .taxonomy import DATASETS
 from .util import (
+    UTC,
     DataLayout,
     atomic_write_json,
     canonical_json_bytes,
@@ -99,6 +100,8 @@ class AppendSummary:
 def _timestamp_text(value: datetime | None) -> str | None:
     if value is None:
         return None
+    if value.tzinfo is not None:
+        value = value.astimezone(UTC)
     return value.isoformat().replace("+00:00", "Z")
 
 
@@ -127,6 +130,7 @@ def _configure_connection(
     connection.execute(f"SET threads = {int(policy.duckdb_threads)}")
     connection.execute(f"SET memory_limit = '{policy.duckdb_memory_limit}'")
     connection.execute("SET preserve_insertion_order = false")
+    connection.execute("SET TimeZone = 'UTC'")
     if temp_directory is not None:
         temp_directory.mkdir(parents=True, exist_ok=True)
         connection.execute(f"SET temp_directory = {_sql_path(temp_directory)}")
@@ -162,6 +166,10 @@ class FactWriter:
     def _append_many_locked(
         self, prepared_by_dataset: Mapping[str, list[dict[str, Any]]]
     ) -> AppendSummary:
+        if (self.layout.root / ".compaction-journal.json").exists():
+            from .compaction import recover_interrupted_compaction
+
+            recover_interrupted_compaction(self.layout)
         duplicates = 0
         new_by_dataset: dict[str, list[dict[str, Any]]] = {}
         for dataset, records in prepared_by_dataset.items():
@@ -422,31 +430,13 @@ class SnapshotMaterializer:
 
     def materialize(self) -> dict[str, Any]:
         with writer_lock(self.layout):
+            if (self.layout.root / ".compaction-journal.json").exists():
+                from .compaction import recover_interrupted_compaction
+
+                recover_interrupted_compaction(self.layout)
             fact_files = self._inventory_facts()
             self._check_capacity(fact_files)
-            fact_identity = [
-                {
-                    "dataset": item.dataset,
-                    "path": item.path,
-                    "sha256": item.sha256,
-                }
-                for item in fact_files
-            ]
-            fact_set_sha256 = sha256_bytes(canonical_json_bytes(fact_identity))
-            schema_identity = {
-                name: [(column.name, column.sql_type, column.nullable) for column in schema.columns]
-                for name, schema in SCHEMAS.items()
-            }
-            snapshot_digest = sha256_bytes(
-                canonical_json_bytes(
-                    {
-                        "schema_version": SCHEMA_VERSION,
-                        "schemas": schema_identity,
-                        "fact_set_sha256": fact_set_sha256,
-                    }
-                )
-            )
-            snapshot_id = f"s-{snapshot_digest}"
+            fact_set_sha256, snapshot_id = self._snapshot_identity(fact_files)
             final_directory = self.layout.snapshots / snapshot_id
 
             if final_directory.exists():
@@ -470,28 +460,15 @@ class SnapshotMaterializer:
                 )
                 fsync_file(database_path)
                 database_sha256 = sha256_file(database_path)
-                final_database_relative = (
-                    Path("snapshots") / snapshot_id / "readmodel.duckdb"
-                ).as_posix()
-                manifest = {
-                    "manifest_version": MANIFEST_VERSION,
-                    "schema_version": SCHEMA_VERSION,
-                    "snapshot_id": snapshot_id,
-                    "created_at": _timestamp_text(created_at),
-                    "database_path": final_database_relative,
-                    "content_sha256": database_sha256,
-                    "fact_set_sha256": fact_set_sha256,
-                    "fact_files": [asdict(item) for item in fact_files],
-                    "fact_watermark": self._fact_watermark(fact_files),
-                    "row_counts": row_counts,
-                    "schema_versions": {name: SCHEMA_VERSION for name in DATASETS},
-                    "quality_summary": quality_summary,
-                    "storage_policy": {
-                        "max_fact_bytes": self.policy.max_fact_bytes,
-                        "max_fact_files": self.policy.max_fact_files,
-                        "retain_snapshots": self.policy.retain_snapshots,
-                    },
-                }
+                manifest = self._build_manifest(
+                    snapshot_id=snapshot_id,
+                    created_at=created_at,
+                    database_sha256=database_sha256,
+                    fact_set_sha256=fact_set_sha256,
+                    fact_files=fact_files,
+                    row_counts=row_counts,
+                    quality_summary=quality_summary,
+                )
                 atomic_write_json(temp_directory / "manifest.json", manifest)
                 os.chmod(database_path, 0o444)
                 os.chmod(temp_directory / "manifest.json", 0o444)
@@ -506,6 +483,65 @@ class SnapshotMaterializer:
                     shutil.rmtree(temp_directory)
                 raise
 
+    def _snapshot_identity(self, fact_files: list[FactFile]) -> tuple[str, str]:
+        fact_identity = [
+            {
+                "dataset": item.dataset,
+                "path": item.path,
+                "sha256": item.sha256,
+            }
+            for item in fact_files
+        ]
+        fact_set_sha256 = sha256_bytes(canonical_json_bytes(fact_identity))
+        schema_identity = {
+            name: [(column.name, column.sql_type, column.nullable) for column in schema.columns]
+            for name, schema in SCHEMAS.items()
+        }
+        snapshot_digest = sha256_bytes(
+            canonical_json_bytes(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "schemas": schema_identity,
+                    "fact_set_sha256": fact_set_sha256,
+                }
+            )
+        )
+        return fact_set_sha256, f"s-{snapshot_digest}"
+
+    def _build_manifest(
+        self,
+        *,
+        snapshot_id: str,
+        created_at: datetime,
+        database_sha256: str,
+        fact_set_sha256: str,
+        fact_files: list[FactFile],
+        row_counts: dict[str, int],
+        quality_summary: dict[str, Any],
+    ) -> dict[str, Any]:
+        final_database_relative = (
+            Path("snapshots") / snapshot_id / "readmodel.duckdb"
+        ).as_posix()
+        return {
+            "manifest_version": MANIFEST_VERSION,
+            "schema_version": SCHEMA_VERSION,
+            "snapshot_id": snapshot_id,
+            "created_at": _timestamp_text(created_at),
+            "database_path": final_database_relative,
+            "content_sha256": database_sha256,
+            "fact_set_sha256": fact_set_sha256,
+            "fact_files": [asdict(item) for item in fact_files],
+            "fact_watermark": self._fact_watermark(fact_files),
+            "row_counts": row_counts,
+            "schema_versions": {name: SCHEMA_VERSION for name in DATASETS},
+            "quality_summary": quality_summary,
+            "storage_policy": {
+                "max_fact_bytes": self.policy.max_fact_bytes,
+                "max_fact_files": self.policy.max_fact_files,
+                "retain_snapshots": self.policy.retain_snapshots,
+            },
+        }
+
     def _inventory_facts(self) -> list[FactFile]:
         results: list[FactFile] = []
         parquet_files = sorted(self.layout.facts.rglob("*.parquet"))
@@ -514,41 +550,13 @@ class SnapshotMaterializer:
                 f"refusing broad materialization: {len(parquet_files)} fact files exceeds "
                 f"limit {self.policy.max_fact_files}"
             )
-        for path in parquet_files:
-            if path.is_symlink() or not path.is_file():
-                raise IntegrityError(f"fact artifact must be a regular non-symlink file: {path}")
-            relative = path.relative_to(self.layout.root)
-            if len(relative.parts) < 3 or relative.parts[0] != "facts":
-                raise IntegrityError(f"fact file is outside the expected layout: {path}")
-            dataset = relative.parts[1]
-            if dataset not in SCHEMAS:
-                raise SchemaError(f"unknown dataset directory: {dataset}")
-            self._verify_parquet_schema(path, dataset)
-            connection = duckdb.connect(":memory:")
-            try:
-                _configure_connection(connection, self.policy)
-                event_column = SCHEMAS[dataset].event_column
-                row = connection.execute(
-                    f"SELECT count(*), min(\"{event_column}\"), max(\"{event_column}\"), "
-                    f"max(available_at) FROM read_parquet(?, hive_partitioning = false)",
-                    [str(path)],
-                ).fetchone()
-            finally:
-                connection.close()
-            if row is None or row[0] <= 0:
-                raise DataQualityError(f"empty fact files are forbidden: {path}")
-            results.append(
-                FactFile(
-                    dataset=dataset,
-                    path=relative.as_posix(),
-                    sha256=sha256_file(path),
-                    bytes=path.stat().st_size,
-                    rows=row[0],
-                    min_event_time=_timestamp_text(row[1]),
-                    max_event_time=_timestamp_text(row[2]),
-                    max_available_at=_timestamp_text(row[3]),
-                )
-            )
+        connection = duckdb.connect(":memory:")
+        try:
+            _configure_connection(connection, self.policy)
+            for path in parquet_files:
+                results.append(self._inspect_fact_file(connection, path))
+        finally:
+            connection.close()
         total_bytes = sum(item.bytes for item in results)
         if total_bytes > self.policy.max_fact_bytes:
             raise DataQualityError(
@@ -557,8 +565,60 @@ class SnapshotMaterializer:
             )
         return results
 
+    def _inspect_fact_file(
+        self,
+        connection: duckdb.DuckDBPyConnection,
+        path: Path,
+        *,
+        dataset_override: str | None = None,
+        relative_override: str | None = None,
+    ) -> FactFile:
+        if path.is_symlink() or not path.is_file():
+            raise IntegrityError(f"fact artifact must be a regular non-symlink file: {path}")
+        if relative_override is None:
+            relative = path.relative_to(self.layout.root)
+            if len(relative.parts) < 3 or relative.parts[0] != "facts":
+                raise IntegrityError(f"fact file is outside the expected layout: {path}")
+            dataset = relative.parts[1]
+            relative_posix = relative.as_posix()
+        else:
+            if dataset_override is None:
+                raise ValueError("dataset_override is required with relative_override")
+            dataset = dataset_override
+            relative_posix = relative_override
+        if dataset not in SCHEMAS:
+            raise SchemaError(f"unknown dataset directory: {dataset}")
+        self._verify_parquet_schema_with_connection(connection, path, dataset)
+        event_column = SCHEMAS[dataset].event_column
+        row = connection.execute(
+            f'SELECT count(*), min("{event_column}"), max("{event_column}"), '
+            f"max(available_at) FROM read_parquet(?, hive_partitioning = false)",
+            [str(path)],
+        ).fetchone()
+        if row is None or row[0] <= 0:
+            raise DataQualityError(f"empty fact files are forbidden: {path}")
+        return FactFile(
+            dataset=dataset,
+            path=relative_posix,
+            sha256=sha256_file(path),
+            bytes=path.stat().st_size,
+            rows=row[0],
+            min_event_time=_timestamp_text(row[1]),
+            max_event_time=_timestamp_text(row[2]),
+            max_available_at=_timestamp_text(row[3]),
+        )
+
     def _verify_parquet_schema(self, path: Path, dataset: str) -> None:
         connection = duckdb.connect(":memory:")
+        try:
+            _configure_connection(connection, self.policy)
+            self._verify_parquet_schema_with_connection(connection, path, dataset)
+        finally:
+            connection.close()
+
+    def _verify_parquet_schema_with_connection(
+        self, connection: duckdb.DuckDBPyConnection, path: Path, dataset: str
+    ) -> None:
         try:
             rows = connection.execute(
                 "DESCRIBE SELECT * FROM read_parquet(?, hive_partitioning = false)",
@@ -566,8 +626,6 @@ class SnapshotMaterializer:
             ).fetchall()
         except duckdb.Error as exc:
             raise SchemaError(f"cannot inspect {path}: {exc}") from exc
-        finally:
-            connection.close()
         actual = [(row[0], str(row[1]).upper().replace(", ", ",")) for row in rows]
         expected = [
             (column.name, _duckdb_type(column.sql_type))
@@ -596,6 +654,7 @@ class SnapshotMaterializer:
         snapshot_id: str,
         fact_set_sha256: str,
         created_at: datetime,
+        source_paths: Mapping[str, Path] | None = None,
     ) -> tuple[dict[str, int], dict[str, Any]]:
         connection = duckdb.connect(str(database_path))
         try:
@@ -608,7 +667,12 @@ class SnapshotMaterializer:
 
             files_by_dataset: dict[str, list[Path]] = {name: [] for name in DATASETS}
             for item in fact_files:
-                files_by_dataset[item.dataset].append(self.layout.root / item.path)
+                source_path = (
+                    source_paths[item.path]
+                    if source_paths is not None and item.path in source_paths
+                    else self.layout.root / item.path
+                )
+                files_by_dataset[item.dataset].append(source_path)
             for dataset, paths in files_by_dataset.items():
                 if not paths:
                     continue

@@ -113,6 +113,8 @@ export SAM_RESEARCH_MIN_FREE_BYTES=8589934592
 export SAM_RESEARCH_MAX_DATA_BYTES=2147483648
 export SAM_RESEARCH_MAX_FACT_BYTES=1073741824
 export SAM_RESEARCH_MAX_FACT_FILES=5000
+export SAM_RESEARCH_COMPACT_MIN_FACT_FILES=1200
+export SAM_RESEARCH_COMPACT_MIN_PARTITION_FILES=2
 export SAM_RESEARCH_MAX_SNAPSHOT_BYTES=805306368
 export SAM_RESEARCH_MAX_STAGING_BYTES=268435456
 export SAM_RESEARCH_MAX_RECEIPT_BYTES=33554432
@@ -214,6 +216,8 @@ ENV_FILE="${OPS_TARGET}/research.env"
   echo "SAM_RESEARCH_MAX_DATA_BYTES=${SAM_RESEARCH_MAX_DATA_BYTES}"
   echo "SAM_RESEARCH_MAX_FACT_BYTES=${SAM_RESEARCH_MAX_FACT_BYTES}"
   echo "SAM_RESEARCH_MAX_FACT_FILES=${SAM_RESEARCH_MAX_FACT_FILES}"
+  echo "SAM_RESEARCH_COMPACT_MIN_FACT_FILES=${SAM_RESEARCH_COMPACT_MIN_FACT_FILES}"
+  echo "SAM_RESEARCH_COMPACT_MIN_PARTITION_FILES=${SAM_RESEARCH_COMPACT_MIN_PARTITION_FILES}"
   echo "SAM_RESEARCH_MAX_SNAPSHOT_BYTES=${SAM_RESEARCH_MAX_SNAPSHOT_BYTES}"
   echo "SAM_RESEARCH_MAX_STAGING_BYTES=${SAM_RESEARCH_MAX_STAGING_BYTES}"
   echo "SAM_RESEARCH_MAX_RECEIPT_BYTES=${SAM_RESEARCH_MAX_RECEIPT_BYTES}"
@@ -233,7 +237,7 @@ chmod 0600 "${ENV_FILE}"
 compose=(docker compose --env-file "${ENV_FILE}" -f "${OPS_TARGET}/compose.phase4.yaml")
 "${compose[@]}" config >/dev/null
 "${compose[@]}" build sam-research-api sam-research-worker \
-  sam-research-ingest sam-research-materializer sam-research-bootstrap
+  sam-research-ingest sam-research-materializer sam-research-compactor sam-research-bootstrap
 
 if [[ ! -f "${DATA_ROOT}/CURRENT.json" ]]; then
   "${compose[@]}" --profile research-bootstrap run --rm --no-deps sam-research-bootstrap

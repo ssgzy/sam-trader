@@ -88,7 +88,7 @@ if [[ -f "${TARGET_ROOT}/research-ops/compose.phase4.yaml" && -f "${TARGET_ROOT}
   previous_services="$("${previous[@]}" --profile '*' config --services)"
   rebuild=()
   for candidate in sam-research-api sam-research-worker sam-research-ingest \
-    sam-research-materializer sam-research-bootstrap; do
+    sam-research-materializer sam-research-compactor sam-research-bootstrap; do
     if grep -qx "${candidate}" <<<"${previous_services}"; then
       rebuild+=("${candidate}")
     fi

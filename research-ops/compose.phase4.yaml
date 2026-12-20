@@ -182,6 +182,43 @@ services:
     pids_limit: 128
     <<: *sam-research-security
 
+  # Offline Parquet compaction merges multi-file partitions deterministically,
+  # re-materializes and verifies the DuckDB snapshot + CURRENT.json atomically,
+  # and only then garbage-collects superseded Parquet files.
+  sam-research-compactor:
+    profiles:
+      - research-compact
+    build:
+      context: ${SAM_RESEARCH_CORE_CONTEXT:?SAM_RESEARCH_CORE_CONTEXT is required}
+      dockerfile: Dockerfile
+    image: sam-research-core:1.0.0
+    container_name: sam-research-compactor
+    restart: "no"
+    command:
+      - compact
+      - --data-root
+      - /data
+      - --min-free-bytes
+      - "${SAM_RESEARCH_MIN_FREE_BYTES:-8589934592}"
+      - --max-fact-bytes
+      - "${SAM_RESEARCH_MAX_FACT_BYTES:-1073741824}"
+      - --max-fact-files
+      - "${SAM_RESEARCH_MAX_FACT_FILES:-5000}"
+      - --retain-snapshots
+      - "${SAM_RESEARCH_KEEP_SNAPSHOTS:-2}"
+      - --min-fact-files
+      - "${SAM_RESEARCH_COMPACT_MIN_FACT_FILES:-1200}"
+      - --min-partition-files
+      - "${SAM_RESEARCH_COMPACT_MIN_PARTITION_FILES:-2}"
+    network_mode: none
+    volumes:
+      - <<: *sam-research-data
+        read_only: false
+    mem_limit: 768m
+    cpus: 1.00
+    pids_limit: 128
+    <<: *sam-research-security
+
   sam-research-bootstrap:
     profiles:
       - research-bootstrap

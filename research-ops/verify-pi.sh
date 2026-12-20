@@ -32,7 +32,7 @@ set +a
 compose=(docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}")
 VERIFY_DIR="$(mktemp -d /tmp/sam-research-verify.XXXXXX)"
 "${compose[@]}" --profile research-worker --profile research-ingest --profile research-refresh \
-  --profile research-bootstrap config --format json >"${VERIFY_DIR}/compose.json"
+  --profile research-compact --profile research-bootstrap config --format json >"${VERIFY_DIR}/compose.json"
 
 /usr/bin/python3 -I - "${VERIFY_DIR}/compose.json" <<'PY'
 import json
@@ -45,6 +45,7 @@ required = {
     "sam-research-worker",
     "sam-research-ingest",
     "sam-research-materializer",
+    "sam-research-compactor",
     "sam-research-bootstrap",
 }
 assert required <= services.keys()
@@ -70,7 +71,12 @@ assert worker_mounts["/receipts"].endswith("/receipts/incoming")
 assert not any("/receipts/processed" in source for source in worker_mounts.values())
 assert worker.get("environment", {}).get("SAM_RESEARCH_BACKFILL_ENABLED") == "0"
 
-for name in ("sam-research-ingest", "sam-research-materializer", "sam-research-bootstrap"):
+for name in (
+    "sam-research-ingest",
+    "sam-research-materializer",
+    "sam-research-compactor",
+    "sam-research-bootstrap",
+):
     service = services[name]
     assert service.get("network_mode") == "none"
     assert not service.get("networks")
