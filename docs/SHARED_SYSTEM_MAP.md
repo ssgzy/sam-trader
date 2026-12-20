@@ -14,11 +14,11 @@
 | 看板聚合 API | `sam-dashboard-api` | `dashboard_internal:8000` | Pi 硬件、Docker 状态、Freqtrade 策略聚合 |
 | Freqtrade 只读代理 | `sam-freqtrade-read-proxy` | `dashboard_internal:8001` | GET 白名单只读代理，隔离 Freqtrade 凭据 |
 | Phase 4 研究 API | `sam-research-api` | `dashboard_internal:8002` | 只读挂载 `/srv/sam-trader-data`，服务 `/api/research/*`（含 `/api/research/fundamentals`，全零密钥数据源均已转绿 `live`、`missingSources: []`） |
-| Smart Money API | `sam-smartmoney-api` | `dashboard_internal:8003` | 只读挂载 `/run/user/1000/sam-smartmoney`（15 个 tmpfs 快照），服务 `/api/smart-money/*`（含美股+8 港股科技、SEC EDGAR `/sec-edgar`、Timetable、OKX 只读风控、V1 vs V2 影子校准与影子组合） |
+| Smart Money API | `sam-smartmoney-api` | `dashboard_internal:8003` | 只读挂载 `/run/user/1000/sam-smartmoney`（共 **17 个** tmpfs JSON 快照 = 15 个 `sam-smartmoney-export` + `myrisk.json` + `hermes_workstreams.json`），服务 `/api/smart-money/*`（含扩展后的 HL 巨鲸/知名交易员、多币安+OKX 带单员矩阵、美股+8 港股科技、SEC EDGAR `/sec-edgar`、Timetable、OKX 只读风控、V1 vs V2 影子校准与影子组合） |
 | AI 风控、复盘账本与 Hermes 网关桥 | `sam-agent-api` | `dashboard_internal:8005` | ① `/api/agent/*`：DeepSeek V4 Pro/Flash 量化开仓把关（注入 `eventStudyContext` + `calibrationContext` + 只读 `personalJournalContext` 三大实证块）；② `/api/hermes/*`：经 UDS 转发至 Hermes（服务端硬隔离 TG）；③ `/api/journal/*`：个人虚拟复盘账本 (`journal.db`)、V1/V2 影子组合读取与 Timetable 事件覆盖 |
 | Freqtrade 模拟盘 | `sam-freqtrade` | `127.0.0.1:8080` | `dry_run: true`（维持 `SamDryRunBaselineV1` 运行，`SamDryRunV2.py` 经严格样本外诚实对比后按 `KEEP_V1_LIVE` 决策保留为离线候选），由 `/srv/sam-trader/bin/sam-traderctl` 管理 |
 | Hermes Gateway | `hermes-gateway.service` (systemd user) | `127.0.0.1:8642` (`APIServerAdapter`) | 多平台助手网关（Discord / Telegram / Web API Server / Cron） |
-| Hermes UDS 转发代理 | `sam-hermes-proxy.socket` (systemd user) | `/run/user/1000/sam-hermes/api.sock` | `systemd-socket-proxyd` 将 UDS 转发至 `127.0.0.1:8642`，供 `sam-agent-api` 容器安全调用 |
+| Hermes UDS 转发代理 | `sam-hermes-proxy.socket` (systemd user) | `/run/user/1000/sam-hermes/api.sock` | `systemd-socket-proxyd` 将 UDS 转发至 `127.0.0.1:8642`，供 `sam-agent-api` 容器安全调用（单元模板归档于 `agent-api/systemd/`） |
 | Honcho 记忆栈 | `hermes-honcho-*` (5 容器) | `127.0.0.1:18721` | Postgres + Qwen3-Embedding 语义长期记忆（Workspace: `hermes-pi`） |
 
 > **关键运维铁律**：每次重建 `sam-agent-api` 或 `sam-smartmoney-api` 后，**必须执行 `/srv/sam-trader/bin/publish-web.sh`** 重建 `sam-dashboard`，刷新 Nginx 缓存的上游容器 IP（否则会返回 `502`）。
@@ -30,8 +30,8 @@
 1. **Sam Trader User Timers（10 个，`systemctl --user list-timers`）**
    - `sam-dashboard-docker-status.timer` (15s)：写入 `dashboard-api/runtime/docker-status.json`
    - `sam-okx-risk-export.timer` (30s)：宿主机只读读取 `~/.hermes/okx.env`，导出 `/run/user/1000/sam-smartmoney/myrisk.json`
-   - `sam-hermes-workstreams.timer` (30s)：聚合 4 层工作线与实时租约，导出 `/run/user/1000/sam-smartmoney/hermes_workstreams.json`（严格剔除 TG）
-   - `sam-smartmoney-export.timer` (60s)：只读投影全部 SQLite（含 `equities.db`、`sec_edgar.sqlite`、`intel_hot.sqlite`、`event_study.sqlite` 与 `calib.db`）至 `/run/user/1000/sam-smartmoney/*.json` 共 **15 个**原子快照（新增 `sec_edgar.json`，并注入 V1 vs V2 Walk-Forward `v2Calibration` / `v2Shadow` 与 HKEX 8 港股科技/公告）
+   - `sam-hermes-workstreams.timer` (30s)：聚合 4 层工作线与实时租约，导出 `/run/user/1000/sam-smartmoney/hermes_workstreams.json`（严格剔除 TG；已纳入 `sam-sec-edgar.timer` 与 4h `cron_calibrate`；单元模板归档于 `smartmoney-api/systemd/`）
+   - `sam-smartmoney-export.timer` (60s，`TimeoutStartSec=50s`)：只读投影全部 SQLite（含 `wallets/tape/aoying/calib`、`equities.db`、`sec_edgar.sqlite`、`intel_hot.sqlite`、`event_study.sqlite`）至 `/run/user/1000/sam-smartmoney/*.json` 共 **15 个**原子快照（与 `myrisk.json` + `hermes_workstreams.json` 合计 **17 个** tmpfs JSON；辅以 `.export_cache.json` 增量缓存防超时）
    - `sam-equities-intraday.timer` (15m)：采集 26 美股 + 8 港股科技 (`hkex_tech`，HKEX/HKD) + 8 核心加密 1H 曲线与 Yahoo HK 公告入 `market-intel/data/equities.db`
    - `sam-intel-ingestor.timer` (15m)：采集零密钥公共新闻源（Yahoo 标的快讯 + Fed/SEC/Crypto 官方 RSS + 港股别名）及热插拔商业源入 `market-intel/data/intel_hot.sqlite`，并每日幂等输出 `news_public` 冷批次 (`--emit-phase4-daily`)
    - `sam-event-study.timer` (30m，`*:20,50`)：计算全源事件（含 `SEC_8K`、`SEC_FORM4`、`HKEX_EVENT`）`T+1h/4h/24h/7d` 收益与 MFE/MAE 入 `market-intel/data/event_study.sqlite`，并于每日 `08:20` 生成 Phase 4 冷批次 (`sam_event_study_local`)

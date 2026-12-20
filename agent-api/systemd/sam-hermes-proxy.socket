@@ -1,0 +1,10 @@
+[Unit]
+Description=Unix Domain Socket proxy for Hermes APIServerAdapter (loopback only)
+
+[Socket]
+ListenStream=%t/sam-hermes/api.sock
+DirectoryMode=0700
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

@@ -137,6 +137,81 @@ def short_addr(addr: str) -> str:
     return f"{text[:6]}…{text[-4:]}"
 
 
+def has_table_index(con: sqlite3.Connection, table_name: str, col_fragment: str) -> bool:
+    """Return True if an explicit index on `table_name` contains `col_fragment` in its DDL."""
+    try:
+        rows = con.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL",
+            (table_name,),
+        ).fetchall()
+        needle = col_fragment.lower()
+        return any(needle in str(r["sql"]).lower() for r in rows)
+    except sqlite3.Error:
+        return False
+
+
+def _infer_whale_category(w: dict[str, Any]) -> str:
+    explicit = str(w.get("category") or "").strip().lower()
+    if explicit:
+        return explicit
+    if str(w.get("mode") or "").strip().lower() == "silent":
+        return "archive"
+    role = str(w.get("role") or w.get("purpose") or "")
+    if "做市" in role:
+        return "market_maker"
+    if "知名" in role or "网红" in role or "KOL" in role.upper():
+        return "famous_trader"
+    if "聪明钱" in role or "波段" in role:
+        return "smart_money"
+    return "whale"
+
+
+def _normalize_binance_positions(raw_positions: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_positions, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for p in raw_positions:
+        if not isinstance(p, dict):
+            continue
+        sym = str(p.get("symbol") or p.get("instId") or "").strip().upper()
+        if not sym:
+            continue
+        amt = safe_float(p.get("positionAmount", p.get("size", 0.0)))
+        raw_side = str(p.get("positionSide") or p.get("side") or p.get("posSide") or "").strip().lower()
+        if raw_side in ("long", "short"):
+            side = raw_side
+        elif raw_side == "both":
+            side = "long" if amt >= 0 else "short"
+        else:
+            side = "long" if amt >= 0 else "short"
+        entry = safe_float(p.get("entryPrice", p.get("openAvgPx", 0.0)))
+        mark = safe_float(p.get("markPrice", p.get("markPx", 0.0)))
+        notional = abs(safe_float(p.get("notionalValue", p.get("notional", 0.0))))
+        if notional <= 0 and abs(amt) > 0 and (mark > 0 or entry > 0):
+            notional = abs(amt * (mark or entry))
+        upl = safe_float(p.get("unrealizedProfit", p.get("unrealizedPnl", p.get("upl", 0.0))))
+        collateral = safe_float(p.get("collateral", p.get("margin", 0.0)))
+        lev = safe_float(p.get("leverage", p.get("lever", 0.0)))
+        roe_pct = round((upl / collateral) * 100.0, 2) if collateral > 0 else None
+        out.append(
+            {
+                "symbol": sym,
+                "positionSide": side,
+                "positionAmount": round(amt, 6),
+                "entryPrice": round(entry, 6),
+                "markPrice": round(mark, 6),
+                "unrealizedProfitUsd": round(upl, 2),
+                "leverage": round(lev, 2),
+                "notionalUsd": round(notional, 2),
+                "collateralUsd": round(collateral, 2),
+                "isolated": bool(p.get("isolated", False)),
+                "roePct": roe_pct,
+            }
+        )
+    out.sort(key=lambda item: item["notionalUsd"], reverse=True)
+    return out[:30]
+
+
 def spearman_corr(xs: list[float], ys: list[float]) -> float | None:
     n = len(xs)
     if n < 3 or len(ys) != n or len(set(xs)) < 2 or len(set(ys)) < 2:
@@ -583,7 +658,11 @@ def extract_symbols(text: str) -> list[str]:
     return found[:6]
 
 
-def export_whales(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], float | None]:
+def export_whales(
+    sm_root: Path,
+    cfg: dict[str, Any],
+    cache: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], float | None]:
     wallets_cfg = cfg.get("hl_wallets", [])
     by_addr: dict[str, dict[str, Any]] = {}
     for w in wallets_cfg:
@@ -593,26 +672,110 @@ def export_whales(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], l
 
     con = open_ro_db(sm_root / "wallets.db")
     if con is None:
-        return {"available": False, "whales": [], "consensus": [], "recentFills": [], "recentLedger": []}, [], None
+        return {
+            "available": False,
+            "summary": {
+                "totalCount": 0,
+                "activeCount": 0,
+                "wakeCount": 0,
+                "silentCount": 0,
+                "recentActive7dCount": 0,
+                "categoryCounts": {},
+            },
+            "whales": [],
+            "consensus": [],
+            "recentFills": [],
+            "recentLedger": [],
+        }, [], None
 
+    now = now_ts()
     whales_out: list[dict[str, Any]] = []
     consensus_map: dict[str, dict[str, Any]] = {}
     recent_fills: list[dict[str, Any]] = []
     recent_ledger: list[dict[str, Any]] = []
     timeline_events: list[dict[str, Any]] = []
     latest_snap_ts: float | None = None
+    kv_last_fill: dict[str, float] = {}
+    kv_checked: dict[str, float] = {}
 
     try:
-        snap_rows = con.execute(
-            """
-            SELECT s.addr, s.ts, s.payload
-            FROM snapshots s
-            INNER JOIN (
-                SELECT addr, MAX(ts) AS max_ts FROM snapshots GROUP BY addr
-            ) m ON s.addr = m.addr AND s.ts = m.max_ts
-            """
-        ).fetchall()
-        snaps_by_addr = {str(r["addr"]).lower(): r for r in snap_rows}
+        # 1. Read kv timestamps (tiny table, <0.2ms) for lastFillAt & fills cache invalidation
+        try:
+            for kr in con.execute("SELECT k, v FROM kv WHERE k LIKE 'hl_last_ts:%' OR k LIKE 'hl_checked:%'"):
+                k = str(kr["k"])
+                ts_val = normalize_ts(kr["v"])
+                if not ts_val:
+                    continue
+                if k.startswith("hl_last_ts:"):
+                    kv_last_fill[k.split(":", 1)[1].lower()] = ts_val
+                elif k.startswith("hl_checked:"):
+                    kv_checked[k.split(":", 1)[1].lower()] = ts_val
+        except sqlite3.Error:
+            pass
+
+        # 2. Fetch latest snapshot per configured wallet without full-scanning 80MB snapshots table
+        snaps_by_addr: dict[str, dict[str, Any]] = {}
+        has_snap_idx = has_table_index(con, "snapshots", "(addr")
+        if has_snap_idx and by_addr:
+            for addr in by_addr:
+                row = con.execute(
+                    "SELECT addr, ts, payload FROM snapshots WHERE addr = ? ORDER BY ts DESC LIMIT 1",
+                    (addr,),
+                ).fetchone()
+                if row:
+                    snaps_by_addr[addr] = {"addr": str(row["addr"]).lower(), "ts": row["ts"], "payload": row["payload"]}
+        else:
+            # Fast tail scan from rowid B-tree end (~5-15ms) covers all active wallets
+            tail_rows = con.execute(
+                "SELECT addr, ts, payload FROM snapshots ORDER BY rowid DESC LIMIT 4000"
+            ).fetchall()
+            for r in tail_rows:
+                a = str(r["addr"] or "").lower()
+                if a not in snaps_by_addr:
+                    snaps_by_addr[a] = {"addr": a, "ts": r["ts"], "payload": r["payload"]}
+
+        missing_addrs = [a for a in by_addr if a not in snaps_by_addr]
+        if missing_addrs:
+            dormant_cache = cache.setdefault("whales_dormant_snaps", {}) if isinstance(cache, dict) else {}
+            still_missing: list[str] = []
+            for a in missing_addrs:
+                ent = dormant_cache.get(a)
+                if isinstance(ent, dict) and (now - safe_float(ent.get("cached_ts"))) < 900:
+                    if ent.get("payload") is not None:
+                        snaps_by_addr[a] = {"addr": a, "ts": ent.get("ts"), "payload": ent.get("payload")}
+                else:
+                    still_missing.append(a)
+            if still_missing:
+                placeholders = ",".join("?" for _ in still_missing)
+                fallback_rows = con.execute(
+                    f"""
+                    SELECT s.addr, s.ts, s.payload
+                    FROM snapshots s
+                    INNER JOIN (
+                        SELECT LOWER(addr) AS laddr, MAX(ts) AS max_ts
+                        FROM snapshots
+                        WHERE LOWER(addr) IN ({placeholders})
+                        GROUP BY LOWER(addr)
+                    ) m ON LOWER(s.addr) = m.laddr AND s.ts = m.max_ts
+                    """,
+                    tuple(still_missing),
+                ).fetchall()
+                found_fb: dict[str, dict[str, Any]] = {}
+                for r in fallback_rows:
+                    a = str(r["addr"] or "").lower()
+                    found_fb[a] = {"addr": a, "ts": r["ts"], "payload": r["payload"]}
+                for a in still_missing:
+                    if a in found_fb:
+                        snaps_by_addr[a] = found_fb[a]
+                        dormant_cache[a] = {"ts": found_fb[a]["ts"], "payload": found_fb[a]["payload"], "cached_ts": now}
+                    else:
+                        dormant_cache[a] = {"ts": None, "payload": None, "cached_ts": now}
+
+        category_counts: dict[str, int] = collections.Counter()
+        active_cnt = 0
+        wake_cnt = 0
+        silent_cnt = 0
+        recent_7d_cnt = 0
 
         for w in wallets_cfg:
             addr = str(w.get("addr", "")).lower()
@@ -633,7 +796,34 @@ def export_whales(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], l
             long_usd = 0.0
             short_usd = 0.0
             total_upnl = 0.0
-            is_active_trader = w.get("mode") != "silent"
+            mode_str = str(w.get("mode") or "normal").strip().lower()
+            is_active_trader = mode_str != "silent"
+            category = _infer_whale_category(w)
+            tags = [str(t).strip() for t in (w.get("tags") or []) if str(t).strip()]
+            x_handle = str(w.get("x_handle") or "").strip().lstrip("@") or None
+            source_str = str(w.get("source") or "").strip() or None
+            last_fill_ts = kv_last_fill.get(addr)
+
+            if mode_str == "silent":
+                silent_cnt += 1
+                activity_status = "archived"
+            elif mode_str == "wake":
+                wake_cnt += 1
+                activity_status = "active" if (last_fill_ts and (now - last_fill_ts) <= 7 * 86400) else "dormant"
+            else:
+                active_cnt += 1
+                if last_fill_ts and (now - last_fill_ts) <= 7 * 86400:
+                    activity_status = "active"
+                elif last_fill_ts and (now - last_fill_ts) <= 30 * 86400:
+                    activity_status = "recent"
+                elif raw_positions:
+                    activity_status = "recent"
+                else:
+                    activity_status = "dormant"
+
+            if last_fill_ts and (now - last_fill_ts) <= 7 * 86400 and mode_str != "silent":
+                recent_7d_cnt += 1
+            category_counts[category] += 1
 
             for coin, pos in raw_positions.items():
                 if not isinstance(pos, dict):
@@ -680,7 +870,15 @@ def export_whales(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], l
                     else:
                         entry["shortCount"] += 1
                         entry["shortNotionalUsd"] += notional
-                    entry["whales"].append({"alias": alias, "side": side, "notionalUsd": round(notional, 2), "role": str(w.get("role") or "")})
+                    entry["whales"].append(
+                        {
+                            "alias": alias,
+                            "side": side,
+                            "notionalUsd": round(notional, 2),
+                            "role": str(w.get("role") or ""),
+                            "category": category,
+                        }
+                    )
 
             positions_list.sort(key=lambda item: item["notionalUsd"], reverse=True)
             whales_out.append(
@@ -689,13 +887,21 @@ def export_whales(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], l
                     "address": addr,
                     "shortAddress": short_addr(addr),
                     "role": str(w.get("role") or w.get("purpose") or "tracked"),
-                    "mode": str(w.get("mode") or "active"),
+                    "category": category,
+                    "tags": tags,
+                    "xHandle": x_handle,
+                    "source": source_str,
+                    "mode": mode_str,
+                    "activityStatus": activity_status,
                     "note": str(w.get("note") or ""),
                     "everyMin": int(w.get("every_min") or 10),
                     "suppressMin": int(w.get("suppress_min") or 30),
                     "minDeltaUsd": safe_float(w.get("min_delta_usd")),
                     "updatedAt": iso_from_ts(ts),
                     "updatedTs": ts,
+                    "lastFillAt": iso_from_ts(last_fill_ts),
+                    "lastFillTs": last_fill_ts,
+                    "checkedAt": iso_from_ts(kv_checked.get(addr)),
                     "accountValueUsd": round(safe_float(payload.get("account_value")), 2),
                     "positionCount": len(positions_list),
                     "longNotionalUsd": round(long_usd, 2),
@@ -706,47 +912,166 @@ def export_whales(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], l
                 }
             )
 
-        # Recent fills (top 120, skipping dust < $500 if plenty exist, or just latest 120)
-        fill_rows = con.execute(
-            "SELECT tid, addr, ts, coin, dir, sz, px, pnl, fee FROM fills ORDER BY ts DESC LIMIT 160"
-        ).fetchall()
-        for r in fill_rows[:120]:
+        # Keep active & famous traders first, wake next, silent archived last
+        mode_order = {"normal": 0, "active": 0, "wake": 1, "silent": 2}
+        whales_out.sort(
+            key=lambda x: (
+                mode_order.get(x["mode"], 0),
+                0 if x["activityStatus"] == "active" else 1 if x["activityStatus"] == "recent" else 2,
+                -x["accountValueUsd"],
+            )
+        )
+
+        # 3. Recent fills + significant timeline fills (fast indexed path OR tmpfs-cached unindexed fallback)
+        cutoff_120d = now - 120 * 86400
+        has_fills_ts_idx = has_table_index(con, "fills", "(ts")
+        max_kv_fill_ts = max(kv_last_fill.values(), default=0.0)
+        fills_cache = cache.get("whales_fills") if isinstance(cache, dict) else None
+        raw_recent_rows: list[dict[str, Any]] = []
+        raw_big_rows: list[dict[str, Any]] = []
+
+        if has_fills_ts_idx:
+            # Indexed path: recent fills take <1ms; big_fills uses incremental delta via ix_fills_ts (<2ms steady-state)
+            max_ts_raw = con.execute("SELECT MAX(ts) FROM fills").fetchone()[0]
+            cutoff_db = int(cutoff_120d * 1000) if (max_ts_raw and float(max_ts_raw) > 1e11) else int(cutoff_120d)
+            for r in con.execute(
+                "SELECT tid, addr, ts, coin, dir, sz, px, pnl, fee FROM fills ORDER BY ts DESC LIMIT 180"
+            ).fetchall():
+                raw_recent_rows.append(dict(r))
+
+            big_cache = cache.get("whales_big_fills") if isinstance(cache, dict) else None
+            can_delta_big = (
+                isinstance(big_cache, dict)
+                and big_cache.get("max_ts_raw") is not None
+                and isinstance(big_cache.get("rows"), list)
+                and (now - safe_float(big_cache.get("full_ts"))) < 1800
+            )
+            if can_delta_big and max_ts_raw is not None:
+                prev_max_ts = big_cache["max_ts_raw"]
+                raw_big_rows = list(big_cache["rows"])
+                if float(max_ts_raw) > float(prev_max_ts):
+                    delta_rows = [
+                        dict(r)
+                        for r in con.execute(
+                            """
+                            SELECT tid, addr, ts, coin, dir, sz, px, pnl
+                            FROM fills
+                            WHERE ts > ? AND (ABS(sz * px) >= 150000 OR ABS(pnl) >= 15000)
+                            ORDER BY ts DESC LIMIT 200
+                            """,
+                            (prev_max_ts,),
+                        ).fetchall()
+                    ]
+                    if delta_rows:
+                        seen_tids = {int(b["tid"]) for b in raw_big_rows if "tid" in b}
+                        fresh = [r for r in delta_rows if int(r["tid"]) not in seen_tids]
+                        raw_big_rows = (fresh + raw_big_rows)[:800]
+                if isinstance(cache, dict):
+                    cache["whales_big_fills"] = {
+                        "max_ts_raw": max_ts_raw,
+                        "full_ts": safe_float(big_cache.get("full_ts"), now),
+                        "rows": raw_big_rows,
+                    }
+            else:
+                for r in con.execute(
+                    """
+                    SELECT tid, addr, ts, coin, dir, sz, px, pnl
+                    FROM fills
+                    WHERE ts >= ? AND (ABS(sz * px) >= 150000 OR ABS(pnl) >= 15000)
+                    ORDER BY ts DESC LIMIT 800
+                    """,
+                    (cutoff_db,),
+                ).fetchall():
+                    raw_big_rows.append(dict(r))
+                if isinstance(cache, dict) and max_ts_raw is not None:
+                    cache["whales_big_fills"] = {
+                        "max_ts_raw": max_ts_raw,
+                        "full_ts": now,
+                        "rows": raw_big_rows,
+                    }
+        else:
+            # Unindexed 400MB fallback: avoid 2x full-table microSD scans every 60s
+            cache_valid_recent = (
+                isinstance(fills_cache, dict)
+                and fills_cache.get("max_kv_fill_ts") == max_kv_fill_ts
+                and (now - safe_float(fills_cache.get("recent_ts"))) < 600
+                and isinstance(fills_cache.get("recent_rows"), list)
+            )
+            cache_valid_big = (
+                isinstance(fills_cache, dict)
+                and (now - safe_float(fills_cache.get("big_ts"))) < 900
+                and isinstance(fills_cache.get("big_rows"), list)
+            )
+            if cache_valid_recent:
+                raw_recent_rows = fills_cache["recent_rows"]
+            else:
+                for r in con.execute(
+                    "SELECT tid, addr, ts, coin, dir, sz, px, pnl, fee FROM fills ORDER BY ts DESC LIMIT 180"
+                ).fetchall():
+                    raw_recent_rows.append(dict(r))
+
+            if cache_valid_big:
+                raw_big_rows = list(fills_cache["big_rows"])
+                # Merge any brand-new large fills from raw_recent_rows immediately
+                seen_big_tids = {int(b["tid"]) for b in raw_big_rows if "tid" in b}
+                new_big = [
+                    r
+                    for r in raw_recent_rows
+                    if int(r["tid"]) not in seen_big_tids
+                    and (abs(safe_float(r["sz"]) * safe_float(r["px"])) >= 150000 or abs(safe_float(r["pnl"])) >= 15000)
+                ]
+                if new_big:
+                    raw_big_rows = (new_big + raw_big_rows)[:800]
+            else:
+                for r in con.execute(
+                    """
+                    SELECT tid, addr, ts, coin, dir, sz, px, pnl
+                    FROM fills
+                    WHERE ABS(sz * px) >= 150000 OR ABS(pnl) >= 15000
+                    ORDER BY ts DESC LIMIT 800
+                    """
+                ).fetchall():
+                    raw_big_rows.append(dict(r))
+
+            if isinstance(cache, dict):
+                cache["whales_fills"] = {
+                    "max_kv_fill_ts": max_kv_fill_ts,
+                    "recent_ts": safe_float(fills_cache.get("recent_ts"), now) if cache_valid_recent else now,
+                    "big_ts": safe_float(fills_cache.get("big_ts"), now) if cache_valid_big else now,
+                    "recent_rows": raw_recent_rows,
+                    "big_rows": raw_big_rows,
+                }
+
+        for r in raw_recent_rows[:160]:
             fts = normalize_ts(r["ts"])
             addr = str(r["addr"] or "").lower()
-            alias = str(by_addr.get(addr, {}).get("alias") or short_addr(addr))
+            w_meta = by_addr.get(addr, {})
+            alias = str(w_meta.get("alias") or short_addr(addr))
             sz = safe_float(r["sz"])
             px = safe_float(r["px"])
             notional = abs(sz * px)
             pnl = safe_float(r["pnl"])
-            item = {
-                "tid": int(r["tid"]),
-                "alias": alias,
-                "address": short_addr(addr),
-                "ts": fts,
-                "time": iso_from_ts(fts),
-                "coin": str(r["coin"]),
-                "dir": str(r["dir"]),
-                "size": round(sz, 6),
-                "price": round(px, 6),
-                "notionalUsd": round(notional, 2),
-                "realizedPnlUsd": round(pnl, 2),
-                "feeUsd": round(safe_float(r["fee"]), 4),
-            }
-            recent_fills.append(item)
+            recent_fills.append(
+                {
+                    "tid": int(r["tid"]),
+                    "alias": alias,
+                    "address": short_addr(addr),
+                    "category": _infer_whale_category(w_meta) if w_meta else "whale",
+                    "ts": fts,
+                    "time": iso_from_ts(fts),
+                    "coin": str(r["coin"]),
+                    "dir": str(r["dir"]),
+                    "size": round(sz, 6),
+                    "price": round(px, 6),
+                    "notionalUsd": round(notional, 2),
+                    "realizedPnlUsd": round(pnl, 2),
+                    "feeUsd": round(safe_float(r.get("fee")), 4),
+                }
+            )
 
-        # Significant fills across history (>= $150k or |pnl| >= $15k, bucketed per 6h per whale+coin)
-        cutoff_120d = now_ts() - 120 * 86400
-        big_fills = con.execute(
-            """
-            SELECT tid, addr, ts, coin, dir, sz, px, pnl
-            FROM fills
-            WHERE ABS(sz * px) >= 150000 OR ABS(pnl) >= 15000
-            ORDER BY ts DESC LIMIT 800
-            """
-        ).fetchall()
         fill_buckets: set[tuple[str, str, int]] = set()
         fill_events_added = 0
-        for r in big_fills:
+        for r in raw_big_rows:
             fts = normalize_ts(r["ts"])
             if not fts or fts < cutoff_120d:
                 continue
@@ -842,11 +1167,19 @@ def export_whales(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], l
         ),
         key=lambda x: x["longNotionalUsd"] + x["shortNotionalUsd"],
         reverse=True,
-    )[:20]
+    )[:25]
 
     return (
         {
             "available": True,
+            "summary": {
+                "totalCount": len(whales_out),
+                "activeCount": active_cnt,
+                "wakeCount": wake_cnt,
+                "silentCount": silent_cnt,
+                "recentActive7dCount": recent_7d_cnt,
+                "categoryCounts": dict(category_counts),
+            },
             "whales": whales_out,
             "consensus": consensus_list,
             "recentFills": recent_fills,
@@ -1066,7 +1399,7 @@ def export_opportunities(sm_root: Path) -> tuple[dict[str, Any], list[dict[str, 
     )
 
 
-def export_tape_pool(sm_root: Path) -> tuple[dict[str, Any], float | None]:
+def export_tape_pool(sm_root: Path, cache: dict[str, Any] | None = None) -> tuple[dict[str, Any], float | None]:
     reported = load_json_file(sm_root / "pool_reported.json", {})
     reported_map = {str(k).lower(): normalize_ts(v) for k, v in reported.items()} if isinstance(reported, dict) else {}
 
@@ -1074,15 +1407,59 @@ def export_tape_pool(sm_root: Path) -> tuple[dict[str, Any], float | None]:
     if con is None:
         return {"available": False, "stats": {}, "byCoin": [], "whaleFlow": [], "topAddresses": [], "reportedCandidates": []}, None
 
+    now = now_ts()
     latest_trade_ts: float | None = None
     try:
         kv = {str(r["k"]): str(r["v"]) for r in con.execute("SELECT k, v FROM kv")}
-        trade_stats = con.execute("SELECT COUNT(*) AS n, MAX(ts) AS max_ts, MIN(ts) AS min_ts, COALESCE(SUM(notional), 0) AS vol FROM trades").fetchone()
+        # Fast index-only count + min/max ts (~7ms vs 6000ms full 329MB table scan!)
+        trade_count = int(con.execute("SELECT COUNT(*) FROM trades").fetchone()[0])
+        min_max_row = con.execute("SELECT (SELECT MIN(ts) FROM trades) AS min_ts, (SELECT MAX(ts) FROM trades) AS max_ts").fetchone()
+        min_raw_ts = min_max_row["min_ts"]
+        max_raw_ts = min_max_row["max_ts"]
+        latest_trade_ts = normalize_ts(max_raw_ts)
+
+        # Incremental exact total_vol using ix_trades_ts + tmpfs cache (recomputed full every 30m or if min_ts shifts)
+        tv_cache = cache.get("tape_vol") if isinstance(cache, dict) else None
+        total_vol = 0.0
+        if max_raw_ts is not None:
+            can_use_cache = (
+                isinstance(tv_cache, dict)
+                and tv_cache.get("min_raw_ts") == min_raw_ts
+                and tv_cache.get("base_cutoff_raw") is not None
+                and float(tv_cache["base_cutoff_raw"]) <= float(max_raw_ts)
+                and (now - safe_float(tv_cache.get("computed_ts"))) < 1800
+            )
+            if can_use_cache:
+                tail_vol = safe_float(
+                    con.execute(
+                        "SELECT COALESCE(SUM(notional), 0) FROM trades WHERE ts > ?",
+                        (tv_cache["base_cutoff_raw"],),
+                    ).fetchone()[0]
+                )
+                total_vol = safe_float(tv_cache.get("base_vol")) + tail_vol
+            else:
+                # 10s safety lag behind max_ts so out-of-order WS ticks aren't double-counted
+                lag = 10_000 if float(max_raw_ts) > 1e11 else 10
+                base_cutoff_raw = type(max_raw_ts)(max(0, max_raw_ts - lag))
+                vol_row = con.execute(
+                    "SELECT COALESCE(SUM(CASE WHEN ts <= ? THEN notional ELSE 0 END), 0) AS base_vol, "
+                    "COALESCE(SUM(notional), 0) AS total_vol FROM trades",
+                    (base_cutoff_raw,),
+                ).fetchone()
+                base_vol = safe_float(vol_row["base_vol"])
+                total_vol = safe_float(vol_row["total_vol"])
+                if isinstance(cache, dict):
+                    cache["tape_vol"] = {
+                        "min_raw_ts": min_raw_ts,
+                        "base_cutoff_raw": base_cutoff_raw,
+                        "base_vol": base_vol,
+                        "computed_ts": now,
+                    }
+
         flow_count = int(con.execute("SELECT COUNT(*) FROM flow").fetchone()[0])
         seen_count = int(con.execute("SELECT COUNT(*) FROM seen").fetchone()[0])
-        latest_trade_ts = normalize_ts(trade_stats["max_ts"])
 
-        cutoff_24h = (now_ts() - 86400)
+        cutoff_24h = (now - 86400)
         by_coin_rows = con.execute(
             """
             SELECT coin, COUNT(*) AS trades_24h, COALESCE(SUM(notional), 0) AS volume_24h,
@@ -1172,8 +1549,8 @@ def export_tape_pool(sm_root: Path) -> tuple[dict[str, Any], float | None]:
         {
             "available": True,
             "stats": {
-                "tradeCount": int(trade_stats["n"] or 0),
-                "totalVolumeUsd": round(safe_float(trade_stats["vol"]), 2),
+                "tradeCount": trade_count,
+                "totalVolumeUsd": round(total_vol, 2),
                 "flowCount": flow_count,
                 "seenAddresses": seen_count,
                 "reportedCount": len(reported_candidates),
@@ -1190,41 +1567,227 @@ def export_tape_pool(sm_root: Path) -> tuple[dict[str, Any], float | None]:
     )
 
 
-def export_traders(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], float | None]:
-    okx_meta = {str(item.get("code")): item for item in cfg.get("okx_watchlist", []) if isinstance(item, dict)}
+def export_traders(
+    sm_root: Path,
+    cfg: dict[str, Any],
+    cache: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], float | None]:
+    okx_meta = {str(item.get("code")): item for item in cfg.get("okx_watchlist", []) if isinstance(item, dict) and item.get("code")}
+    primary_pid = str(cfg.get("binance_portfolio_id") or "").strip()
+
+    # Build unified Binance watchlist preserving backward compatibility with top-level binance_portfolio_id
+    bn_specs: list[dict[str, Any]] = []
+    seen_pids: set[str] = set()
+    for raw_b in cfg.get("binance_watchlist", []) or []:
+        if not isinstance(raw_b, dict):
+            continue
+        pid = str(raw_b.get("portfolio_id") or raw_b.get("id") or "").strip()
+        if not pid or pid in seen_pids:
+            continue
+        seen_pids.add(pid)
+        is_primary = bool(raw_b.get("primary")) or (bool(primary_pid) and pid == primary_pid)
+        bn_specs.append(
+            {
+                "portfolio_id": pid,
+                "alias": str(raw_b.get("alias") or raw_b.get("nickname") or (cfg.get("nickname") if is_primary else pid[:8])),
+                "note": str(raw_b.get("note") or ""),
+                "category": str(raw_b.get("category") or ("famous_trader" if is_primary else "binance_lead")),
+                "tags": [str(t).strip() for t in (raw_b.get("tags") or []) if str(t).strip()],
+                "url": str(raw_b.get("url") or (cfg.get("binance_url") if is_primary else f"https://www.binance.com/zh-CN/copy-trading/lead-details/{pid}")),
+                "mode": str(raw_b.get("mode") or "normal").strip().lower(),
+                "is_primary": is_primary,
+                "kind": "binance" if is_primary else f"binance:{pid}",
+            }
+        )
+    if primary_pid and primary_pid not in seen_pids:
+        bn_specs.insert(
+            0,
+            {
+                "portfolio_id": primary_pid,
+                "alias": str(cfg.get("nickname") or "熬鹰资本"),
+                "note": "主监控币安带单员",
+                "category": "famous_trader",
+                "tags": ["主线追踪"],
+                "url": str(cfg.get("binance_url") or f"https://www.binance.com/zh-CN/copy-trading/lead-details/{primary_pid}"),
+                "mode": "normal",
+                "is_primary": True,
+                "kind": "binance",
+            },
+        )
+    elif not bn_specs:
+        bn_specs.append(
+            {
+                "portfolio_id": primary_pid or "primary",
+                "alias": str(cfg.get("nickname") or "熬鹰资本"),
+                "note": "",
+                "category": "famous_trader",
+                "tags": [],
+                "url": str(cfg.get("binance_url") or ""),
+                "mode": "normal",
+                "is_primary": True,
+                "kind": "binance",
+            }
+        )
+
     con = open_ro_db(sm_root / "aoying.db")
     if con is None:
-        return {"available": False, "binanceLead": None, "okxTraders": [], "recentCloses": [], "posts": []}, [], None
+        return {
+            "available": False,
+            "summary": {
+                "binanceCount": 0,
+                "okxCount": 0,
+                "binanceWithPositions": 0,
+                "okxWithPositions": 0,
+                "totalTrackedTraders": 0,
+                "recentClosesCount": 0,
+            },
+            "binanceLead": None,
+            "binanceTraders": [],
+            "okxTraders": [],
+            "recentCloses": [],
+            "posts": [],
+        }, [], None
 
+    now = now_ts()
     latest_ts: float | None = None
     binance_lead: dict[str, Any] | None = None
+    binance_traders: list[dict[str, Any]] = []
     okx_traders: list[dict[str, Any]] = []
     recent_closes: list[dict[str, Any]] = []
     posts: list[dict[str, Any]] = []
     timeline_events: list[dict[str, Any]] = []
 
     try:
-        # Binance lead latest + AUM sparkline
-        bn_row = con.execute("SELECT ts, payload FROM snapshots WHERE kind = 'binance' ORDER BY ts DESC LIMIT 1").fetchone()
-        if bn_row:
-            bn_ts = normalize_ts(bn_row["ts"])
-            latest_ts = bn_ts
-            bn_payload = json.loads(bn_row["payload"])
-            spark_rows = con.execute("SELECT ts, payload FROM snapshots WHERE kind = 'binance' ORDER BY ts DESC LIMIT 48").fetchall()
+        # Collect latest snapshot per kind (+ up to 48 history points per binance kind) without N full-table scans
+        needed_bn_kinds: set[str] = set()
+        for spec in bn_specs:
+            needed_bn_kinds.add(spec["kind"])
+            if spec["is_primary"] and spec["portfolio_id"]:
+                needed_bn_kinds.add(f"binance:{spec['portfolio_id']}")
+        needed_okx_kinds = {f"okx:{code}" for code in okx_meta}
+        all_needed_kinds = needed_bn_kinds | needed_okx_kinds
+
+        latest_by_kind: dict[str, tuple[Any, str]] = {}
+        bn_history_by_kind: dict[str, list[tuple[Any, str]]] = collections.defaultdict(list)
+        has_kind_idx = has_table_index(con, "snapshots", "(kind")
+
+        if has_kind_idx:
+            for k in needed_bn_kinds:
+                rows = con.execute(
+                    "SELECT ts, payload FROM snapshots WHERE kind = ? ORDER BY ts DESC LIMIT 48",
+                    (k,),
+                ).fetchall()
+                if rows:
+                    latest_by_kind[k] = (rows[0]["ts"], str(rows[0]["payload"]))
+                    bn_history_by_kind[k] = [(r["ts"], str(r["payload"])) for r in rows]
+            for k in needed_okx_kinds:
+                row = con.execute(
+                    "SELECT ts, payload FROM snapshots WHERE kind = ? ORDER BY ts DESC LIMIT 1",
+                    (k,),
+                ).fetchone()
+                if row:
+                    latest_by_kind[k] = (row["ts"], str(row["payload"]))
+        else:
+            # Fast single tail read by rowid (~5-15ms) covers all actively polled traders
+            tail_rows = con.execute(
+                "SELECT ts, kind, payload FROM snapshots ORDER BY rowid DESC LIMIT 4000"
+            ).fetchall()
+            for r in tail_rows:
+                k = str(r["kind"] or "")
+                if k not in all_needed_kinds:
+                    continue
+                if k not in latest_by_kind:
+                    latest_by_kind[k] = (r["ts"], str(r["payload"]))
+                if k in needed_bn_kinds and len(bn_history_by_kind[k]) < 48:
+                    bn_history_by_kind[k].append((r["ts"], str(r["payload"])))
+
+            missing_kinds = [k for k in all_needed_kinds if k not in latest_by_kind]
+            if missing_kinds:
+                miss_cache = cache.setdefault("traders_missing_kinds", {}) if isinstance(cache, dict) else {}
+                to_query = [k for k in missing_kinds if (now - safe_float(miss_cache.get(k))) >= 300]
+                if to_query:
+                    placeholders = ",".join("?" for _ in to_query)
+                    fb_rows = con.execute(
+                        f"""
+                        SELECT s.kind, s.ts, s.payload
+                        FROM snapshots s
+                        INNER JOIN (
+                            SELECT kind, MAX(ts) AS max_ts
+                            FROM snapshots
+                            WHERE kind IN ({placeholders})
+                            GROUP BY kind
+                        ) m ON s.kind = m.kind AND s.ts = m.max_ts
+                        """,
+                        tuple(to_query),
+                    ).fetchall()
+                    found_fb = set()
+                    for r in fb_rows:
+                        k = str(r["kind"])
+                        latest_by_kind[k] = (r["ts"], str(r["payload"]))
+                        if k in needed_bn_kinds and not bn_history_by_kind[k]:
+                            bn_history_by_kind[k].append((r["ts"], str(r["payload"])))
+                        found_fb.add(k)
+                        miss_cache.pop(k, None)
+                    for k in to_query:
+                        if k not in found_fb:
+                            miss_cache[k] = now
+
+        # Build Binance lead traders list + backward-compatible primary binanceLead
+        for spec in bn_specs:
+            kind_used = spec["kind"]
+            snap = latest_by_kind.get(kind_used)
+            if snap is None and spec["is_primary"] and spec["portfolio_id"]:
+                alt_kind = f"binance:{spec['portfolio_id']}"
+                if alt_kind in latest_by_kind:
+                    kind_used = alt_kind
+                    snap = latest_by_kind[alt_kind]
+            if snap is None:
+                continue
+            bn_ts = normalize_ts(snap[0])
+            if bn_ts and (latest_ts is None or bn_ts > latest_ts):
+                latest_ts = bn_ts
+            try:
+                bn_payload = json.loads(snap[1])
+            except ValueError:
+                continue
+            if not isinstance(bn_payload, dict):
+                continue
+
+            spark_rows = bn_history_by_kind.get(kind_used, [])
             aum_spark: list[float] = []
-            for sr in reversed(spark_rows):
+            for _, sp_raw in reversed(spark_rows):
                 try:
-                    sp = json.loads(sr["payload"])
+                    sp = json.loads(sp_raw)
                     val = safe_float(sp.get("aum"), -1)
                     if val > 0:
                         aum_spark.append(round(val, 2))
                 except ValueError:
                     continue
-            binance_lead = {
-                "nickname": str(bn_payload.get("nickname") or cfg.get("nickname") or "熬鹰资本"),
+
+            positions = _normalize_binance_positions(bn_payload.get("positions"))
+            last_trade_ts = normalize_ts(bn_payload.get("last_trade_time"))
+            raw_alloc = bn_payload.get("alloc")
+            alloc_clean = (
+                {str(k): round(safe_float(v), 2) for k, v in raw_alloc.items() if safe_float(v) > 0}
+                if isinstance(raw_alloc, dict)
+                else {}
+            )
+            entry = {
+                "portfolioId": str(bn_payload.get("portfolio_id") or spec["portfolio_id"]),
+                "alias": spec["alias"],
+                "nickname": str(bn_payload.get("nickname") or spec["alias"]),
                 "badge": str(bn_payload.get("badge") or ""),
+                "note": spec["note"],
+                "category": spec["category"],
+                "tags": spec["tags"],
+                "url": spec["url"],
+                "mode": spec["mode"],
+                "isPrimary": spec["is_primary"],
+                "status": str(bn_payload.get("status") or "ACTIVE"),
                 "updatedAt": iso_from_ts(bn_ts),
                 "updatedTs": bn_ts,
+                "lastTradeAt": iso_from_ts(last_trade_ts),
+                "lastTradeTs": last_trade_ts,
                 "aumUsd": round(safe_float(bn_payload.get("aum")), 2),
                 "copyAumUsd": round(safe_float(bn_payload.get("copy_aum")), 2),
                 "marginUsd": round(safe_float(bn_payload.get("margin")), 2),
@@ -1236,20 +1799,32 @@ def export_traders(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], 
                 "sharpe": round(safe_float(bn_payload.get("sharpe")), 2),
                 "perf7": bn_payload.get("perf7") or {},
                 "perf30": bn_payload.get("perf30") or {},
+                "alloc": alloc_clean,
+                "positionCount": len(positions),
+                "positions": positions,
                 "aumSpark": aum_spark[-30:],
             }
+            binance_traders.append(entry)
+            if spec["is_primary"] and binance_lead is None:
+                binance_lead = entry
+
+        if binance_lead is None and binance_traders:
+            binance_lead = binance_traders[0]
+
+        # Keep primary first, then sort secondary Binance leads by AUM desc
+        binance_traders.sort(key=lambda t: (0 if t["isPrimary"] else 1, -t["aumUsd"]))
 
         # OKX traders
         for code, meta in okx_meta.items():
             kind = f"okx:{code}"
-            row = con.execute("SELECT ts, payload FROM snapshots WHERE kind = ? ORDER BY ts DESC LIMIT 1", (kind,)).fetchone()
-            ts = normalize_ts(row["ts"]) if row else None
+            snap = latest_by_kind.get(kind)
+            ts = normalize_ts(snap[0]) if snap else None
             if ts and (latest_ts is None or ts > latest_ts):
                 latest_ts = ts
             raw_pos = []
-            if row and row["payload"]:
+            if snap and snap[1]:
                 try:
-                    raw_pos = json.loads(row["payload"])
+                    raw_pos = json.loads(snap[1])
                 except ValueError:
                     raw_pos = []
             positions = []
@@ -1264,7 +1839,7 @@ def export_traders(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], 
                 total_upl += upl
                 positions.append(
                     {
-                        "instId": str(p.get("instId") or ""),
+                        "instId": str(p.get("instId") or "").strip() or "隐藏标的",
                         "posSide": str(p.get("posSide") or "net"),
                         "leverage": safe_float(p.get("lever")),
                         "marginUsd": round(margin, 2),
@@ -1280,6 +1855,10 @@ def export_traders(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], 
                     "code": code,
                     "alias": str(meta.get("alias") or code[:8]),
                     "note": str(meta.get("note") or ""),
+                    "category": str(meta.get("category") or "copy_trader"),
+                    "tags": [str(t).strip() for t in (meta.get("tags") or []) if str(t).strip()],
+                    "mode": str(meta.get("mode") or "normal").strip().lower(),
+                    "url": str(meta.get("url") or f"https://www.okx.com/copy-trading/account/{code}"),
                     "updatedAt": iso_from_ts(ts),
                     "updatedTs": ts,
                     "positionCount": len(positions),
@@ -1289,9 +1868,11 @@ def export_traders(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], 
                 }
             )
 
-        # Recent OKX closes
+        okx_traders.sort(key=lambda t: (0 if t["positionCount"] > 0 else 1, -t["totalMarginUsd"], t["alias"]))
+
+        # Recent OKX closes (bumped 50 -> 100 for expanded OKX watchlist)
         close_rows = con.execute(
-            "SELECT sub_pos_id, code, inst_id, close_time, pnl, pnl_ratio FROM okx_closes ORDER BY close_time DESC LIMIT 50"
+            "SELECT sub_pos_id, code, inst_id, close_time, pnl, pnl_ratio FROM okx_closes ORDER BY close_time DESC LIMIT 100"
         ).fetchall()
         for r in close_rows:
             cts = normalize_ts(r["close_time"])
@@ -1313,7 +1894,7 @@ def export_traders(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], 
                     "pnlRatioPct": round(ratio, 2),
                 }
             )
-            if abs(pnl) >= 300 and len(timeline_events) < 40:
+            if abs(pnl) >= 300 and len(timeline_events) < 60:
                 sym = str(r["inst_id"]).split("-")[0]
                 timeline_events.append(
                     {
@@ -1353,7 +1934,16 @@ def export_traders(sm_root: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], 
     return (
         {
             "available": True,
+            "summary": {
+                "binanceCount": len(binance_traders),
+                "okxCount": len(okx_traders),
+                "binanceWithPositions": sum(1 for t in binance_traders if t["positionCount"] > 0),
+                "okxWithPositions": sum(1 for t in okx_traders if t["positionCount"] > 0),
+                "totalTrackedTraders": len(binance_traders) + len(okx_traders),
+                "recentClosesCount": len(recent_closes),
+            },
             "binanceLead": binance_lead,
+            "binanceTraders": binance_traders,
             "okxTraders": okx_traders,
             "recentCloses": recent_closes,
             "posts": posts,
@@ -1370,13 +1960,44 @@ def export_intel(
     intel_db_path: Path | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], float | None]:
     urgent_keywords = [str(k).lower() for k in cfg.get("x_render", {}).get("urgent_keywords", [])]
+    x_src_meta: dict[str, dict[str, Any]] = {}
+    for xs in cfg.get("x_sources", []) or []:
+        if not isinstance(xs, dict):
+            continue
+        meta_entry = {
+            "category": str(xs.get("category") or "onchain_intel").strip().lower(),
+            "tags": [str(t).strip() for t in (xs.get("tags") or []) if str(t).strip()],
+            "note": str(xs.get("note") or ""),
+        }
+        for key_field in ("name", "handle"):
+            kv_s = str(xs.get(key_field) or "").strip().lower().lstrip("@")
+            if kv_s:
+                x_src_meta[kv_s] = meta_entry
+
     items: list[dict[str, Any]] = []
     source_stats: dict[str, dict[str, Any]] = {}
     latest_intel_ts: float | None = None
     adapters_out: list[dict[str, Any]] = []
 
-    def register_source(name: str, channel: str, ts: float | None) -> None:
-        st = source_stats.setdefault(name, {"source": name, "channel": channel, "count": 0, "latestTs": None, "latestAt": None})
+    def register_source(
+        name: str,
+        channel: str,
+        ts: float | None,
+        source_category: str | None = None,
+        source_tags: list[str] | None = None,
+    ) -> None:
+        st = source_stats.setdefault(
+            name,
+            {
+                "source": name,
+                "channel": channel,
+                "category": source_category or channel,
+                "tags": list(source_tags or []),
+                "count": 0,
+                "latestTs": None,
+                "latestAt": None,
+            },
+        )
         st["count"] += 1
         if ts and (st["latestTs"] is None or ts > st["latestTs"]):
             st["latestTs"] = ts
@@ -1450,11 +2071,31 @@ def export_intel(
             finally:
                 icon.close()
 
-    # 2. wallets.db x_posts (on-chain X monitors)
+    # 2. wallets.db x_posts (on-chain X monitors + famous/viral trader feeds)
     wcon = open_ro_db(sm_root / "wallets.db")
     if wcon is not None:
         try:
-            rows = wcon.execute("SELECT key, source, handle, ts, text, url FROM x_posts ORDER BY ts DESC LIMIT 120").fetchall()
+            rows = list(wcon.execute("SELECT key, source, handle, ts, text, url FROM x_posts ORDER BY ts DESC LIMIT 200").fetchall())
+            seen_x_keys = {str(r["key"]) for r in rows}
+            viral_names = [str(xs.get("name") or "") for xs in (cfg.get("x_sources") or []) if isinstance(xs, dict) and str(xs.get("category") or "").lower() == "viral_trader" and xs.get("name")]
+            viral_handles = [str(xs.get("handle") or "").lstrip("@") for xs in (cfg.get("x_sources") or []) if isinstance(xs, dict) and str(xs.get("category") or "").lower() == "viral_trader" and xs.get("handle")]
+            if viral_names or viral_handles:
+                clauses = []
+                params: list[Any] = []
+                if viral_names:
+                    clauses.append(f"source IN ({','.join('?' for _ in viral_names)})")
+                    params.extend(viral_names)
+                if viral_handles:
+                    clauses.append(f"handle IN ({','.join('?' for _ in viral_handles)})")
+                    params.extend(viral_handles)
+                vrows = wcon.execute(
+                    f"SELECT key, source, handle, ts, text, url FROM x_posts WHERE {' OR '.join(clauses)} ORDER BY ts DESC LIMIT 60",
+                    tuple(params),
+                ).fetchall()
+                for vr in vrows:
+                    if str(vr["key"]) not in seen_x_keys:
+                        seen_x_keys.add(str(vr["key"]))
+                        rows.append(vr)
             for r in rows:
                 ts = normalize_ts(r["ts"])
                 if ts and (latest_intel_ts is None or ts > latest_intel_ts):
@@ -1463,13 +2104,19 @@ def export_intel(
                 lower = text.lower()
                 matched_kw = [kw for kw in urgent_keywords if kw in lower]
                 src = str(r["source"] or r["handle"] or "X")
-                register_source(src, "xmon", ts)
+                handle_str = str(r["handle"] or "")
+                xm = x_src_meta.get(src.strip().lower()) or x_src_meta.get(handle_str.strip().lower().lstrip("@")) or {}
+                src_cat = str(xm.get("category") or "onchain_intel")
+                src_tags = list(xm.get("tags") or [])
+                register_source(src, "xmon", ts, src_cat, src_tags)
                 items.append(
                     {
                         "id": f"x:{r['key']}",
                         "channel": "xmon",
+                        "sourceCategory": src_cat,
+                        "sourceTags": src_tags,
                         "source": src,
-                        "handle": str(r["handle"] or ""),
+                        "handle": handle_str,
                         "ts": ts,
                         "time": iso_from_ts(ts),
                         "text": text[:600],
@@ -1523,7 +2170,12 @@ def export_intel(
             tg_con.close()
 
     items.sort(key=lambda item: item["ts"] or 0, reverse=True)
-    urgent_count = sum(1 for item in items if item["urgent"])
+    # Guarantee viral_trader essays/posts (up to 45) are never evicted by high-frequency news ticks
+    viral_reserved = [i for i in items if i.get("sourceCategory") == "viral_trader"][:45]
+    reserved_ids = {i["id"] for i in viral_reserved}
+    other_items = [i for i in items if i["id"] not in reserved_ids][: max(0, 300 - len(viral_reserved))]
+    items_out = sorted(viral_reserved + other_items, key=lambda item: item["ts"] or 0, reverse=True)
+    urgent_count = sum(1 for item in items_out if item["urgent"])
 
     timeline_events = []
     intel_buckets: set[tuple[str, int]] = set()
@@ -1610,14 +2262,15 @@ def export_intel(
                 "note": feed_note,
             },
             "summary": {
-                "totalItems": len(items),
+                "totalItems": len(items_out),
                 "urgentItems": urgent_count,
                 "activeSources": len(sources_list),
-                "publicNewsItems": sum(1 for i in items if i["channel"] in ("public_news", "commercial_news")),
+                "publicNewsItems": sum(1 for i in items_out if i["channel"] in ("public_news", "commercial_news")),
+                "viralTraderItems": sum(1 for i in items_out if i.get("sourceCategory") == "viral_trader"),
                 "latestAt": iso_from_ts(latest_intel_ts),
             },
             "sources": sources_list,
-            "items": items[:300],
+            "items": items_out,
         },
         timeline_events,
         latest_intel_ts,
@@ -3274,8 +3927,11 @@ def run_export(
     resolved_intel_db = intel_db or (eq_db.parent / "intel_hot.sqlite")
     resolved_es_db = es_db or (eq_db.parent / "event_study.sqlite")
     resolved_sec_db = sec_db or (eq_db.parent / "sec_edgar.sqlite")
+    cache_path = out_dir / ".export_cache.json"
+    raw_cache = load_json_file(cache_path, {})
+    export_cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
 
-    whales_data, whale_events, whale_ts = export_whales(sm_root, cfg)
+    whales_data, whale_events, whale_ts = export_whales(sm_root, cfg, cache=export_cache)
     opp_data, opp_events, market_ts = export_opportunities(sm_root)
     calibration_data = export_calibration_analytics(sm_root)
     # Keep opportunities.calibration enriched with unlocked online analytics for backward compatibility
@@ -3292,8 +3948,8 @@ def run_export(
         "inversionAlert": calibration_data.get("inversionAlert"),
         "v2Calibration": calibration_data.get("v2Calibration"),
     }
-    tape_data, tape_ts = export_tape_pool(sm_root)
-    traders_data, trader_events, traders_ts = export_traders(sm_root, cfg)
+    tape_data, tape_ts = export_tape_pool(sm_root, cache=export_cache)
+    traders_data, trader_events, traders_ts = export_traders(sm_root, cfg, cache=export_cache)
     intel_data, intel_events, intel_ts = export_intel(sm_root, tg_db, cfg, resolved_intel_db)
     event_study_data, es_cat_stats, es_outcomes_by_id = export_event_study(resolved_es_db)
     sec_data, sec_events, sec_ts = export_sec_edgar(resolved_sec_db)
@@ -3349,9 +4005,17 @@ def run_export(
         },
         "topOpportunities": top_opps,
         "whaleSummary": {
+            "totalWhales": len(whales_data["whales"]),
             "activeWhales": sum(1 for w in whales_data["whales"] if w["mode"] != "silent"),
+            "active7dWhales": (whales_data.get("summary") or {}).get("recentActive7dCount", 0),
+            "famousWhales": ((whales_data.get("summary") or {}).get("categoryCounts") or {}).get("famous_trader", 0),
             "totalAccountValueUsd": round(sum(w["accountValueUsd"] for w in whales_data["whales"]), 2),
             "topConsensus": whales_data["consensus"][:6],
+        },
+        "traderSummary": traders_data.get("summary") or {
+            "binanceCount": len(traders_data.get("binanceTraders") or []),
+            "okxCount": len(traders_data.get("okxTraders") or []),
+            "okxWithPositions": sum(1 for t in (traders_data.get("okxTraders") or []) if t.get("positionCount", 0) > 0),
         },
         "intelSummary": intel_data["summary"],
         "dryrunSummary": {
@@ -3393,6 +4057,10 @@ def run_export(
     out_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     for filename, content in files.items():
         atomic_write_json(out_dir / filename, content)
+    try:
+        atomic_write_json(cache_path, export_cache)
+    except OSError:
+        pass
 
     return {
         "status": "ok",

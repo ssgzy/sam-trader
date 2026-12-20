@@ -137,9 +137,9 @@ CRONTAB_CATALOG: list[dict[str, Any]] = [
         "name": "六维评分胜率校准",
         "workstream": "trading_push",
         "log": "calib.log",
-        "max_age_min": 1500,
+        "max_age_min": 300,
         "target": "网页校准台",
-        "desc": "每日 23:40 回看 24h 前评分真实表现",
+        "desc": "每 4 小时 (:40) 回看 24h 前评分真实表现",
     },
     {
         "match": "myrisk.py check",
@@ -197,11 +197,12 @@ SAM_TIMER_META: dict[str, tuple[str, str]] = {
     "sam-dashboard-docker-status.timer": ("Docker 容器状态采集 (15s)", "Sam Trader Web"),
     "sam-okx-risk-export.timer": ("OKX 实盘只读风控采集 (30s)", "Sam Trader Web"),
     "sam-smartmoney-export.timer": ("Smart Money 内存盘融合投影 (60s)", "Sam Trader Web"),
-    "sam-equities-intraday.timer": ("美股 26 标的 + 8 加密 1H 采集 (15m)", "equities.db / 网页端"),
-    "sam-equities-daily.timer": ("美股日线、财报与宏观日历 (08:15)", "equities.db / Timetable"),
+    "sam-equities-intraday.timer": ("26 美股 + 8 港股科技 + 8 加密 1H 采集 (15m)", "equities.db / 网页端"),
+    "sam-sec-edgar.timer": ("SEC EDGAR 美股财报与申报采集 (08:10)", "sec_edgar.sqlite / DuckDB"),
+    "sam-equities-daily.timer": ("26 美股 + 8 港股科技日线、财报与宏观日历 (08:15)", "equities.db / DuckDB / Timetable"),
     "sam-intel-ingestor.timer": ("公共与商业热插拔新闻采集 (15m)", "intel_hot.sqlite / 网页端"),
     "sam-event-study.timer": ("Event Study 量化事件回算 (30m)", "event_study.sqlite / DuckDB"),
-    "sam-research-refresh.timer": ("Phase 4 DuckDB 研究冷库物化 (08:30)", "DuckDB / 网页端"),
+    "sam-research-refresh.timer": ("Phase 4/5B DuckDB 研究冷库物化 (08:30)", "DuckDB live 冷湖 / 网页端"),
     "sam-hermes-workstreams.timer": ("Hermes 工作线全景快照 (30s)", "Sam Trader Web"),
 }
 
@@ -564,7 +565,7 @@ def collect_sam_timers(now_ts: float) -> list[dict[str, Any]]:
         last_ts = float(last_us) / 1e6 if isinstance(last_us, (int, float)) and last_us > 0 else None
         next_min = round((next_ts - now_ts) / 60.0, 1) if next_ts else None
         last_age_min = round(max(0.0, (now_ts - last_ts) / 60.0), 1) if last_ts else None
-        st = "upcoming" if (next_min is not None and 0 <= next_min <= 30 and unit in ("sam-equities-daily.timer", "sam-research-refresh.timer")) else "healthy"
+        st = "upcoming" if (next_min is not None and 0 <= next_min <= 30 and unit in ("sam-sec-edgar.timer", "sam-equities-daily.timer", "sam-research-refresh.timer")) else "healthy"
         tasks.append(
             {
                 "id": f"timer_{unit}",
@@ -773,7 +774,7 @@ def build_workstreams_payload() -> dict[str, Any]:
         ("trading_push", "交易盯盘与风控直推线", "聪明钱 / 巨鲸 / 持仓 15m / 越线风控 (Crontab)", "accent-blue"),
         ("intel_watch", "社群与链上情报监听线", "tg-watch 公开群管信号守护 + 晚间精选汇总", "accent-cyan"),
         ("research_radar", "学术论文与 GitHub 雷达线", "ArXiv / PhD 世界模型 / GitHub 每日早晚报", "accent-purple"),
-        ("finance_sam", "金融早报与 Sam Trader 管道", "金融早报 + 26 美股采集 + Phase 4 DuckDB 刷新", "accent-amber"),
+        ("finance_sam", "金融早报与 Sam Trader 管道", "金融早报 + 26 美股 / 8 港股科技 + SEC EDGAR + Phase 5B live 冷湖", "accent-amber"),
         ("ops_health", "树莓派巡检与静默看门狗线", "每日健康检查 / 每周维护 / 熬鹰链路 15m 巡检", "accent-green"),
         ("live_interactive", "多端实时对话与子代理工作线", "Web 对话 / Discord 协作 / 异步 Subagent", "accent-rose"),
     ]

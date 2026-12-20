@@ -1,0 +1,7 @@
+[Unit]
+Description=Export read-only Hermes 4-layer workstreams snapshot to tmpfs
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /srv/sam-trader/smartmoney-api/bin/export_hermes_workstreams.py
+TimeoutStartSec=15s

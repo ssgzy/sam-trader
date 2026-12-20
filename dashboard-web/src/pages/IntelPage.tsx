@@ -4,7 +4,7 @@ import { formatLocalTime, formatRelative } from "../lib/format";
 import { EmptyState, MetricItem, PageIntro, Panel, RefreshButton, StatusChip } from "../components/Ui";
 import type { IntelData, SmartMoneyEnvelope } from "../types/api";
 
-type ChannelFilter = "all" | "public_news" | "commercial_news" | "xmon" | "tg_watch";
+type ChannelFilter = "all" | "public_news" | "commercial_news" | "xmon" | "viral_trader" | "tg_watch";
 
 export function IntelPage() {
   const [channel, setChannel] = useState<ChannelFilter>("all");
@@ -18,7 +18,11 @@ export function IntelPage() {
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return (data?.items || []).filter((item) => {
-      if (channel !== "all" && item.channel !== channel) return false;
+      if (channel === "viral_trader") {
+        if (item.sourceCategory !== "viral_trader") return false;
+      } else if (channel !== "all" && item.channel !== channel) {
+        return false;
+      }
       if (sourceFilter !== "ALL" && item.source !== sourceFilter) return false;
       if (urgentOnly && !item.urgent) return false;
       if (q && !item.text.toLowerCase().includes(q) && !item.symbols.some((s) => s.toLowerCase().includes(q))) {
@@ -82,6 +86,9 @@ export function IntelPage() {
               </button>
             ) : null}
             <button className={`button ${channel === "xmon" ? "active" : ""}`} onClick={() => setChannel("xmon")}>链上 X 源</button>
+            <button className={`button ${channel === "viral_trader" ? "active" : ""}`} onClick={() => setChannel("viral_trader")}>
+              知名交易员 ({data?.summary.viralTraderItems ?? 0})
+            </button>
             <button className={`button ${channel === "tg_watch" ? "active" : ""}`} onClick={() => setChannel("tg_watch")}>公开社群</button>
             <button className={`button ${urgentOnly ? "active" : ""}`} onClick={() => setUrgentOnly((v) => !v)}>
               仅紧急 ({data?.summary.urgentItems ?? 0})
@@ -116,6 +123,8 @@ export function IntelPage() {
                           : "info"
                       }
                     />
+                    {item.sourceCategory === "viral_trader" ? <StatusChip text="知名交易员" tone="purple" /> : null}
+                    {item.sourceTags?.slice(0, 2).map((t) => <span className="tag" key={t}>{t}</span>)}
                     {item.category ? <span className="tag">{item.category}</span> : null}
                     {item.sentiment && item.sentiment !== "neutral" ? (
                       <StatusChip text={item.sentiment.toUpperCase()} tone={item.sentiment === "positive" ? "good" : "bad"} />
@@ -210,7 +219,11 @@ export function IntelPage() {
                   {(data?.sources || []).map((s) => (
                     <tr key={`${s.channel}-${s.source}`}>
                       <td><strong>{s.source}</strong></td>
-                      <td><span className="tag">{s.channel}</span></td>
+                      <td>
+                        <span className="tag">
+                          {s.category === "viral_trader" ? "知名交易员" : s.channel}
+                        </span>
+                      </td>
                       <td className="right mono">{s.count}</td>
                       <td className="right mono">{formatRelative(s.latestAt)}</td>
                     </tr>

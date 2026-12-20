@@ -509,18 +509,34 @@ export interface OpportunitiesData {
 
 export interface WhalesData {
   available: boolean;
+  summary?: {
+    totalCount: number;
+    activeCount: number;
+    wakeCount: number;
+    silentCount: number;
+    recentActive7dCount: number;
+    categoryCounts: Record<string, number>;
+  };
   whales: Array<{
     alias: string;
     address: string;
     shortAddress: string;
     role: string;
+    category?: string;
+    tags?: string[];
+    xHandle?: string | null;
+    source?: string | null;
     mode: string;
+    activityStatus?: "active" | "recent" | "dormant" | "archived";
     note: string;
     everyMin: number;
     suppressMin: number;
     minDeltaUsd: number;
     updatedAt: string | null;
     updatedTs: number | null;
+    lastFillAt?: string | null;
+    lastFillTs?: number | null;
+    checkedAt?: string | null;
     accountValueUsd: number;
     positionCount: number;
     longNotionalUsd: number;
@@ -547,12 +563,13 @@ export interface WhalesData {
     shortNotionalUsd: number;
     netNotionalUsd: number;
     bias: "long" | "short" | "mixed";
-    whales: Array<{ alias: string; side: string; notionalUsd: number; role: string }>;
+    whales: Array<{ alias: string; side: string; notionalUsd: number; role: string; category?: string }>;
   }>;
   recentFills: Array<{
     tid: number;
     alias: string;
     address: string;
+    category?: string;
     ts: number;
     time: string;
     coin: string;
@@ -618,29 +635,73 @@ export interface TapePoolData {
   reportedCandidates: Array<{ address: string; shortAddress: string; reportedAt: string | null; ts: number | null }>;
 }
 
+export interface BinancePositionItem {
+  symbol: string;
+  positionSide: "long" | "short";
+  positionAmount: number;
+  entryPrice: number;
+  markPrice: number;
+  unrealizedProfitUsd: number;
+  leverage: number;
+  notionalUsd: number;
+  collateralUsd: number;
+  isolated: boolean;
+  roePct: number | null;
+}
+
+export interface BinanceTraderItem {
+  portfolioId?: string;
+  alias?: string;
+  nickname: string;
+  badge: string;
+  note?: string;
+  category?: string;
+  tags?: string[];
+  url?: string;
+  mode?: string;
+  isPrimary?: boolean;
+  status?: string;
+  updatedAt: string | null;
+  updatedTs?: number | null;
+  lastTradeAt?: string | null;
+  lastTradeTs?: number | null;
+  aumUsd: number;
+  copyAumUsd: number;
+  marginUsd: number;
+  copierPnlTotalUsd: number;
+  slotsNow: number;
+  slotsMax: number;
+  totalCopy: number;
+  positionShow: boolean;
+  sharpe: number;
+  perf7: { roi?: number; pnl?: number; mdd?: number; winRate?: number; totalOrder?: number };
+  perf30: { roi?: number; pnl?: number; mdd?: number; winRate?: number; totalOrder?: number };
+  alloc?: Record<string, number>;
+  positionCount?: number;
+  positions?: BinancePositionItem[];
+  aumSpark: number[];
+}
+
 export interface TradersData {
   available: boolean;
-  binanceLead: {
-    nickname: string;
-    badge: string;
-    updatedAt: string | null;
-    aumUsd: number;
-    copyAumUsd: number;
-    marginUsd: number;
-    copierPnlTotalUsd: number;
-    slotsNow: number;
-    slotsMax: number;
-    totalCopy: number;
-    positionShow: boolean;
-    sharpe: number;
-    perf7: { roi?: number; pnl?: number; mdd?: number; winRate?: number; totalOrder?: number };
-    perf30: { roi?: number; pnl?: number; mdd?: number; winRate?: number; totalOrder?: number };
-    aumSpark: number[];
-  } | null;
+  summary?: {
+    binanceCount: number;
+    okxCount: number;
+    binanceWithPositions: number;
+    okxWithPositions: number;
+    totalTrackedTraders: number;
+    recentClosesCount: number;
+  };
+  binanceLead: BinanceTraderItem | null;
+  binanceTraders?: BinanceTraderItem[];
   okxTraders: Array<{
     code: string;
     alias: string;
     note: string;
+    category?: string;
+    tags?: string[];
+    mode?: string;
+    url?: string;
     updatedAt: string | null;
     positionCount: number;
     totalMarginUsd: number;
@@ -701,12 +762,23 @@ export interface IntelData {
     urgentItems: number;
     activeSources: number;
     publicNewsItems?: number;
+    viralTraderItems?: number;
     latestAt: string | null;
   };
-  sources: Array<{ source: string; channel: string; count: number; latestTs: number | null; latestAt: string | null }>;
+  sources: Array<{
+    source: string;
+    channel: string;
+    category?: string;
+    tags?: string[];
+    count: number;
+    latestTs: number | null;
+    latestAt: string | null;
+  }>;
   items: Array<{
     id: string;
     channel: string;
+    sourceCategory?: string;
+    sourceTags?: string[];
     provider?: string;
     category?: string;
     market?: string;
@@ -1078,9 +1150,20 @@ export interface SmartMoneyOverviewData {
   };
   topOpportunities: CoinOpportunity[];
   whaleSummary: {
+    totalWhales?: number;
     activeWhales: number;
+    active7dWhales?: number;
+    famousWhales?: number;
     totalAccountValueUsd: number;
     topConsensus: WhalesData["consensus"];
+  };
+  traderSummary?: {
+    binanceCount: number;
+    okxCount: number;
+    binanceWithPositions?: number;
+    okxWithPositions: number;
+    totalTrackedTraders?: number;
+    recentClosesCount?: number;
   };
   intelSummary: IntelData["summary"];
   dryrunSummary: {

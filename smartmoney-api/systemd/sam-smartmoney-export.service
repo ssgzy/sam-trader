@@ -14,7 +14,7 @@ RestrictSUIDSGID=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
 SystemCallArchitectures=native
-TimeoutStartSec=25s
+TimeoutStartSec=50s
 
 [Install]
 WantedBy=default.target

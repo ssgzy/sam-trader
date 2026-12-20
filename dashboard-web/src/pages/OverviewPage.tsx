@@ -30,7 +30,7 @@ export function OverviewPage() {
       <PageIntro
         kicker="WORKSPACE / OVERVIEW"
         title="Trading Intelligence Overview"
-        description="融合树莓派健康、加密 Smart Money 巨鲸与衍生品、美股 26 核心标的（含 ANT / SKHY）、宏观/财报倒计时与 Freqtrade 模拟盘状态。"
+        description="融合树莓派健康、加密 Smart Money 巨鲸与知名带单员、26 美股 + 8 港股科技 + SEC EDGAR、宏观/财报倒计时与 Freqtrade 模拟盘状态。"
         actions={
           <>
             <RefreshButton
@@ -58,13 +58,17 @@ export function OverviewPage() {
         <MetricItem
           label="SMART MONEY + EQUITIES"
           value={smData ? smData.healthSummary.overall.toUpperCase() : "—"}
-          note={smData ? `6 SQLite · ${smData.healthSummary.totalDbMb} MB · 美股 ${eqSummary?.advancing ?? 0}↑/${eqSummary?.declining ?? 0}↓` : "读取中…"}
+          note={smData ? `10 SQLite · ${smData.healthSummary.totalDbMb} MB · 美港股 ${eqSummary?.advancing ?? 0}↑/${eqSummary?.declining ?? 0}↓` : "读取中…"}
           tone={smData?.healthSummary.overall === "healthy" ? "positive" : "warning-text"}
         />
         <MetricItem
           label="TRACKED WHALES EQUITY"
           value={smData ? formatUsd(smData.whaleSummary.totalAccountValueUsd, true) : "—"}
-          note={smData ? `${smData.whaleSummary.activeWhales} 个活跃 Hyperliquid 巨鲸` : "读取中…"}
+          note={
+            smData
+              ? `${smData.whaleSummary.activeWhales}/${smData.whaleSummary.totalWhales ?? smData.whaleSummary.activeWhales} 活跃巨鲸 · 7日成交 ${smData.whaleSummary.active7dWhales ?? "—"}`
+              : "读取中…"
+          }
         />
         <MetricItem
           label="DRY-RUN EQUITY"

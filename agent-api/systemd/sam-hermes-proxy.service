@@ -1,0 +1,10 @@
+[Unit]
+Description=Forward %t/sam-hermes/api.sock to Hermes APIServerAdapter (127.0.0.1:8642)
+Requires=sam-hermes-proxy.socket
+After=sam-hermes-proxy.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:8642
+NoNewPrivileges=true
+PrivateTmp=true

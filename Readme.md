@@ -1,7 +1,9 @@
 # Sam Trader — 个人交易情报与研究平台
 
-> 运行节点：Raspberry Pi（ARM64）｜目录：`/srv/sam-trader`（服务与前端） + `/srv/sam-trader-data`（Phase 4 只读研究数据湖）  
-> 关联系统：`smart-money`（`/home/sammier/hermes-work/aoying-tracker`，链上聪明钱 + 衍生品评分 + 带单员追踪 + 链上情报）
+> 运行节点：Raspberry Pi（ARM64，8 GiB RAM）｜Tailscale：`https://sam-pi.tail6000d9.ts.net/`  
+> 目录：`/srv/sam-trader`（7 个容器与前端） + `/srv/sam-trader-data`（Phase 4/5B 零密钥 `live` 只读研究冷湖）  
+> 关联系统：`smart-money`（`/home/sammier/hermes-work/aoying-tracker`，链上巨鲸/聪明钱/知名交易员 + 六维评分 + 币安/OKX 带单员 + 链上情报）与 `Hermes Gateway`（`hermes-gateway.service` + `sam-hermes-proxy.socket`）  
+> 全机架构真相源（SSOT）：[AGENTS.md](./AGENTS.md) · [docs/SHARED_SYSTEM_MAP.md](./docs/SHARED_SYSTEM_MAP.md) · [docs/DATA_CONTRACTS.md](./docs/DATA_CONTRACTS.md) · [docs/CHANGELOG.md](./docs/CHANGELOG.md)
 
 ---
 
@@ -13,13 +15,14 @@ export PATH="/home/sammier/.local/bin:$PATH"
 cd /srv/sam-trader/dashboard-web
 npm run dev
 ```
-* 启动后访问：`http://127.0.0.1:5173`（已自动将 `/api/*`、`/api/research/*`、`/api/smart-money/*` 反向代理至本机 `127.0.0.1:8088` 真实接口）。
+* 启动后访问：`http://127.0.0.1:5173`（已自动将 `/api/*`、`/api/research/*`、`/api/smart-money/*`、`/api/agent/*`、`/api/hermes/*`、`/api/journal/*` 反向代理至本机 `127.0.0.1:8088` 真实接口）。
 * 远程电脑 SSH 转发：`ssh -L 5173:127.0.0.1:5173 sammier@<树莓派IP>`，然后打开 `http://localhost:5173`。
 
 ### 2. 一键构建并发布到线上 `sam-dashboard`（`8088`）
 ```bash
 /srv/sam-trader/bin/publish-web.sh
 ```
+> 每次重建 `sam-agent-api` 或 `sam-smartmoney-api` 后，务必执行 `publish-web.sh` 刷新 Nginx 缓存的上游容器 IP。
 
 ### 3. （备用）纯静态 Nginx 容器预览旧版 V1 归档
 ```bash
@@ -35,28 +38,34 @@ docker run --rm -it --name sam-dashboard-dev \
 
 ---
 
-## 二、核心服务与定时任务
+## 二、核心服务与定时任务（7 容器 + 10 User Timers + UDS 代理）
 
-| 组件 | 容器 / 服务 | 端口 / 路径 | 说明 |
+| 组件 | 容器 / 服务 | 端口 / 周期 | 说明 |
 | --- | --- | --- | --- |
-| Freqtrade 模拟盘 | `sam-freqtrade` | `127.0.0.1:8080` | `dry_run: true`，`SamDryRunBaselineV1`，由 `bin/sam-traderctl` 管理 |
-| 看板网关 + V2 前端 | `sam-dashboard` | `127.0.0.1:8088` | Nginx 仅放行 `localhost`/`127.0.0.1`/`pi.local`，经 Cloudflare Tunnel 暴露 |
-| 看板聚合 API | `sam-dashboard-api` | 内部 `:8000` | Pi 硬件、Docker 状态、Freqtrade 策略与行情聚合 |
+| Freqtrade 模拟盘 | `sam-freqtrade` | `127.0.0.1:8080` | 永久 `dry_run: true`，`SamDryRunBaselineV1`，由 `bin/sam-traderctl` 管理 |
+| 看板网关 + V2 前端 | `sam-dashboard` | `127.0.0.1:8088` | 15 页工作台 + Nginx 统一入口，经 **Tailscale Serve** (`https://sam-pi.tail6000d9.ts.net/`) 安全暴露 |
+| 看板聚合 API | `sam-dashboard-api` | 内部 `:8000` | Pi 硬件、Docker 7 容器状态、Freqtrade 策略与行情聚合 |
 | Freqtrade 只读代理 | `sam-freqtrade-read-proxy` | 内部 `:8001` | 严格 GET 白名单转发，隔离上游凭据 |
-| 研究数据 API | `sam-research-api` | 内部 `:8002` | 只读挂载 `/srv/sam-trader-data`，服务 `/api/research/*` |
-| Smart Money API | `sam-smartmoney-api` | 内部 `:8003` | 只读挂载 `/run/user/1000/sam-smartmoney`（内存盘），服务 `/api/smart-money/*`（含美股与 Timetable） |
+| 研究数据 API | `sam-research-api` | 内部 `:8002` | 只读挂载 `/srv/sam-trader-data`，服务 `/api/research/*`（含 `/fundamentals`，全零密钥 `sourceState: "live"`） |
+| Smart Money API | `sam-smartmoney-api` | 内部 `:8003` | 只读挂载 `/run/user/1000/sam-smartmoney`（tmpfs 共 17 个 JSON 快照），服务 `/api/smart-money/*`（含美股+8 港股科技、SEC EDGAR、V1/V2 影子校准与影子组合） |
+| AI 风控、账本与 Hermes 桥 | `sam-agent-api` | 内部 `:8005` | DeepSeek V4 开仓把关 (`/api/agent/*`)、个人虚拟复盘账本 (`/api/journal/*`)、Hermes 网页中枢代理 (`/api/hermes/*`，服务端 `403` 硬隔离 TG) |
+| Hermes UDS 代理 | `sam-hermes-proxy.socket` | `%t/sam-hermes/api.sock` | `systemd-socket-proxyd` 转发至本机 `127.0.0.1:8642` (`hermes-gateway.service`) |
 | Docker 状态采集 | `sam-dashboard-docker-status.timer` | 每 15s | 写入 `dashboard-api/runtime/docker-status.json` |
-| Smart Money 投影 | `sam-smartmoney-export.timer` | 每 60s | 只读查询全部 SQLite（含 `equities.db`、`intel_hot.sqlite`、`event_study.sqlite`）+ Freqtrade 库，写入 tmpfs 零伤卡 |
-| 美股盘中 1h 采集 | `sam-equities-intraday.timer` | 每 15m | 拉取 26 标的美股与 8 核心加密 1h 曲线写入 `market-intel/data/equities.db`（自选编辑：`market-intel/watchlist.json`） |
-| 可插拔新闻采集 | `sam-intel-ingestor.timer` | 每 15m | 采集零密钥公共新闻（Yahoo 标的快讯 + Fed/SEC/Crypto RSS）及商业热插拔源写入 `market-intel/data/intel_hot.sqlite` |
-| Event Study 引擎 | `sam-event-study.timer` | 每 30m (`*:20,50`) | 回算全源事件多窗口收益与 MFE/MAE 写入 `event_study.sqlite`，并于 `08:20` 生成 Phase 4 冷批次 |
-| 美股日线与冷归档 | `sam-equities-daily.timer` | 每日 `08:15` | 美股收盘后拉取 6mo 日线、Nasdaq 财报、宏观/Deribit 日程，并生成 Phase 4 冷批次供 `08:30` 入库 |
-| 研究快照刷新 | `sam-research-refresh.timer` | 每日 `08:30` | 采集 → 离线入库（加密 + 美股 + Event Study）→ DuckDB 物化 → 原子切换 `CURRENT.json` |
+| OKX 只读风控采集 | `sam-okx-risk-export.timer` | 每 30s | 宿主机只读 `~/.hermes/okx.env`（绝不挂进容器），输出 `myrisk.json` |
+| Hermes 工作线快照 | `sam-hermes-workstreams.timer` | 每 30s | 聚合 4 层工作线与实时租约至 `hermes_workstreams.json`（严格剔除 TG） |
+| Smart Money 投影 | `sam-smartmoney-export.timer` | 每 60s | 只读投影全部 SQLite（含 `wallets/tape/aoying/calib`、`equities.db`、`sec_edgar.sqlite`、`intel_hot.sqlite`、`event_study.sqlite`）+ Freqtrade 库至 tmpfs 15 个快照（零写 SD 卡，`TimeoutStartSec=50s`） |
+| 美港股盘中 1H 采集 | `sam-equities-intraday.timer` | 每 15m | 拉取 26 美股 + 8 港股科技 (`HKEX/HKD` + Yahoo HK 公告) + 8 核心加密 1H 曲线入 `market-intel/data/equities.db` |
+| 可插拔新闻采集 | `sam-intel-ingestor.timer` | 每 15m | 采集零密钥公共新闻（Yahoo 快讯 + Fed/SEC/Crypto RSS + 港股别名）及商业热插拔源入 `intel_hot.sqlite`，每日输出 `news_public` 冷批次 |
+| Event Study 引擎 | `sam-event-study.timer` | 每 30m (`*:20,50`) | 回算全源事件（含 `SEC_8K`/`SEC_FORM4`/`HKEX_EVENT`）多窗口收益与 MFE/MAE 入 `event_study.sqlite`，`08:20` 生成冷批次 |
+| SEC EDGAR 申报与财报 | `sam-sec-edgar.timer` | 每日 `08:10` | 零密钥采集美股运营公司 `8-K`/`Form 4`/`10-Q`/`10-K`/`20-F`/`6-K` 及 PIT XBRL 基本面入 `sec_edgar.sqlite` 与 `sec_edgar_public` 冷批次 |
+| 美港股日线与冷归档 | `sam-equities-daily.timer` | 每日 `08:15` | 收盘后拉取 26 美股 + 8 港股科技 6mo 日线、Nasdaq 财报与宏观/Deribit 日程，生成 `yahoo_finance_public` / `hkex_public` 冷批次 |
+| 研究快照刷新 | `sam-research-refresh.timer` | 每日 `08:30` | 采集 → 离线入库（加密 + 美股 + 港股 + SEC EDGAR + 新闻 + Event Study）→ DuckDB 物化 → 原子切换 `CURRENT.json` |
 
 ### 常用排障指令
 ```bash
 /srv/sam-trader/bin/sam-traderctl status
 systemctl --user list-timers --all
+systemctl --user start sam-smartmoney-export.service
 systemctl --user start sam-research-refresh.service
 /srv/sam-trader/research-ops/verify-pi.sh
 ```
